@@ -1,0 +1,9 @@
+menu "Zhihu board"
+
+    config TOY_BSP_USE_MOCK
+        bool "Use simulated toy peripherals"
+        default n
+        help
+            Replace the wired board peripherals with simulated inputs and outputs.
+
+endmenu

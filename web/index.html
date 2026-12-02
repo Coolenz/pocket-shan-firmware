@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>手持刘看山 · BLE 联调</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div>
+        <h1>手持刘看山</h1>
+        <p>BLE 联调台</p>
+      </div>
+      <div class="connection">
+        <p id="connection" role="status">等待连接</p>
+        <button id="connect" class="primary">连接 Zhihu-S3</button>
+        <button id="disconnect" hidden>断开</button>
+      </div>
+    </header>
+    <p id="feedback" class="feedback" role="status" hidden></p>
+
+    <div class="workspace">
+      <section class="monitor" aria-labelledby="monitor-title">
+        <div class="monitor-head">
+          <h2 id="monitor-title">设备回传</h2>
+          <span id="backend" hidden>模拟外设</span>
+        </div>
+        <div class="stage">
+          <div class="device" aria-hidden="true">
+            <div class="ears"></div><div class="shell"></div>
+            <div class="eyes"></div><div class="nose"></div><div class="vent"></div>
+            <div id="belly" class="belly"></div>
+          </div>
+          <div class="phase">
+            <strong id="phase">—</strong>
+            <p id="time">—</p>
+          </div>
+        </div>
+        <dl class="readings">
+          <div><dt>情绪</dt><dd id="mood">—</dd></div>
+          <div><dt>呼吸次数</dt><dd id="count">—</dd></div>
+          <div><dt>压差 / 峰值</dt><dd id="pressure">—</dd></div>
+          <div><dt>电量</dt><dd id="battery">—</dd></div>
+          <div><dt>亮度 / 光晕预览</dt><dd id="light">—</dd></div>
+          <div><dt>马达</dt><dd id="motor">—</dd></div>
+        </dl>
+      </section>
+
+      <div class="controls">
+        <section>
+          <h2>引导与提醒</h2>
+          <div class="actions">
+            <button data-command="2" data-live>开始呼吸</button>
+            <button data-command="3" data-live>结束引导</button>
+            <button data-command="4" data-live>发送呼吸提醒</button>
+          </div>
+        </section>
+        <section>
+          <h2>模拟手机</h2>
+          <div class="fields">
+            <label>情绪<select id="emotion"><option value="0">焦虑</option><option value="1">开心</option><option value="2" selected>平静</option><option value="3">疲惫</option></select></label>
+            <label>情绪效价<input type="number" id="valence" value="0" min="-1" max="1" step="0.1"></label>
+            <label>唤醒度<input type="number" id="arousal" value="0.3" min="0" max="1" step="0.1"></label>
+          </div>
+          <div class="actions">
+            <button id="sync" data-live>同步情绪</button>
+            <label class="inline"><input id="periodic" type="checkbox">每 5 秒同步已发送的情绪</label>
+          </div>
+          <div class="actions feed">
+            <label>收藏分类<select id="category"><option>治愈</option><option>心理</option><option>搞笑</option><option>美食</option><option>旅行</option><option>知识</option><option>科技</option><option>深夜焦虑</option><option>职场</option></select></label>
+            <button id="feed" data-live>投喂收藏</button>
+          </div>
+        </section>
+        <section id="hardware" hidden>
+          <h2>实物输入</h2>
+          <dl class="readings hardware-readings">
+            <div><dt>麦克风 GPIO4/5/6</dt><dd id="mic-status">—</dd></div>
+            <div><dt>采样数 / 非零</dt><dd id="mic-samples">—</dd></div>
+            <div><dt>麦克风峰值</dt><dd id="mic-peak">—</dd></div>
+            <div><dt>按键 GPIO13</dt><dd id="button-input">—</dd></div>
+            <div><dt>按键次数</dt><dd id="button-count">—</dd></div>
+            <div><dt>气流 GPIO9 / 跳变</dt><dd id="airflow-input">—</dd></div>
+          </dl>
+        </section>
+        <section id="mock-controls" hidden>
+          <h2>模拟外设</h2>
+          <div class="actions">
+            <button data-command="6" data-mock>按鼻子</button>
+            <button id="blow" data-mock>吹气 32 Pa / 750 ms</button>
+            <button data-grip="50" data-mock>轻捏</button>
+            <button data-grip="100" data-mock>重捏</button>
+            <button data-grip="0" data-mock>松手</button>
+          </div>
+        </section>
+      </div>
+    </div>
+    <section class="history">
+      <h2>事件记录</h2>
+      <ol id="events" aria-live="polite"><li id="empty">连接后显示呼吸回报。</li></ol>
+    </section>
+  </main>
+</body>
+</html>
