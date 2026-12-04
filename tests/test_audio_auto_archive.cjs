@@ -230,7 +230,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
     blockUnavailable = () => false, directoryUnavailable = () => false,
-    lookupError = () => undefined, readStatus = (value) => value } = {}) {
+    lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
     const current = { device: { id: 'S3' }, command: { writeValueWithResponse: writeCommand } };
     context.session = current;
@@ -243,7 +243,12 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
         status.emit('characteristicvaluechanged');
         initial.setUint8(1, initial.getUint8(1) | 2);
       }
-      return readStatus(initial);
+      const data = await readStatus(initial);
+      if (dispatchReadEvent) {
+        status.value = data;
+        status.emit('characteristicvaluechanged');
+      }
+      return data;
     };
     if (failStatusSubscription) status.startNotifications = async () => { throw new Error('Cannot subscribe to status'); };
     const transfer = new Control();
@@ -352,6 +357,122 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   };
 }
 
+test('recording controls recover with status reads when start and stop notifications are lost', async () => {
+  const timers = controlledTimers();
+  let recordingState = 0;
+  let staleStartRead = true;
+  let failStartRead = true;
+  const panel = makePanel({ timers, onCommand: async ([, opcode]) => {
+    recordingState = opcode === 9 ? 2 : 2 | 4;
+  } });
+  await panel.connect({ dispatchReadEvent: true, readStatus(data) {
+    if (recordingState === 2) {
+      if (staleStartRead) {
+        staleStartRead = false;
+        return data;
+      }
+      if (failStartRead) {
+        failStartRead = false;
+        throw new Error('Status read temporarily unavailable');
+      }
+    }
+    data.setUint8(1, data.getUint8(1) | recordingState);
+    if (recordingState & 4) recordingState = 0;
+    return data;
+  } });
+  const record = panel.el('audio-record');
+  const stop = panel.el('audio-stop');
+  const message = panel.el('audio-status');
+  panel.el('audio-seconds').valueAsNumber = 10;
+  await record.emit('click');
+  assert.equal(record.disabled, true);
+  assert.equal(stop.disabled, true);
+  await record.emit('click');
+  assert.deepEqual(panel.commands, [[1, 9, 10, 0]]);
+
+  timers.fire(150);
+  await until(() => [...timers.pending.values()].includes(500), 'idle status did not queue a retry');
+  assert.equal(record.disabled, true);
+  assert.equal(stop.disabled, true);
+  assert.match(message.textContent, /等待设备确认/);
+  timers.fire(500);
+  await until(() => [...timers.pending.values()].includes(1500), 'failed status read did not queue a retry');
+  timers.fire(1500);
+  await until(() => !stop.disabled, 'readable active status did not enable Stop');
+  assert.equal(timers.pending.size, 0);
+  assert.equal(message.textContent, '正在板上录音…');
+
+  await stop.emit('click');
+  timers.fire(150);
+  await until(() => [...timers.pending.values()].includes(500), 'saving status did not queue a retry');
+  assert.equal(message.textContent, '正在保存录音…');
+  assert.equal(record.disabled, true);
+  assert.equal(stop.disabled, true);
+  timers.fire(500);
+  await until(() => !record.disabled, 'readable idle status did not enable Record');
+  assert.equal(stop.disabled, true);
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(panel.commands, [[1, 9, 10, 0], [1, 13]]);
+});
+
+test('a real recording notification wins over an in-flight stale read event', async () => {
+  const timers = controlledTimers();
+  const read = deferred();
+  let holdStatus = false;
+  const panel = makePanel({ timers });
+  await panel.connect({ dispatchReadEvent: true, async readStatus(data) {
+    if (holdStatus) await read.promise;
+    return data;
+  } });
+  const record = panel.el('audio-record');
+  const stop = panel.el('audio-stop');
+  const message = panel.el('audio-status');
+  panel.el('audio-seconds').valueAsNumber = 10;
+  await record.emit('click');
+  holdStatus = true;
+  timers.fire(150);
+  await until(() => panel.statusReads === 2, 'recording status read did not start');
+  panel.notify(2);
+  read.resolve();
+  await until(() => !stop.disabled, 'new notification did not take precedence over stale idle read');
+  assert.equal(record.disabled, true);
+  assert.equal(message.textContent, '正在板上录音…');
+  assert.equal(timers.pending.size, 0);
+});
+
+test('an overdue recording read can still reunite controls with the same device when no newer command was sent', async () => {
+  const timers = controlledTimers();
+  const read = deferred();
+  let holdStatus = false;
+  const panel = makePanel({ timers });
+  await panel.connect({ dispatchReadEvent: true, async readStatus(data) {
+    if (holdStatus) {
+      await read.promise;
+      data.setUint8(1, data.getUint8(1) | 2);
+    }
+    return data;
+  } });
+  const record = panel.el('audio-record');
+  const stop = panel.el('audio-stop');
+  const message = panel.el('audio-status');
+  panel.el('audio-seconds').valueAsNumber = 10;
+  await record.emit('click');
+  holdStatus = true;
+  timers.fire(150);
+  await until(() => panel.statusReads === 2, 'recording status read did not start');
+  timers.fire(2500);
+  assert.equal(record.disabled, false);
+  assert.equal(stop.disabled, true);
+  assert.match(message.textContent, /未确认开始录音/);
+  read.resolve();
+  await panel.enqueueGatt(() => {});
+  assert.equal(record.disabled, true);
+  assert.equal(stop.disabled, false);
+  assert.equal(message.textContent, '正在板上录音…');
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(panel.commands, [[1, 9, 10, 0]]);
+});
+
 test('stop works during an older download and an old write cannot affect the next recording', async () => {
   const archiveGate = deferred();
   const stopAck = deferred();
@@ -400,10 +521,11 @@ test('stop works during an older download and an old write cannot affect the nex
   assert.deepEqual(panel.commands, [[1, 13], [1, 13], [1, 13]]);
   panel.notify(2 | 4);
   assert.equal(stop.disabled, true);
-  assert.equal(timers.pending.size, 0);
+  assert.ok([...timers.pending.values()].includes(2500), 'saving lost its status confirmation window');
 
   panel.files.set(2, second);
   panel.notify();
+  assert.equal(timers.pending.size, 0);
   assert.equal(record.disabled, true, 'the old download must own the lock until it actually finishes');
   archiveGate.resolve();
   await until(() => panel.receipts.has(1) && panel.receipts.has(2), 'both clips did not archive and acknowledge');
@@ -438,6 +560,30 @@ test('a queued stop is discarded if device status ends that recording before the
   await stop.emit('click');
   assert.deepEqual(panel.commands, [[1, 13]]);
   panel.disconnect();
+});
+
+test('recovers the save result when a physical stop preempts a queued web stop', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  await panel.connect({ dispatchReadEvent: true });
+  const gatt = deferred();
+  const heldOperation = panel.enqueueGatt(() => gatt.promise);
+  panel.notify(2);
+  const record = panel.el('audio-record');
+  const stop = panel.el('audio-stop');
+  const waiting = stop.emit('click');
+  panel.notify(2 | 4);
+  assert.equal(panel.el('audio-status').textContent, '正在保存录音…');
+  gatt.resolve();
+  await Promise.all([heldOperation, waiting]);
+  assert.deepEqual(panel.commands, []);
+  assert.equal(record.disabled, true);
+  assert.ok([...timers.pending.values()].includes(150), 'saving stopped status recovery');
+  timers.fire(150);
+  await until(() => !record.disabled, 'readback did not recover the missing final notification');
+  assert.deepEqual(panel.commands, []);
+  assert.equal(stop.disabled, true);
+  assert.equal(timers.pending.size, 0);
 });
 
 test('a newer saved recording cancels a queued stop when the intermediate status was missed', async () => {
@@ -569,7 +715,7 @@ test('failed streaming windows fall back from their complete prefix and retry st
 test('a newer recording status notification takes precedence over the initial read', async () => {
   const panel = makePanel();
   panel.files.set(2, recording(0x22));
-  await panel.connect({ raceInitialStatus: true });
+  await panel.connect({ raceInitialStatus: true, dispatchReadEvent: true });
   await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'stale recording status blocked auto receive');
 });
 
@@ -688,6 +834,8 @@ test('accepts only whole-second recording durations from 1 through 60 before sen
   for (const value of [1, 60]) {
     duration.valueAsNumber = value;
     await record.emit('click');
+    panel.notify(2);
+    panel.notify();
   }
   assert.deepEqual(panel.commands, [[1, 9, 1, 0], [1, 9, 60, 0]]);
 });
@@ -716,6 +864,7 @@ test('current board capacity limits recording duration without blocking download
   duration.valueAsNumber = 2;
   await record.emit('click');
   assert.deepEqual(panel.commands, [[1, 9, 2, 0]]);
+  panel.notify(2);
   freeBytes = 4399;
   panel.notify();
   assert.equal(record.disabled, true);

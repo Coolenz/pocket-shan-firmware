@@ -31,7 +31,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const maxClipBytes = 6 * 1024 * 1024;
   const maxRecordingSeconds = 60;
   const recordingBytesPerSecond = 4400; // Board-side recording budget for audio status version 1.
-  const stopConfirmationTimeout = 2500;
+  const recordingConfirmationTimeout = 2500;
+  const recordingStatusReadDelays = [150, ...audioRetryDelays];
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
@@ -157,7 +158,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function controls() {
     const pending = pendingDeletion(connection);
-    const busy = !connection?.initialized || !connection.ready || connection.stopping || connection.working;
+    const busy = !connection?.initialized || !connection.ready || connection.stopping || connection.working ||
+      Boolean(connection.startRequest);
     const canManageFiles = !busy && !connection.recording && !pending;
     const canSetDuration = canManageFiles && !connection.usbCapture && !(guiding && connection.supportsRecordingControl);
     const recordingLimit = connection?.recordingLimit ?? maxRecordingSeconds;
@@ -226,7 +228,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       finishDeletion(request, `已删除板上的录音 ${request.id}。`);
       void enqueueGatt(async () => {
         check(current);
-        receiveStatus(current, await current.status.readValue());
+        await readStatus(current);
       }, current.link).catch(() => {});
     } else if (state === 3) {
       finishDeletion(request, '已取消删除。');
@@ -590,17 +592,27 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.usbCapture = Boolean(flags & 128);
     const count = data.getUint16(2, true);
     const latestId = data.getUint32(8, true);
+    const error = data.getUint32(12, true);
     // A new saved clip also marks the end if we missed the intervening status notifications.
     const savedRecording = current.latestId !== undefined && latestId > current.latestId;
-    if (!current.ready || !current.recording || current.stopping || !current.supportsRecordingControl || savedRecording) {
-      clearStopRequest(current);
+    if (current.startRequest && (!current.ready || current.recording || current.stopping || current.usbCapture ||
+        savedRecording || (error && error !== current.startRequest.previousError))) {
+      clearRecordingRequest(current, 'startRequest');
+    }
+    const stopRequest = current.stopRequest;
+    if (stopRequest) {
+      const finished = !current.ready || (!current.recording && !current.stopping) ||
+        !current.supportsRecordingControl || savedRecording;
+      const leftSaving = !current.stopping && stopRequest.sawSaving;
+      if (finished || leftSaving) clearRecordingRequest(current, 'stopRequest');
+      else if (current.stopping) stopRequest.sawSaving = true;
     }
     if (count !== current.count || latestId !== current.latestId) resetDirectoryRetry(current);
     current.count = count;
     current.latestId = latestId;
     const free = data.getUint32(4, true);
     current.recordingLimit = Math.min(maxRecordingSeconds, Math.floor(free / recordingBytesPerSecond));
-    const error = data.getUint32(12, true);
+    current.recordingError = error;
     if (current.usbCapture) {
       message.textContent = '正在通过 USB 录制原声。录完后可开始板载录音。';
     } else if (!current.ready) {
@@ -609,7 +621,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       message.textContent = '正在保存录音…';
     } else if (current.recording) {
       if (!current.stopRequest) message.textContent = '正在板上录音…';
-    } else {
+    } else if (!current.startRequest) {
       const capacity = `${count} 段录音 · 可用 ${(free / 1048576).toFixed(2)} MiB`;
       const limit = current.recordingLimit;
       const fitting = limit ? `最多可录 ${limit} 秒` : '剩余空间不足 1 秒';
@@ -620,6 +632,36 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     refreshDirectory(current);
     controls();
     maybeTransfer(current);
+  }
+
+  function statusChanged(current, data) {
+    const events = current.statusReadEvents;
+    if (!events) {
+      receiveStatus(current, data);
+      return;
+    }
+    if (events.has(data)) return;
+    // Web Bluetooth also dispatches a value-changed event for readValue(), immediately before resolving it.
+    events.set(data, setTimeout(() => {
+      events.delete(data);
+      receiveStatus(current, data);
+    }, 0));
+  }
+
+  async function readStatus(current, isExpected = () => true) {
+    const revision = current.statusRevision;
+    const events = current.statusReadEvents = new Map();
+    let data;
+    try {
+      data = await current.status.readValue();
+    } finally {
+      current.statusReadEvents = undefined;
+      for (const [value, timer] of events) {
+        clearTimeout(timer);
+        if (value !== data) receiveStatus(current, value);
+      }
+    }
+    if (current.statusRevision === revision && isExpected()) receiveStatus(current, data);
   }
 
   function receiveChunk(current, data) {
@@ -682,23 +724,57 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       message.textContent = `当前空间最多可录 ${current.recordingLimit} 秒，请缩短时长。`;
       return;
     }
-    const statusRevision = current.statusRevision;
+    const request = current.startRequest = { previousError: current.recordingError };
+    current.lastRecordingRequest = request;
     current.working = true;
+    message.textContent = '正在发送录音请求…';
     controls();
+    let sent = false;
     try {
-      if (await send(packet(9, duration & 255, duration >> 8))) {
-        if (connection === current && current.statusRevision === statusRevision) message.textContent = '录音指令已接收…';
+      sent = await send(packet(9, duration & 255, duration >> 8));
+      if (sent && isConnection(current) && current.startRequest === request) {
+        message.textContent = '录音指令已送达，等待设备确认…';
+        confirmRecordingRequest(current, 'startRequest', request, '设备未确认开始录音。可以重试。');
       }
     } finally {
+      if (!sent && current.startRequest === request) clearRecordingRequest(current, 'startRequest');
       current.working = false;
       controls();
       maybeTransfer(current);
     }
   });
 
-  function clearStopRequest(current) {
-    clearTimeout(current.stopRequest?.timer);
-    current.stopRequest = undefined;
+  function clearRecordingRequest(current, key) {
+    clearTimeout(current[key]?.timer);
+    clearTimeout(current[key]?.readTimer);
+    current[key] = undefined;
+  }
+
+  function confirmRecordingRequest(current, key, request, timeoutMessage) {
+    const isExpected = () => isConnection(current) && current[key] === request;
+    function scheduleRead(retry) {
+      const delay = recordingStatusReadDelays[retry];
+      if (!isExpected() || delay === undefined) return;
+      request.readTimer = setTimeout(async () => {
+        try {
+          await enqueueGatt(async () => {
+            if (isExpected()) await readStatus(current, () => current.lastRecordingRequest === request);
+          }, current.link);
+        } catch {
+          // Retry transient read failures within this command's confirmation window.
+        }
+        scheduleRead(retry + 1);
+      }, delay);
+    }
+    request.timer = setTimeout(() => {
+      if (!isExpected()) return;
+      clearRecordingRequest(current, key);
+      message.textContent = key === 'stopRequest' && current.stopping ? '设备仍在保存录音，暂未读到保存结果。' :
+        timeoutMessage;
+      controls();
+      maybeTransfer(current);
+    }, recordingConfirmationTimeout);
+    scheduleRead(0);
   }
 
   stop.addEventListener('click', async () => {
@@ -706,31 +782,27 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     if (stop.hidden || stop.disabled) return;
     const request = {};
     current.stopRequest = request;
+    current.lastRecordingRequest = request;
     message.textContent = '正在发送停止录音请求…';
     controls();
     try {
       await enqueueGatt(async () => {
-        // A queued write may reach the front after the device already ended this recording.
-        if (isConnection(current) && current.stopRequest === request) {
+        // The device may already be saving when this request reaches the front.
+        if (isConnection(current) && current.stopRequest === request && !request.sawSaving) {
           await current.session.command.writeValueWithResponse(packet(13));
         }
       }, current.link);
     } catch (error) {
       if (isConnection(current) && current.stopRequest === request) {
-        clearStopRequest(current);
+        clearRecordingRequest(current, 'stopRequest');
         message.textContent = `停止录音指令未送达。${error.message}`;
         controls();
       }
       return;
     }
     if (!isConnection(current) || current.stopRequest !== request) return;
-    message.textContent = '已请求停止录音…';
-    request.timer = setTimeout(() => {
-      if (!isConnection(current) || current.stopRequest !== request) return;
-      clearStopRequest(current);
-      message.textContent = '设备未确认停止录音。可以重试。';
-      controls();
-    }, stopConfirmationTimeout);
+    if (!current.stopping) message.textContent = '已请求停止录音…';
+    confirmRecordingRequest(current, 'stopRequest', request, '设备未确认停止录音。可以重试。');
   });
 
   clips.addEventListener('change', () => {
@@ -925,7 +997,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function canTransfer(current) {
     return connection === current && current?.initialized && current.ready && !current.listing &&
-      !current.working && !current.recording && !current.stopping && !pendingDeletion(current) && hasCurrentDirectory(current);
+      !current.working && !current.startRequest && !current.recording && !current.stopping &&
+      !pendingDeletion(current) && hasCurrentDirectory(current);
   }
 
   function maybeTransfer(current) {
@@ -1187,7 +1260,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function removeListeners(current) {
     clearDirectoryTimer(current);
-    clearStopRequest(current);
+    clearRecordingRequest(current, 'startRequest');
+    clearRecordingRequest(current, 'stopRequest');
+    for (const timer of current.statusReadEvents?.values() ?? []) clearTimeout(timer);
+    current.statusReadEvents?.clear();
     current.status.removeEventListener('characteristicvaluechanged', current.notify);
     current.stream?.removeEventListener('characteristicvaluechanged', current.onChunk);
     current.deletionReports?.removeEventListener('characteristicvaluechanged', current.onDeletion);
@@ -1228,7 +1304,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         current = { session: currentSession, link, status, transfer, stream,
           transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), copies: new Map(), copySession: Symbol() };
         connection = current;
-        current.notify = (event) => receiveStatus(current, event.target.value);
+        current.notify = (event) => statusChanged(current, event.target.value);
         status.addEventListener('characteristicvaluechanged', current.notify);
         if (stream) {
           current.onChunk = (event) => receiveChunk(current, event.target.value);
@@ -1252,13 +1328,11 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           await retrySetup(attempt, async () => {
             check(current);
             if (current.statusRevision !== undefined) return;
-            let initialStatus;
-            try { initialStatus = await status.readValue(); } catch (error) {
+            try { await readStatus(current); } catch (error) {
               if (current.statusRevision === undefined) throw error;
               return;
             }
             check(current);
-            if (current.statusRevision === undefined) receiveStatus(current, initialStatus);
             if (current.statusRevision === undefined) throw new Error('设备录音区状态格式无效');
           });
         }
