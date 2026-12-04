@@ -58,6 +58,7 @@ static FILE *host_metadata_writer;
 static FILE *host_color_writer;
 static FILE *host_color_file;
 static FILE *host_footer_file;
+static FILE *host_fingerprint_source;
 static FILE *host_failed_read;
 static bool host_metadata_failed;
 
@@ -80,6 +81,10 @@ static inline bool host_space_tight(void)
 
 static inline FILE *host_fopen(const char *path, const char *mode)
 {
+    if (*mode == 'w' && strcmp(path, "/audio/digest.tmp") == 0 && host_fail_at("fingerprint-space")) {
+        errno = ENOSPC;
+        return NULL;
+    }
     const bool reading_color = strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.rgb") == 0;
     if (reading_color && host_metadata_fault("rgb-open-io")) {
         return NULL;
@@ -135,6 +140,9 @@ static inline FILE *host_fopen(const char *path, const char *mode)
     if (strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.opus") == 0) {
         host_footer_file = file;
     }
+    if (strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000001.opus") == 0) {
+        host_fingerprint_source = file;
+    }
     return file;
 }
 
@@ -158,6 +166,9 @@ static inline int host_fclose(FILE *file)
     if (file == host_footer_file) {
         host_footer_file = NULL;
     }
+    if (file == host_fingerprint_source) {
+        host_fingerprint_source = NULL;
+    }
     if (file == host_failed_read) {
         host_failed_read = NULL;
     }
@@ -178,7 +189,8 @@ static inline int host_fclose(FILE *file)
 
 static inline size_t host_fread(void *bytes, size_t size, size_t count, FILE *file)
 {
-    if (file == host_color_file && host_metadata_fault("rgb-read-io")) {
+    if ((file == host_color_file && host_metadata_fault("rgb-read-io")) ||
+        (file == host_fingerprint_source && count > 24 && host_metadata_fault("fingerprint-read-io"))) {
         host_failed_read = file;
         return 0;
     }

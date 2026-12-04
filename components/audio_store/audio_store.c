@@ -17,6 +17,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "ogg_muxer.h"
 #include "sdkconfig.h"
@@ -30,6 +31,7 @@
 #define TEMP_METADATA_PATH STORE_PATH "/metadata.tmp"
 #define TEMP_COLOR_PATH STORE_PATH "/color.tmp"
 #define TEMP_COMMIT_PATH STORE_PATH "/commit.tmp"
+#define TEMP_FINGERPRINT_PATH STORE_PATH "/digest.tmp"
 #define TEMP_SYNC_PATH STORE_PATH "/sync.tmp"
 #define SEQUENCE_NAMESPACE "audio_store"
 #define DELETED_ID_KEY "deleted_id"
@@ -54,6 +56,11 @@ enum {
     SYNC_VERSION = 1, SYNC_PREFIX_BYTES = 1 + sizeof(uint32_t),
     SYNC_HEADER_BYTES = 18, SYNC_TAIL_BYTES = 24,
     SYNC_STAMP_BYTES = SYNC_PREFIX_BYTES + SYNC_HEADER_BYTES + SYNC_TAIL_BYTES,
+    FINGERPRINT_VERSION = 1, FINGERPRINT_ID_OFFSET = 1,
+    FINGERPRINT_STAMP_OFFSET = FINGERPRINT_ID_OFFSET + sizeof(uint32_t),
+    FINGERPRINT_SHA_OFFSET = FINGERPRINT_STAMP_OFFSET + SYNC_STAMP_BYTES,
+    FINGERPRINT_CRC_OFFSET = FINGERPRINT_SHA_OFFSET + AUDIO_STORE_SHA256_BYTES,
+    FINGERPRINT_BYTES = FINGERPRINT_CRC_OFFSET + sizeof(uint32_t),
     SPIFFS_FORMAT_SECTOR_BYTES = 4096, SPIFFS_FORMAT_PAGE_BYTES = 256, SPIFFS_FORMAT_STAMP_BYTES = 4,
     AUDIO_PARTITION_OFFSET = 0xa00000, AUDIO_PARTITION_BYTES = 0x600000,
 };
@@ -95,13 +102,14 @@ typedef struct {
 
 static recording_request_t request;
 
-static esp_err_t recover_staged_clip(void);
+static esp_err_t recover_staged_clip(staged_clip_t *published);
 static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
                                  uint32_t *blocked_id);
 static void discard_recording_temps(void);
 static esp_err_t remove_recovery_file(const char *path);
 static esp_err_t newest_other_clip(uint32_t skip, uint32_t *latest);
 static void remove_clip_sidecar(const char *path);
+static void save_clip_fingerprint(const staged_clip_t *clip);
 
 static void clip_path(char path[32], uint32_t id)
 {
@@ -116,6 +124,11 @@ static void metadata_path(char path[32], uint32_t id)
 static void color_path(char path[32], uint32_t id)
 {
     snprintf(path, 32, STORE_PATH "/%08" PRIx32 ".rgb", id);
+}
+
+static void fingerprint_path(char path[32], uint32_t id)
+{
+    snprintf(path, 32, STORE_PATH "/%08" PRIx32 ".sha", id);
 }
 
 static void sync_path(char path[32], uint32_t id)
@@ -158,6 +171,9 @@ static void remove_orphan_sidecar(const char *name)
     }
     if (!id) {
         id = file_id(name, ".rgb");
+    }
+    if (!id) {
+        id = file_id(name, ".sha");
     }
     if (id) {
         char path[32];
@@ -309,7 +325,8 @@ static esp_err_t mount_store(void)
     if (sequence_result != ESP_OK) {
         ESP_LOGW(TAG, "Recording ID sequence unavailable: %s", esp_err_to_name(sequence_result));
     }
-    esp_err_t recovery_result = recover_staged_clip();
+    staged_clip_t legacy_recovery = {0};
+    esp_err_t recovery_result = recover_staged_clip(&legacy_recovery);
     if (recovery_result == ESP_OK) {
         discard_recording_temps();
         recovery_result = remove_recovery_file(TEMP_COMMIT_PATH);
@@ -323,6 +340,9 @@ static esp_err_t mount_store(void)
         ESP_LOGW(TAG, "Audio recovery deferred: %s", esp_err_to_name(recovery_result));
     } else {
         unlink(TEMP_SYNC_PATH);
+        if (legacy_recovery.recording.id) {
+            save_clip_fingerprint(&legacy_recovery);
+        }
     }
     result = scan_recording_catalog(0, !read_only, &catalog);
     if (result != ESP_OK) {
@@ -638,6 +658,7 @@ static void discard_recording_temps(void)
     unlink(TEMP_PATH);
     unlink(TEMP_METADATA_PATH);
     unlink(TEMP_COLOR_PATH);
+    unlink(TEMP_FINGERPRINT_PATH);
 }
 
 static esp_err_t remove_recovery_file(const char *path)
@@ -928,7 +949,7 @@ static esp_err_t commit_clip_with_retry(const char *staging, const staged_clip_t
     return result;
 }
 
-static esp_err_t recover_staged_clip(void)
+static esp_err_t recover_staged_clip(staged_clip_t *published)
 {
     staged_clip_t clip;
     esp_err_t result = read_marker(TEMP_COMMIT_PATH, true, &clip);
@@ -963,6 +984,7 @@ static esp_err_t recover_staged_clip(void)
     }
     result = commit_clip_with_retry(TEMP_PATH, &clip);
     if (result == ESP_OK) {
+        *published = clip;
         ESP_LOGI(TAG, "Recovered recording %" PRIu32, clip.recording.id);
     }
     return result;
@@ -980,6 +1002,9 @@ static esp_err_t publish_capture(const staged_clip_t *clip, bool *published)
     *published = true;
     const esp_err_t intent_result = remove_recovery_file(CAPTURE_INTENT_PATH);
     const esp_err_t marker_result = remove_recovery_file(TEMP_COMMIT_PATH);
+    if (intent_result == ESP_OK && marker_result == ESP_OK) {
+        save_clip_fingerprint(clip);
+    }
     return intent_result != ESP_OK ? intent_result : marker_result;
 }
 
@@ -1439,6 +1464,27 @@ esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t c
     return result;
 }
 
+static esp_err_t audio_file_stamp(FILE *file, uint8_t stamp[SYNC_STAMP_BYTES])
+{
+    // Bind small sidecars to the immutable file size, Ogg stream header and final payload.
+    if (fseek(file, 0, SEEK_END) != 0) {
+        return ESP_FAIL;
+    }
+    const long length = ftell(file);
+    if (length >= 0 && length < OGG_HEADER_BYTES + SYNC_TAIL_BYTES) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    uint8_t *header = stamp + SYNC_PREFIX_BYTES;
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0 || fread(header, 1, SYNC_HEADER_BYTES, file) != SYNC_HEADER_BYTES ||
+        fseek(file, -SYNC_TAIL_BYTES, SEEK_END) != 0 ||
+        fread(header + SYNC_HEADER_BYTES, 1, SYNC_TAIL_BYTES, file) != SYNC_TAIL_BYTES) {
+        return ESP_FAIL;
+    }
+    stamp[0] = SYNC_VERSION;
+    write_le_u32(stamp + 1, length);
+    return memcmp(header, "OggS", 4) == 0 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+}
+
 static esp_err_t clip_sync_stamp(uint32_t id, uint8_t stamp[SYNC_STAMP_BYTES])
 {
     const audio_store_status_t current = audio_store_status();
@@ -1454,26 +1500,111 @@ static esp_err_t clip_sync_stamp(uint32_t id, uint8_t stamp[SYNC_STAMP_BYTES])
     if (!file) {
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
-    esp_err_t result = ESP_FAIL;
-    // Bind the marker to the immutable file size, Ogg stream header and final payload.
-    uint8_t *header = stamp + SYNC_PREFIX_BYTES;
-    if (fseek(file, 0, SEEK_END) == 0) {
-        const long length = ftell(file);
-        if (length >= 0 && length < OGG_HEADER_BYTES + SYNC_TAIL_BYTES) {
-            result = ESP_ERR_INVALID_RESPONSE;
-        } else if (length >= 0 && fseek(file, 0, SEEK_SET) == 0 &&
-                   fread(header, 1, SYNC_HEADER_BYTES, file) == SYNC_HEADER_BYTES &&
-                   fseek(file, -SYNC_TAIL_BYTES, SEEK_END) == 0 &&
-                   fread(header + SYNC_HEADER_BYTES, 1, SYNC_TAIL_BYTES, file) == SYNC_TAIL_BYTES) {
-            stamp[0] = SYNC_VERSION;
-            const uint32_t bytes = length;
-            for (size_t i = 0; i < sizeof(bytes); ++i) {
-                stamp[1 + i] = bytes >> (i * 8);
-            }
-            result = memcmp(header, "OggS", 4) == 0 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
-        }
-    }
+    const esp_err_t result = audio_file_stamp(file, stamp);
     fclose(file);
+    return result;
+}
+
+static bool hash_clip(FILE *file, uint32_t bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
+{
+    if (fseek(file, 0, SEEK_SET) != 0) {
+        return false;
+    }
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    bool hashed = mbedtls_sha256_starts(&sha, 0) == 0;
+    uint8_t block[512];
+    while (hashed && bytes) {
+        const size_t size = bytes < sizeof(block) ? bytes : sizeof(block);
+        hashed = fread(block, 1, size, file) == size && mbedtls_sha256_update(&sha, block, size) == 0;
+        bytes -= size;
+    }
+    hashed = hashed && fgetc(file) == EOF && !ferror(file) && mbedtls_sha256_finish(&sha, digest) == 0;
+    mbedtls_sha256_free(&sha);
+    return hashed;
+}
+
+static void save_clip_fingerprint(const staged_clip_t *clip)
+{
+    const uint32_t id = clip->recording.id;
+    char path[32];
+    fingerprint_path(path, id);
+    remove_clip_sidecar(path);
+    clip_path(path, id);
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return;
+    }
+    uint8_t record[FINGERPRINT_BYTES] = { FINGERPRINT_VERSION };
+    uint8_t *stamp = record + FINGERPRINT_STAMP_OFFSET;
+    const bool hashed = audio_file_stamp(file, stamp) == ESP_OK && read_le_u32(stamp + 1) == clip->bytes &&
+                        hash_clip(file, clip->bytes, record + FINGERPRINT_SHA_OFFSET);
+    const bool closed = fclose(file) == 0;
+    if (!hashed || !closed) {
+        ESP_LOGW(TAG, "Could not hash recording %" PRIu32, id);
+        return;
+    }
+    write_le_u32(record + FINGERPRINT_ID_OFFSET, id);
+    write_le_u32(record + FINGERPRINT_CRC_OFFSET, ogg_crc32(record, FINGERPRINT_CRC_OFFSET));
+    fingerprint_path(path, id);
+    if (save_clip_sidecar(TEMP_FINGERPRINT_PATH, path, record, sizeof(record)) != ESP_OK) {
+        unlink(TEMP_FINGERPRINT_PATH);
+        ESP_LOGW(TAG, "Could not store fingerprint for recording %" PRIu32, id);
+    }
+}
+
+static esp_err_t read_clip_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
+{
+    const audio_store_status_t current = audio_store_status();
+    if (!current.ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (id > current.latest_id) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    char path[32];
+    fingerprint_path(path, id);
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    }
+    uint8_t record[FINGERPRINT_BYTES];
+    const bool complete = fread(record, 1, sizeof(record), file) == sizeof(record) && fgetc(file) == EOF;
+    const bool read_error = ferror(file);
+    if (fclose(file) != 0 || read_error) {
+        return ESP_FAIL;
+    }
+    if (!complete || record[0] != FINGERPRINT_VERSION || read_le_u32(record + FINGERPRINT_ID_OFFSET) != id ||
+        read_le_u32(record + FINGERPRINT_CRC_OFFSET) != ogg_crc32(record, FINGERPRINT_CRC_OFFSET)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint8_t stamp[SYNC_STAMP_BYTES];
+    const esp_err_t result = clip_sync_stamp(id, stamp);
+    if (result == ESP_ERR_INVALID_RESPONSE) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (memcmp(record + FINGERPRINT_STAMP_OFFSET, stamp, sizeof(stamp)) != 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    *bytes = read_le_u32(stamp + 1);
+    memcpy(digest, record + FINGERPRINT_SHA_OFFSET, AUDIO_STORE_SHA256_BYTES);
+    return ESP_OK;
+}
+
+esp_err_t audio_store_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
+{
+    if (id == 0 || !bytes || !digest) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!clip_files_lock) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(clip_files_lock, portMAX_DELAY);
+    const esp_err_t result = read_clip_fingerprint(id, bytes, digest);
+    xSemaphoreGive(clip_files_lock);
     return result;
 }
 
@@ -1632,6 +1763,8 @@ static esp_err_t remove_acknowledged_clip(uint32_t id)
     metadata_path(path, id);
     remove_clip_sidecar(path);
     color_path(path, id);
+    remove_clip_sidecar(path);
+    fingerprint_path(path, id);
     remove_clip_sidecar(path);
     sync_path(path, id);
     remove_clip_sidecar(path);

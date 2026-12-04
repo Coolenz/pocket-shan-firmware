@@ -11,6 +11,16 @@ const memoScript = readFileSync(join(__dirname, '../web/memo.js'), 'utf8');
 const { createRecordingClip } = runInContext(`${memoScript}\nzhihuRecordingMemo`, createContext({}));
 const view = (buffer) => new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 
+function clipDigestResponse(id, file, digest = createHash('sha256').update(file).digest()) {
+  const data = new Uint8Array(49).subarray(4, 45);
+  const response = view(data);
+  response.setUint8(0, 1);
+  response.setUint32(1, id, true);
+  response.setUint32(5, file.length, true);
+  data.set(digest, 9);
+  return response;
+}
+
 function oggPage(body, sequence, flags) {
   const segmentCount = Math.floor(body.length / 255) + 1;
   const page = Buffer.alloc(27 + segmentCount + body.length);
@@ -89,7 +99,7 @@ function controlledTimers() {
   };
 }
 
-function checkpointFixture({ failAppend = false } = {}) {
+function checkpointFixture({ failAppend = false, beforeRemove } = {}) {
   const saved = new Map();
   const attempts = [];
   const removals = [];
@@ -111,6 +121,7 @@ function checkpointFixture({ failAppend = false } = {}) {
       return true;
     },
     async remove(key, token) {
+      if (beforeRemove) await beforeRemove(key, token);
       const id = keyFor(key);
       if (saved.get(id)?.token !== token) return false;
       removals.push(token);
@@ -122,7 +133,7 @@ function checkpointFixture({ failAppend = false } = {}) {
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
-  beforeArchiveAttempt = () => {}, getFreeBytes = () => 1024 ** 2 } = {}) {
+  beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2 } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -138,6 +149,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const archive = [];
   const archiveReads = [];
   const archiveAttempts = [];
+  const digestQueries = [];
   const removalMarkers = new Set();
   const removalLocks = new Set();
   const removalKey = (deviceId, id, digest) => JSON.stringify([deviceId, id, digest]);
@@ -207,6 +219,11 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
           (!digest || entry.digest === digest));
       },
       async list() { return [...archive]; },
+      async removedDigests(deviceId, id) {
+        await beforeRemovedDigests(deviceId, id);
+        return [...removalMarkers].map((key) => JSON.parse(key)).filter(([device, clipId]) =>
+          device === deviceId && clipId === id).map(([, , digest]) => digest);
+      },
       async withRemovalLock(deviceId, id, digest, operation) {
         const key = removalKey(deviceId, id, digest);
         if (removalLocks.has(key)) throw Object.assign(new Error('Recording is locked'), { name: 'RecordingRemovalBusyError' });
@@ -256,7 +273,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
     blockUnavailable = () => false, directoryUnavailable = () => false,
-    lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false } = {}) {
+    lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false, clipDigest } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
     const gatt = { connected: true, disconnect() { ++forcedDisconnects; disconnect(); } };
     const current = { device: { id: 'S3', gatt }, command: { writeValueWithResponse: writeCommand } };
@@ -282,6 +299,11 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     let request;
     transfer.writeValueWithResponse = async (bytes) => {
       request = bytes instanceof DataView ? bytes : view(bytes);
+      if (request.getUint8(0) === 7) {
+        assert.equal(request.byteLength, 5);
+        digestQueries.push(request.getUint32(1, true));
+        if (!clipDigest) throw new Error('Firmware does not support clip digests');
+      }
     };
     transfer.readValue = async () => {
       const code = request.getUint8(0);
@@ -299,6 +321,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
         return data;
       }
       const id = request.getUint32(1, true);
+      if (code === 7) return clipDigest(id, files.get(id));
       if (code === 2) {
         const offset = request.getUint32(5, true);
         reads.push([id, offset]);
@@ -376,7 +399,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   return {
-    archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files,
+    archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, digestQueries, directoryReads, el, enqueueGatt, files,
     metadataReads, receipts,
     markRemoved: (...key) => removalMarkers.add(removalKey(...key)),
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
@@ -1096,6 +1119,181 @@ test('receives initial and newly listed recordings, committing bytes before ACK'
   await until(() => panel.writes.length === 6, 'new recording never archived');
   assert.deepEqual(panel.writes.slice(3), [['ARCHIVE START', 8], ['ARCHIVE COMMIT', 8], ['ACK', 8]]);
   assert.equal(panel.windows.filter(([id, offset]) => id === 7 && offset === 0).length, 1);
+});
+
+test('a matching board digest skips audio I/O and only manual download restores the recording', async () => {
+  const archived = [];
+  const panel = makePanel({ onArchived: (clip) => archived.push(clip.id) });
+  const original = recording(0xa1);
+  const digest = createHash('sha256').update(original).digest('hex');
+  panel.markRemoved('S3', 8, digest);
+  panel.files.set(8, original);
+  panel.files.set(7, original);
+  await panel.connect({ clipDigest: clipDigestResponse });
+  await until(() => panel.receipts.has(7), 'a following clip still downloads and receives an ACK');
+  assert.deepEqual(panel.digestQueries, [8], 'another ID with the same content has no marker');
+  assert.deepEqual(panel.archiveAttempts.map(({ id }) => id), [7]);
+  assert.deepEqual(panel.windows.map(([id]) => id), [7, 7, 7]);
+  assert.deepEqual(panel.reads, []);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(archived, [7]);
+  assert.deepEqual(panel.memoSelections.map(({ id }) => id), [7]);
+
+  const clips = panel.el('audio-clips');
+  clips.value = '8';
+  clips.emit('change');
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled, 'the removed recording is still available for manual download');
+  await download.emit('click');
+  assert.deepEqual(panel.digestQueries, [8], 'manual download does not query a digest');
+  assert.equal(panel.isMarkedRemoved('S3', 8, digest), false);
+  assert.equal(panel.receipts.has(8), true);
+  assert.ok(panel.windows.some(([id, offset]) => id === 8 && offset === 0));
+  assert.deepEqual(Buffer.from(await panel.archive.find(({ id }) => id === 8).blob.arrayBuffer()), original);
+});
+
+test('missing, malformed, different, or unsupported board digests fall back to the entire recording', async (t) => {
+  const original = recording(0xa2);
+  const replacement = recording(0xa3);
+  const removed = createHash('sha256').update(original).digest();
+  const replacementDigest = createHash('sha256').update(replacement).digest('hex');
+  const invalidVersion = (id, file) => {
+    const result = clipDigestResponse(id, file, removed);
+    result.setUint8(0, 2);
+    return result;
+  };
+  for (const [label, clipDigest] of [
+    ['empty reply', () => view(new Uint8Array(0))],
+    ['truncated reply', () => view(new Uint8Array(40))],
+    ['wrong version', invalidVersion],
+    ['wrong ID', (id, file) => clipDigestResponse(id + 1, file, removed)],
+    ['wrong size', (id, file) => clipDigestResponse(id, file.subarray(1), removed)],
+    ['different digest for the same ID and size', clipDigestResponse],
+    ['legacy write rejection', undefined],
+  ]) {
+    await t.test(label, async () => {
+      const panel = makePanel();
+      panel.markRemoved('S3', 8, removed.toString('hex'));
+      panel.files.set(8, replacement);
+      await panel.connect({ clipDigest });
+      await until(() => panel.receipts.has(8), 'changed or uncertain content must complete a verified download');
+      assert.deepEqual(panel.digestQueries, [8]);
+      assert.deepEqual(panel.windows, [[8, 0], [8, 4096], [8, 8192]]);
+      assert.deepEqual(panel.archiveAttempts, [{ id: 8, digest: replacementDigest, automatic: true }]);
+      assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), replacement);
+      assert.equal(panel.isMarkedRemoved('S3', 8, removed.toString('hex')), true);
+    });
+  }
+});
+
+test('disconnect during marker lookup or digest read cannot start another operation on the old link', async (t) => {
+  for (const phase of ['marker lookup', 'digest read']) {
+    await t.test(phase, async () => {
+      const waiting = deferred();
+      const unblock = deferred();
+      async function pause() {
+        waiting.resolve();
+        await unblock.promise;
+      }
+      const panel = makePanel({ beforeRemovedDigests: phase === 'marker lookup' ? pause : undefined });
+      const original = recording(0xa4);
+      panel.markRemoved('S3', 8, createHash('sha256').update(original).digest('hex'));
+      panel.files.set(8, original);
+      await panel.connect({ async clipDigest(id, file) {
+        if (phase === 'digest read') await pause();
+        return clipDigestResponse(id, file);
+      } });
+      await waiting.promise;
+      panel.disconnect();
+      unblock.resolve();
+      await wait(0);
+      assert.deepEqual(panel.digestQueries, phase === 'digest read' ? [8] : []);
+      assert.deepEqual(panel.windows, []);
+      assert.deepEqual(panel.reads, []);
+      assert.deepEqual(panel.writes, []);
+    });
+  }
+});
+
+test('a resumed automatic download rechecks the board digest before requesting more audio', async () => {
+  const checkpoints = checkpointFixture();
+  const panel = makePanel({ checkpoints });
+  const original = recording(0xa5);
+  const key = { deviceId: 'S3', id: 8, bytes: original.length };
+  panel.files.set(8, original);
+  await panel.connect({ interruptAt: 4096 });
+  await until(() => panel.windows.length === 2, 'initial automatic transfer is interrupted after a window');
+  const firstLinkWindows = [...panel.windows];
+  const saved = await checkpoints.get(key);
+  assert.equal(saved?.received, 4096, 'the interrupted link left a durable checkpoint');
+  panel.markRemoved('S3', 8, createHash('sha256').update(original).digest('hex'));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  await until(() => /可手动下载恢复/.test(panel.el('audio-transfer-status').textContent),
+    'the reopened link skips the recording by its board digest');
+  assert.deepEqual(panel.digestQueries, [8]);
+  assert.deepEqual(panel.windows, firstLinkWindows);
+  assert.deepEqual(panel.reads, []);
+  assert.deepEqual(panel.writes, []);
+  assert.equal(await checkpoints.get(key), undefined);
+  assert.deepEqual(checkpoints.removals, [saved.token]);
+  assert.equal(panel.hasStatusListener(), true, 'the new connection remains active after checkpoint cleanup');
+});
+
+test('a board digest match cannot remove a checkpoint it did not adopt', async () => {
+  const checkpoints = checkpointFixture();
+  const panel = makePanel({ checkpoints });
+  const original = recording(0xa6);
+  const key = { deviceId: 'S3', id: 8, bytes: original.length };
+  await checkpoints.append(key, 'another-page', 0, original.subarray(0, 4096));
+  panel.files.set(8, original);
+  panel.markRemoved('S3', 8, createHash('sha256').update(original).digest('hex'));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  await until(() => /可手动下载恢复/.test(panel.el('audio-transfer-status').textContent),
+    'the recording is skipped without downloading audio');
+  assert.deepEqual(panel.windows, []);
+  assert.deepEqual(panel.reads, []);
+  assert.deepEqual(checkpoints.removals, []);
+  assert.equal((await checkpoints.get(key))?.token, 'another-page');
+});
+
+test('a delayed checkpoint cleanup after a digest match leaves the latest link and preview in place', async () => {
+  const removing = deferred();
+  const finishRemoval = deferred();
+  const checkpoints = checkpointFixture({ async beforeRemove({ id }) {
+    if (id === 8) {
+      removing.resolve();
+      await finishRemoval.promise;
+    }
+  } });
+  const panel = makePanel({ checkpoints });
+  const original = recording(0xa7);
+  const key = { deviceId: 'S3', id: 8, bytes: original.length };
+  panel.files.set(8, original);
+  await panel.connect({ interruptAt: 4096 });
+  await until(() => panel.windows.length === 2, 'first link disconnects after writing its checkpoint');
+  const saved = await checkpoints.get(key);
+  assert.equal(saved?.received, 4096);
+  panel.markRemoved('S3', 8, createHash('sha256').update(original).digest('hex'));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  await removing.promise;
+
+  try {
+    panel.disconnect();
+    panel.files.delete(8);
+    panel.files.set(9, recording(0xa8));
+    await panel.connect();
+    await until(() => panel.receipts.has(9), 'latest link archives and acknowledges its recording');
+    const preview = panel.preview();
+    assert.ok(preview);
+    finishRemoval.resolve();
+    await until(() => checkpoints.removals.includes(saved.token), 'old token is reclaimed');
+    assert.equal(await checkpoints.get(key), undefined);
+    assert.equal(panel.preview(), preview);
+    assert.equal(panel.hasStatusListener(), true);
+    assert.doesNotMatch(panel.el('audio-transfer-status').textContent, /可手动下载恢复/);
+  } finally {
+    finishRemoval.resolve();
+  }
 });
 
 test('automatic receipt skips a marked recording, removes its checkpoint, and continues the queue', async () => {

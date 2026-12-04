@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -20,16 +21,33 @@ class AudioStoreNativeTests(unittest.TestCase):
         fixture = project / "tests" / "audio_store_native"
         store = project / "components" / "audio_store"
         bsp = project / "components" / "bsp"
+        idf_roots = [Path(r"D:\Espressif\frameworks\esp-idf-v5.5.4"), Path.home() / "esp" / "esp-idf"]
+        if os.environ.get("IDF_PATH"):
+            idf_roots.insert(0, Path(os.environ["IDF_PATH"]))
+        mbedtls = next((library for root in idf_roots
+                        if (library := root / "components" / "mbedtls" / "mbedtls" / "library" / "sha256.c").is_file()), None)
+        if mbedtls is None:
+            self.skipTest("Set IDF_PATH to ESP-IDF with its Mbed TLS sources to run the audio store test")
+        mbed_include = mbedtls.parent.parent / "include"
         with tempfile.TemporaryDirectory() as output_dir:
             output = Path(output_dir)
+            (output / "audio_hash_config.h").write_text("#define MBEDTLS_SHA256_C\n#define MBEDTLS_PLATFORM_C\n", encoding="ascii")
+            mbed_flags = ["-I", str(mbed_include), "-I", str(output), '-DMBEDTLS_CONFIG_FILE="audio_hash_config.h"']
+            mbed_objects = []
+            for source in (mbedtls, mbedtls.with_name("platform_util.c")):
+                obj = output / (source.stem + ".o")
+                # Older MinGW lacks SecureZeroMemory. Compile the portable Mbed TLS zeroization path.
+                platform = ["-U_WIN32"] if os.name == "nt" and source.stem == "platform_util" else []
+                subprocess.run([compiler, "-std=c11", *mbed_flags, *platform, "-c", str(source), "-o", str(obj)], check=True)
+                mbed_objects.append(str(obj))
             (output / "audio").mkdir()
             executable = output / "test_audio_store.exe"
             subprocess.run(
                 [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-                 "-Wno-sign-compare", "-I", str(fixture / "stubs"),
+                 "-Wno-sign-compare", *mbed_flags, "-I", str(fixture / "stubs"),
                  "-I", str(store / "include"), "-I", str(bsp / "include"),
                  "-include", str(fixture / "host_files.h"),
-                 str(fixture / "test_audio_store.c"), str(store / "audio_store.c"),
+                 str(fixture / "test_audio_store.c"), str(store / "audio_store.c"), *mbed_objects,
                  "-o", str(executable)],
                 check=True,
             )
@@ -49,6 +67,13 @@ class AudioStoreNativeTests(unittest.TestCase):
                 env = {**os.environ, "TOY_TEST_AUDIO_FAULT": fault}
                 result = subprocess.run([str(executable), scenario], cwd=directory, env=env, timeout=10)
                 self.assertEqual(result.returncode, 86 if crashed else 0)
+
+            def check_fingerprint(directory, clip_id, *, fault=""):
+                env = {**os.environ, "TOY_TEST_AUDIO_FAULT": fault}
+                result = subprocess.run([str(executable), f"fingerprint-read-{clip_id}"], cwd=directory, env=env,
+                                        capture_output=True, text=True, check=True, timeout=10)
+                data = (directory / "audio" / f"{clip_id:08x}.opus").read_bytes()
+                self.assertEqual(result.stdout.split(), [str(len(data)), hashlib.sha256(data).hexdigest()])
 
             prefix = output / "capture-prefix"
             (prefix / "audio").mkdir(parents=True)
@@ -76,6 +101,38 @@ class AudioStoreNativeTests(unittest.TestCase):
                 (directory / "audio").mkdir(parents=True)
                 run(directory, seed)
                 return directory
+
+            directory = seeded_store("fingerprint")
+            audio = directory / "audio"
+            clip = audio / "00000001.opus"
+            fingerprint = audio / "00000001.sha"
+            original = clip.read_bytes()
+            sidecar = fingerprint.read_bytes()
+            # An I/O error on a large read must have no effect on a fingerprint lookup.
+            check_fingerprint(directory, 1, fault="fingerprint-read-io")
+            fingerprint.write_bytes(sidecar[:-1] + bytes([sidecar[-1] ^ 1]))
+            run(directory, "fingerprint-missing")
+            fingerprint.write_bytes(sidecar)
+            for damaged in (original[:-1], original[:14] + bytes([original[14] ^ 1]) + original[15:],
+                            original[:-1] + bytes([original[-1] ^ 1])):
+                clip.write_bytes(damaged)
+                run(directory, "fingerprint-missing")
+            clip.write_bytes(original)
+            orphan = audio / "0000000f.sha"
+            orphan.write_bytes(sidecar)
+            unused = audio / "digest.tmp"
+            unused.write_bytes(sidecar)
+            check_fingerprint(directory, 1)
+            self.assertFalse(orphan.exists())
+            self.assertFalse(unused.exists())
+            run(directory, "fingerprint-delete")
+            self.assertFalse(fingerprint.exists())
+            for fault in ("fingerprint-space", "fingerprint-read-io"):
+                with self.subTest(fingerprint_fault=fault):
+                    directory = output / fault
+                    (directory / "audio").mkdir(parents=True)
+                    run(directory, "fingerprint-failure", fault=fault)
+                    self.assertFalse((directory / "audio" / "00000001.sha").exists())
 
             def use_legacy_staging(directory):
                 audio = directory / "audio"
@@ -174,6 +231,8 @@ class AudioStoreNativeTests(unittest.TestCase):
                 with self.subTest(phase=phase):
                     directory = stage(phase, phase)
                     run(directory, "recovered")
+                    if phase != "after-audio":
+                        check_fingerprint(directory, 2)
 
             directory = stage("repeated-interruptions", "after-intent")
             for phase in ("after-metadata", "after-color", "after-audio"):
@@ -219,6 +278,7 @@ class AudioStoreNativeTests(unittest.TestCase):
             directory = stage("legacy-marker", "after-intent")
             use_legacy_staging(directory)
             run(directory, "recovered")
+            check_fingerprint(directory, 2)
 
             directory = stage("legacy-no-marker", "before-intent")
             use_legacy_staging(directory)

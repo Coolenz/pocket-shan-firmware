@@ -8,7 +8,8 @@ const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'audio_archive.js'), 'utf8');
 
 function openArchive(indexedDB, locks) {
-  return vm.runInNewContext(source + '\naudioArchive', { indexedDB, Blob, navigator: locks && { locks } });
+  const IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) };
+  return vm.runInNewContext(source + '\naudioArchive', { indexedDB, IDBKeyRange, Blob, navigator: locks && { locks } });
 }
 
 function storageFixture(locks, { version = 0, recordings = [] } = {}) {
@@ -18,6 +19,12 @@ function storageFixture(locks, { version = 0, recordings = [] } = {}) {
   const nextWrite = () => new Promise((resolve) => { finishWrite = resolve; });
   function matches([deviceId, id, digest]) {
     return (row) => row.deviceId === deviceId && row.id === id && row.digest === digest;
+  }
+  function compareKeys(left, right) {
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+    }
+    return 0;
   }
   const db = {
     createObjectStore(name, { keyPath }) {
@@ -36,8 +43,14 @@ function storageFixture(locks, { version = 0, recordings = [] } = {}) {
     },
     transaction(scope, mode, options) {
       const names = typeof scope === 'string' ? [scope] : Array.from(scope);
-      assert.deepEqual(names, mode === 'readwrite' ? ['recordings', 'removed'] : ['recordings']);
-      if (mode === 'readwrite') assert.equal(options.durability, 'strict');
+      if (mode === 'readwrite') {
+        assert.deepEqual(names, ['recordings', 'removed']);
+        assert.equal(options.durability, 'strict');
+      } else {
+        assert.equal(mode, 'readonly');
+        assert.equal(names.length, 1);
+        assert.ok(['recordings', 'removed'].includes(names[0]));
+      }
       const mutations = [];
       let reading = 0;
       let completed = false;
@@ -47,6 +60,14 @@ function storageFixture(locks, { version = 0, recordings = [] } = {}) {
           return {
             get: (key) => read(tables.get(name).find(matches(key))),
             getAll: () => read(tables.get(name).slice()),
+            getAllKeys({ lower, upper }) {
+              assert.equal(name, 'removed');
+              assert.equal(mode, 'readonly');
+              assert.deepEqual(names, ['removed']);
+              const keys = tables.get(name).map(({ deviceId, id, digest }) => [deviceId, id, digest]);
+              return read(keys.filter((key) => compareKeys(key, lower) >= 0 && compareKeys(key, upper) <= 0)
+                .sort(compareKeys));
+            },
             index(index) {
               assert.equal(name, 'recordings');
               assert.equal(index, 'byClip');
@@ -219,6 +240,35 @@ test('removes only the exact recording after commit and accepts repeated removal
   (await repeat).commit();
   assert.equal(await alreadyAbsent, undefined);
   assert.equal((await archive.get(target.deviceId, target.id)).digest, sameClip.digest);
+});
+
+test('lists removal digests only for the exact device and recording ID', async () => {
+  const { archive, nextWrite } = storageFixture();
+  const first = entry('s3', '0'.repeat(64), 10);
+  const last = entry('s3', 'f'.repeat(64), 20);
+  const otherDevice = entry('s30', 'a'.repeat(64), 30);
+  const otherId = { ...entry('s3', 'b'.repeat(64), 40), id: 8 };
+
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 7)), []);
+  for (const { deviceId, id, digest } of [last, otherDevice, otherId, first]) {
+    const pending = nextWrite();
+    const removal = archive.remove(deviceId, id, digest);
+    (await pending).commit();
+    await removal;
+  }
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 7)), [first.digest, last.digest]);
+  assert.deepEqual(Array.from(await archive.removedDigests('s30', 7)), [otherDevice.digest]);
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 8)), [otherId.digest]);
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 6)), []);
+  await assert.rejects(archive.removedDigests('', 7), /标识无效/);
+  await assert.rejects(archive.removedDigests('s3', 0), /标识无效/);
+
+  const pending = nextWrite();
+  const restoring = archive.put(first);
+  (await pending).commit();
+  await restoring;
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 7)), [last.digest]);
+  assert.deepEqual(Array.from(await archive.removedDigests('s3', 8)), [otherId.digest]);
 });
 
 test('an aborted recording removal keeps the original recording', async () => {

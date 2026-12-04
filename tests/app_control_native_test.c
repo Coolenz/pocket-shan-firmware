@@ -11,6 +11,7 @@ static bool queued;
 static unsigned record_starts, available_record_starts, record_stops;
 static unsigned metadata_color_reads;
 static esp_err_t metadata_color_result;
+static esp_err_t fingerprint_result;
 static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
 static unsigned feed_updates;
 static uint8_t guide_wire[3];
@@ -308,6 +309,18 @@ audio_store_status_t audio_store_status(void)
 }
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count) { abort(); }
+esp_err_t audio_store_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
+{
+    assert(id == 0x0102);
+    if (fingerprint_result != ESP_OK) {
+        return fingerprint_result;
+    }
+    *bytes = 0x0231a5;
+    for (size_t i = 0; i < AUDIO_STORE_SHA256_BYTES; ++i) {
+        digest[i] = 0x80 + i;
+    }
+    return ESP_OK;
+}
 esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata)
 {
     assert(id == 42);
@@ -729,6 +742,29 @@ static void check_audio_metadata_transfer(void)
     assert(count == sizeof(expected) && memcmp(reply, expected, count) == 0 && metadata_color_reads == 2);
 }
 
+static void check_audio_fingerprint_transfer(void)
+{
+    const uint8_t request[] = {7, 0x02, 0x01, 0, 0};
+    const uint8_t header[] = {1, 0x02, 0x01, 0, 0, 0xa5, 0x31, 0x02, 0};
+    uint8_t reply[41];
+    size_t count = SIZE_MAX;
+
+    fingerprint_result = ESP_OK;
+    assert(transfer_audio(request, sizeof(request), reply, sizeof(reply) - 1, &count) == ESP_ERR_INVALID_SIZE);
+    assert(count == SIZE_MAX);
+    assert(transfer_audio(request, sizeof(request), reply, sizeof(reply), &count) == ESP_OK);
+    assert(count == sizeof(reply) && memcmp(reply, header, sizeof(header)) == 0);
+    for (size_t i = 0; i < AUDIO_STORE_SHA256_BYTES; ++i) {
+        assert(reply[sizeof(header) + i] == 0x80 + i);
+    }
+
+    fingerprint_result = ESP_ERR_NOT_FOUND;
+    assert(transfer_audio(request, sizeof(request), reply, sizeof(reply), &count) == ESP_OK && count == 0);
+    fingerprint_result = ESP_FAIL;
+    count = SIZE_MAX;
+    assert(transfer_audio(request, sizeof(request), reply, sizeof(reply), &count) == ESP_FAIL && count == SIZE_MAX);
+}
+
 int main(void)
 {
     commands = &pending;
@@ -817,6 +853,7 @@ int main(void)
     check_archive_startup();
     check_restart_finishes_current_breath();
     check_audio_metadata_transfer();
+    check_audio_fingerprint_transfer();
     puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
     puts("Feed control passed: tagged results, busy and expired waits, and nose recording priority");
     puts("Guide stop passed: BLE and nose retain the deadline sample once, with stop haptics and history replay");

@@ -598,6 +598,9 @@ static void check_historical_long_recording(void)
     finish_task();
     check_idle(1, 1, ESP_OK);
     check_recording(1, 3, FRAMES);
+    uint32_t length;
+    uint8_t digest[AUDIO_STORE_SHA256_BYTES];
+    assert(audio_store_fingerprint(1, &length, digest) == ESP_ERR_NOT_FOUND);
     puts("Audio store passed: a historical 600 s Ogg clip and metadata remain readable");
 }
 
@@ -772,6 +775,7 @@ static void check_no_staging_files(void)
     assert(stat("/audio/capture.intent", &info) != 0);
     assert(stat("/audio/metadata.tmp", &info) != 0);
     assert(stat("/audio/color.tmp", &info) != 0);
+    assert(stat("/audio/digest.tmp", &info) != 0);
 }
 
 static void check_next_recording(uint32_t id)
@@ -1104,9 +1108,34 @@ static void check_initial_format(const char *scenario)
     assert(mount_calls == (initialize ? 2 : 1) && format_calls == (initialize ? 1 : 0));
 }
 
+static void check_fingerprint(uint32_t id)
+{
+    uint32_t length;
+    uint8_t digest[AUDIO_STORE_SHA256_BYTES];
+    assert(audio_store_fingerprint(0, &length, digest) == ESP_ERR_INVALID_ARG);
+    assert(audio_store_fingerprint(id, NULL, digest) == ESP_ERR_INVALID_ARG);
+    assert(audio_store_fingerprint(id, &length, NULL) == ESP_ERR_INVALID_ARG);
+    assert(audio_store_fingerprint(id, &length, digest) == ESP_OK);
+    printf("%lu ", (unsigned long)length);
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        printf("%02x", (unsigned)digest[i]);
+    }
+    puts("");
+}
+
+static void check_fingerprint_unavailable(void)
+{
+    uint32_t length;
+    uint8_t digest[AUDIO_STORE_SHA256_BYTES];
+    assert(audio_store_fingerprint(1, &length, digest) == ESP_ERR_NOT_FOUND);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
+    uint32_t length;
+    uint8_t digest[AUDIO_STORE_SHA256_BYTES];
+    assert(audio_store_fingerprint(1, &length, digest) == ESP_ERR_INVALID_STATE);
     if (strcmp(argv[1], "historical") == 0) {
         check_historical_long_recording();
         return 0;
@@ -1119,6 +1148,25 @@ int main(int argc, char **argv)
     finish_task();
     if (strcmp(argv[1], "record") == 0) {
         record();
+    } else if (strcmp(argv[1], "fingerprint-failure") == 0) {
+        assert(audio_store_record_with_color(1, 3, recording_color) == ESP_OK);
+        finish_task();
+        check_idle(1, 1, ESP_OK);
+        check_recording(1, 3, 1000 / FRAME_MS);
+        check_color(1, recording_color);
+        check_fingerprint_unavailable();
+        check_no_staging_files();
+    } else if (strcmp(argv[1], "fingerprint-missing") == 0) {
+        check_fingerprint_unavailable();
+    } else if (strcmp(argv[1], "fingerprint-delete") == 0) {
+        const uint32_t bytes = check_recording(1, 3, 1000 / FRAME_MS);
+        assert(audio_store_acknowledge(1, bytes) == ESP_OK);
+        assert(audio_store_delete(1) == ESP_OK);
+        check_fingerprint_unavailable();
+        struct stat info;
+        assert(stat("/audio/00000001.sha", &info) != 0);
+    } else if (strncmp(argv[1], "fingerprint-read-", 17) == 0) {
+        check_fingerprint(strtoul(argv[1] + 17, NULL, 10));
     } else if (strcmp(argv[1], "seed-low-space") == 0) {
         assert(audio_store_record_available(3, NULL) == ESP_OK);
         finish_task();

@@ -6,7 +6,7 @@
 
 #include "esp_err.h"
 
-enum { AUDIO_STORE_MAX_SECONDS = 60 };
+enum { AUDIO_STORE_MAX_SECONDS = 60, AUDIO_STORE_SHA256_BYTES = 32 };
 
 typedef struct {
     bool ready;
@@ -46,6 +46,8 @@ esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max,
 // Returns ESP_ERR_NOT_FOUND for clips without matching metadata; storage I/O failures return ESP_FAIL.
 // With include_color, missing or invalid RGB still yields valid base metadata with has_color clear.
 esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata);
+// Returns ESP_ERR_NOT_FOUND when a stored digest is absent or does not match the clip binding.
+esp_err_t audio_store_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES]);
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count);
 // Confirms receipt of the complete file. The clip and its recording metadata stay on the board.
 esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes);

@@ -36,8 +36,9 @@ enum {
     CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
     CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL, CMD_START_FINITE_GUIDE,
     TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
-    TRANSFER_METADATA_COLOR,
+    TRANSFER_METADATA_COLOR, TRANSFER_FINGERPRINT,
     AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
+    AUDIO_FINGERPRINT_HEADER_LEN = 9, AUDIO_FINGERPRINT_LEN = AUDIO_FINGERPRINT_HEADER_LEN + AUDIO_STORE_SHA256_BYTES,
     MODE_IDLE = 0, MODE_GUIDE, MODE_FEED, MODE_RECORD,
     APP_START_TIMEOUT_MS = 2000,
     TOY_RESTART_QUIESCE_MS = 40,
@@ -186,6 +187,26 @@ static esp_err_t transfer_audio(const uint8_t *packet, size_t length, uint8_t *d
 {
     if (length == 9 && packet[0] == TRANSFER_READ) {
         return audio_store_read(read_u32(packet + 1), read_u32(packet + 5), data, capacity, count);
+    }
+    if (length == 5 && packet[0] == TRANSFER_FINGERPRINT) {
+        if (capacity < AUDIO_FINGERPRINT_LEN) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        const uint32_t id = read_u32(packet + 1);
+        uint32_t bytes;
+        const esp_err_t result = audio_store_fingerprint(id, &bytes, data + AUDIO_FINGERPRINT_HEADER_LEN);
+        if (result == ESP_ERR_NOT_FOUND) {
+            *count = 0;
+            return ESP_OK;
+        }
+        if (result != ESP_OK) {
+            return result;
+        }
+        data[0] = WIRE_VERSION;
+        write_u32(data + 1, id);
+        write_u32(data + 5, bytes);
+        *count = AUDIO_FINGERPRINT_LEN;
+        return ESP_OK;
     }
     if (length == 5 && (packet[0] == TRANSFER_METADATA || packet[0] == TRANSFER_METADATA_COLOR) &&
         capacity >= AUDIO_METADATA_LEN) {

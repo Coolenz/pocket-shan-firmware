@@ -499,6 +499,20 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return Boolean(receipt.getUint8(0) & 1);
   }
 
+  function digestHex(bytes) {
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function readClipDigest(current, file) {
+    try {
+      const data = await exchange(current, clipRequest(7, file));
+      if (data.byteLength === 41 && data.getUint8(0) === 1 &&
+          data.getUint32(1, true) === file.id && data.getUint32(5, true) === file.bytes) {
+        return digestHex(new Uint8Array(data.buffer, data.byteOffset + 9, 32));
+      }
+    } catch { /* Older firmware may reject the request. Verify the complete recording instead. */ }
+  }
+
   async function receiveMetadata(current, file) {
     try {
       const withColor = current.supportsEmotionColor;
@@ -1136,7 +1150,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const selected = selectedFile(current);
     if (downloadState?.resumeOnReconnect && matchesFile(current, selected)) {
       downloadState.resumeOnReconnect = false;
-      void downloadFile(current, selected, downloadState.automatic);
+      if (downloadState.automatic && autoReceive.checked) void receiveAutomatically(current, selected, true);
+      else void downloadFile(current, selected, downloadState.automatic);
       return;
     }
     if (!pausedTransfer(current, selected) &&
@@ -1158,30 +1173,57 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return true;
   }
 
-  async function receiveAutomatically(current, file) {
+  async function receiveAutomatically(current, file, resuming = false) {
     current.working = true;
     current.transferred.add(file.id);
     controls();
     let shouldDownload = false;
     try {
-      let saved;
+      const deviceId = current.session.device.id;
+      let removedDigests = [];
       try {
-        saved = await audioArchive.get(current.session.device.id, file.id);
-      } catch {
-        current.archiveUnavailable = true;
-        if (connection === current) transferStatus('本机录音库不可用，可手动下载并保存录音。');
-        return;
-      }
-      if (saved?.bytes === file.bytes && (!current.supportsDeliveryAck || await readReceipt(current, file)) &&
-          await matchesArchivedEdges(current, file, saved.blob)) {
-        if (!current.supportsRecordingControl) return;
-        if (!file.metadataReady && !await refreshMetadata(current, file)) {
-          if (current.supportsEmotionColor) throw new Error('暂时无法核对录音情绪色');
+        removedDigests = await audioArchive.removedDigests(deviceId, file.id);
+      } catch { /* The full download still checks the removal marker before saving. */ }
+      check(current);
+      if (removedDigests.length) {
+        const digest = await readClipDigest(current, file);
+        check(current);
+        if (removedDigests.includes(digest)) {
+          clearLocalCopy(current, file, digest);
+          if (matchesFile(current, file) && downloadState.automatic) {
+            const active = downloadState;
+            clearTransfer();
+            await discardCheckpoint(active);
+            check(current);
+          }
+          const selected = selectedFile(current);
+          if (selected?.id === file.id && selected.bytes === file.bytes) {
+            renderClipInfo(selected);
+            transferStatus('这段录音已从本机录音库移除。可手动下载恢复。');
+          }
           return;
         }
-        const emotionChanged = file.emotion !== undefined && file.emotion !== saved.emotion;
-        const colorChanged = file.emotionColor !== undefined && file.emotionColor !== saved.emotionColor;
-        if (!emotionChanged && !colorChanged) return;
+      } else if (!resuming) {
+        let saved;
+        try {
+          saved = await audioArchive.get(deviceId, file.id);
+        } catch {
+          current.archiveUnavailable = true;
+          if (connection === current) transferStatus('本机录音库不可用，可手动下载并保存录音。');
+          return;
+        }
+        check(current);
+        if (saved?.bytes === file.bytes && (!current.supportsDeliveryAck || await readReceipt(current, file)) &&
+            await matchesArchivedEdges(current, file, saved.blob)) {
+          if (!current.supportsRecordingControl) return;
+          if (!file.metadataReady && !await refreshMetadata(current, file)) {
+            if (current.supportsEmotionColor) throw new Error('暂时无法核对录音情绪色');
+            return;
+          }
+          const emotionChanged = file.emotion !== undefined && file.emotion !== saved.emotion;
+          const colorChanged = file.emotionColor !== undefined && file.emotionColor !== saved.emotionColor;
+          if (!emotionChanged && !colorChanged) return;
+        }
       }
       check(current);
       if (!autoReceive.checked || current.recording || current.stopping || pendingDeletion(current) ||
@@ -1228,8 +1270,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     if (file.metadataReady) Object.assign(active.file, { emotion: file.emotion, emotionColor: file.emotionColor });
     let entry;
     try {
-      const digestBytes = await crypto.subtle.digest('SHA-256', await active.blob.arrayBuffer());
-      const digest = Array.from(new Uint8Array(digestBytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const digest = digestHex(new Uint8Array(await crypto.subtle.digest('SHA-256', await active.blob.arrayBuffer())));
       entry = { deviceId: active.deviceId, id: file.id, bytes: file.bytes,
         name: active.name, blob: active.blob, emotion: active.file.emotion, emotionColor: active.file.emotionColor,
         savedAt: Date.now(), digest };

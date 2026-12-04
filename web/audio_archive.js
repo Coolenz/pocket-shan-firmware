@@ -41,17 +41,17 @@ const audioArchive = (() => {
     return opening;
   }
 
-  async function transact(mode, operation) {
+  async function transact(mode, operation, primaryStore = storeName) {
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
       const writing = mode === 'readwrite';
-      const scope = writing ? [storeName, removedStoreName] : storeName;
+      const scope = writing ? [storeName, removedStoreName] : primaryStore;
       const tx = db.transaction(scope, mode, writing ? { durability: 'strict' } : undefined);
       let request;
       tx.oncomplete = () => resolve(request?.result);
       tx.onabort = () => reject(tx.error || new Error('本地录音事务已中止'));
       try {
-        request = operation(tx.objectStore(storeName), writing ? tx.objectStore(removedStoreName) : undefined);
+        request = operation(tx.objectStore(primaryStore), writing ? tx.objectStore(removedStoreName) : undefined);
       } catch (error) {
         tx.abort();
         reject(error);
@@ -90,6 +90,13 @@ const audioArchive = (() => {
   async function list() {
     const entries = await transact('readonly', (store) => store.getAll());
     return entries.sort(newestFirst);
+  }
+
+  async function removedDigests(deviceId, id) {
+    const key = recordingKey(deviceId, id);
+    const range = IDBKeyRange.bound([...key, '0'.repeat(64)], [...key, 'f'.repeat(64)]);
+    const keys = await transact('readonly', (store) => store.getAllKeys(range), removedStoreName);
+    return keys.map(([, , digest]) => digest);
   }
 
   async function put({ deviceId, id, digest, bytes, name, blob, emotion, emotionColor, savedAt },
@@ -158,7 +165,7 @@ const audioArchive = (() => {
     }));
   }
 
-  return { get, list, put, remove, withRemovalLock };
+  return { get, list, put, remove, removedDigests, withRemovalLock };
 })();
 
 const audioCheckpoints = (() => {
