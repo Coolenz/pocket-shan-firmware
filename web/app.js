@@ -256,7 +256,7 @@ function recordObservation(current, write) {
   });
 }
 
-async function retryBreathSetup(link, active, operation) {
+async function retryGattSetup(link, active, operation) {
   const signal = link.controller.signal;
   for (const delay of [0, 200, 500, 1000]) {
     if (!active()) return;
@@ -300,11 +300,11 @@ async function observeBreaths(current, primary, link) {
     }
   };
   const reader = observationHistory.createBreathObservationReader(record);
-  const get = (number) => retryBreathSetup(link, active,
+  const get = (number) => retryGattSetup(link, active,
     () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
 
   const live = await get('a');
-  if (live && active()) await retryBreathSetup(link, active, () => observeGatt(link, live, reader.notify));
+  if (live && active()) await retryGattSetup(link, active, () => observeGatt(link, live, reader.notify));
   if (!active()) return;
 
   const replay = await get('b');
@@ -531,12 +531,16 @@ function optionalCharacteristic(primary, number) {
   });
 }
 
-async function observeGatt(link, source, render, readInitial = false) {
-  let notified = false;
-  const listener = (event) => {
-    if (linkActive(link) && render(event.target.value) !== false) {
-      notified = true;
-    }
+async function observeGatt(link, source, render, { readInitial = false, recoverSetup = false } = {}) {
+  let hasReport = false;
+  let readEvents;
+  const accept = (value) => {
+    if (linkActive(link) && render(value) !== false) hasReport = true;
+  };
+  const listener = ({ target }) => {
+    if (!linkActive(link)) return;
+    if (readEvents) readEvents.push(target.value);
+    else accept(target.value);
   };
   if (!linkActive(link)) return;
   const subscription = [source, listener];
@@ -548,16 +552,38 @@ async function observeGatt(link, source, render, readInitial = false) {
   source.addEventListener('characteristicvaluechanged', listener);
   link.listeners.push(subscription);
   try {
-    await enqueueGatt(async () => {
+    const run = (operation) => recoverSetup
+      ? retryGattSetup(link, () => linkActive(link), () => enqueueGatt(operation, link))
+      : enqueueGatt(operation, link);
+    const subscribed = await run(async () => {
       await source.startNotifications();
-      if (!readInitial || notified || !linkActive(link)) return;
-      try {
-        const value = await source.readValue();
-        if (!notified && linkActive(link)) render(value);
-      } catch (error) {
-        if (!notified) throw error;
-      }
-    }, link);
+      return true;
+    });
+    if (!linkActive(link)) return;
+    if (!subscribed) throw new Error('暂未订阅设备状态');
+    if (readInitial && !hasReport) {
+      const initial = await run(async () => {
+        if (hasReport) return true;
+        const events = readEvents = [];
+        let value;
+        let failure;
+        try {
+          value = await source.readValue();
+        } catch (error) {
+          failure = error;
+        } finally {
+          readEvents = undefined;
+        }
+        // Chrome also dispatches an event for the read result itself.
+        for (const packet of events) if (packet !== value) accept(packet);
+        if (!linkActive(link)) return;
+        if (failure && !hasReport) throw failure;
+        if (!hasReport) accept(value);
+        if (recoverSetup && !hasReport) throw new Error('设备状态格式无效');
+        return true;
+      });
+      if (linkActive(link) && !initial && !hasReport) throw new Error('暂未读到有效的设备状态');
+    }
     return detach;
   } catch (error) {
     detach();
@@ -566,23 +592,21 @@ async function observeGatt(link, source, render, readInitial = false) {
 }
 
 async function observeState(primary, link) {
+  const get = (number) => retryGattSetup(link, () => linkActive(link),
+    () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
   async function subscribe(source, extended) {
-    const detach = await observeGatt(link, source, (data) => {
+    await observeGatt(link, source, (data) => {
       const state = readState(data, extended);
       if (!state) return false;
       link.stateReport = state;
       if (session.command) renderState(state);
       return true;
-    }, true);
-    if (linkActive(link) && !link.stateReport) {
-      detach();
-      throw new Error('设备状态格式无效');
-    }
+    }, { readInitial: true, recoverSetup: true });
   }
 
   let extended;
   try {
-    extended = await enqueueGatt(() => optionalCharacteristic(primary, 0x10), link);
+    extended = await get(0x10);
     if (extended) {
       await subscribe(extended, true);
       return;
@@ -594,14 +618,16 @@ async function observeState(primary, link) {
     }
   }
   if (!linkActive(link)) return;
-  const legacy = await enqueueGatt(() => primary.getCharacteristic(characteristic(2)), link);
+  const legacy = await get(2);
+  if (!linkActive(link)) return;
+  if (!legacy) throw new Error('暂未找到设备状态特征');
   await subscribe(legacy, false);
 }
 
 async function observeOptionalDiagnostic(primary, link, number, render) {
   try {
     const source = await enqueueGatt(() => optionalCharacteristic(primary, number), link);
-    if (source) await observeGatt(link, source, render, true);
+    if (source) await observeGatt(link, source, render, { readInitial: true });
   } catch {
     // Optional diagnostics may be unavailable while other GATT features remain usable.
   }
@@ -643,12 +669,12 @@ async function attach(current) {
     await observeState(primary, link);
     await observeGatt(link, breath, renderBreath);
     if (hardware) {
-      await observeGatt(link, hardware, renderHardware, true);
+      await observeGatt(link, hardware, renderHardware, { readInitial: true });
     } else {
       el('hardware').hidden = true;
     }
     if (peripherals) {
-      await observeGatt(link, peripherals, renderPeripherals, true);
+      await observeGatt(link, peripherals, renderPeripherals, { readInitial: true });
     } else {
       renderPeripherals();
     }
