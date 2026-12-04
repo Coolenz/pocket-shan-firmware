@@ -522,6 +522,36 @@ static void check_finite_guide_wire(void)
     assert(guide_updates == running_updates + 1);
 }
 
+static void check_emotion_during_disconnected_guide(void)
+{
+    toy_t toy;
+    uint8_t mode = MODE_IDLE;
+    const bsp_inputs_t quiet = {0};
+    const uint8_t start[] = {WIRE_VERSION, CMD_START};
+    const uint8_t change[] = "EMOTION:1";
+    toy_init(&toy, 0);
+    ++current_session;
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    assert(dispatch(&toy, 0, &mode) && toy.phase == TOY_CALIBRATE);
+    assert(!toy_step(&toy, &quiet, 2000, NULL) && toy.phase == TOY_INHALE);
+
+    assert(queue_canteen_command(change, sizeof(change) - 1, current_session) == ESP_OK);
+    assert(dispatch(&toy, 2020, &mode) && toy.emotion == TOY_HAPPY && toy.phase == TOY_INHALE);
+    const bsp_outputs_t changed = toy_outputs(&toy, 3020);
+    assert(changed.red == 237 && changed.green == 183 && changed.blue == 195);
+
+    current_session = 0;
+    toy_breath_t breath = {0};
+    for (uint32_t now = 3020; now <= 16020; now += 20) {
+        assert(toy_step(&toy, &quiet, now, &breath) == (now == 14000));
+    }
+    assert(breath.count == 1 && breath.completed_at == 14000 && breath.preset == TOY_GUIDE_426);
+    ++current_session;
+    assert(toy.phase == TOY_INHALE && toy.emotion == TOY_HAPPY && !toy.guide_finite);
+    const bsp_outputs_t after = toy_outputs(&toy, 16020);
+    assert(after.red == changed.red && after.green == changed.green && after.blue == changed.blue);
+}
+
 static void check_feed_transactions(void)
 {
     toy_t toy;
@@ -913,6 +943,7 @@ int main(void)
     assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
     assert(!dispatch(&toy, 290, &last_mode) && !toy.feed_waiting);
     check_finite_guide_wire();
+    check_emotion_during_disconnected_guide();
     ++current_session;
     check_feed_transactions();
     check_nose_recording_precedes_queued_feed();
@@ -943,6 +974,7 @@ int main(void)
     puts("Guide stop passed: BLE and nose retain the deadline sample once, with stop haptics and history replay");
     puts("Pressure stop passed: one snapshot also delivers the independent nose press");
     puts("Guide disconnect passed: stale stops never sample early, an interrupted stop leaves guiding active");
+    puts("Emotion guide passed: manual color change persists and a full breath completes without a BLE session");
     puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
     puts("Nose boundary passed: a later independent press follows the new mode even when the deadline poll is late");

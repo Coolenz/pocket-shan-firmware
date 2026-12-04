@@ -89,7 +89,7 @@ python .\tools\usb_ota.py --port COM9
 
 开发板重新枚举时，USB 检查会显示实际响应的 COM 端口。若设备回复缺少备用 OTA 槽，可用 `usb_ota.py --layout` 只读核对当前分区表。
 
-引导、待机、录音、实物输入或板载记录专项验收如果同时指定 `--port`，工具先完成该串口的 USB OTA 检查。USB 检查失败时结束本轮专项验收。普通诊断可同时查看 USB 和 BLE 的独立结果。
+引导、情绪同步、待机、录音、实物输入或板载记录专项验收如果同时指定 `--port`，工具先完成该串口的 USB OTA 检查。USB 检查失败时结束本轮专项验收。普通诊断可同时查看 USB 和 BLE 的独立结果。
 
 从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令。阶段内按设备剩余时间核对 100 ms 脉冲及连续脉冲间的 80 ms 间隔。测试结束时发出停止指令，核对待机状态和两次停止提示。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
 
@@ -98,6 +98,8 @@ python .\tools\usb_ota.py --port COM9
 验收三轮练习时，运行 `python .\tools\check_s3.py --guide-test all --guide-three-rounds`。工具检查各节拍的三轮顺序、3 秒完成阶段和设备自动回待机。成功完成时由设备自行结束练习。
 
 运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
+
+验收情绪回报与断线持续引导时，断开网页蓝牙，让设备待机并保持松手，再运行 `python .\tools\check_s3.py --emotion-link-test`。工具从写入情绪命令前计时，要求 5 秒内收到目标情绪和输出色值。随后断开蓝牙 13 秒，重连同一设备核对启动标识、情绪、节拍和呼吸计数。工具会尝试停止本次引导，设备保留验收时选的新情绪。手机点击到实际灯环换色的时间按实物流程测量。
 
 从待机验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具经 BLE 完整下载录音，核对 Ogg 页 CRC、结束页和容器样本数。有可用 FFmpeg 时，还会解码并核对 48 kHz 单声道的实际样本数。FFmpeg 默认从 `PATH` 查找，也可用 `--ffmpeg` 指定可执行文件路径。系统找不到 FFmpeg 时，输出会标明只完成传输和容器校验。通过本次检查后才保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
 

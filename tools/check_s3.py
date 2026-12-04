@@ -1,4 +1,4 @@
-"""检查 Zhihu-S3 的 USB OTA 和 BLE，或验收呼吸引导、板载记录、录音和默认接线。"""
+"""检查 Zhihu-S3 的 USB OTA 和 BLE，或验收呼吸引导、情绪同步、板载记录、录音和默认接线。"""
 
 import argparse
 import asyncio
@@ -13,6 +13,7 @@ if __package__:
     from .check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
                                    read_snapshot, save_baseline, snapshot_text)
     from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
+    from .check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
     from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                  GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
@@ -20,6 +21,7 @@ else:
     from check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
                                   read_snapshot, save_baseline, snapshot_text)
     from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
+    from check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
     from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from check_s3_inputs import InputCheckError, verify_inputs
@@ -315,14 +317,14 @@ async def read_telemetry(client, characteristics):
 
 
 @asynccontextmanager
-async def reconnect_recording(original, address, scanner, create_client, bleak_error):
+async def reconnect_s3(original, address, scanner, create_client, bleak_error, *, purpose="录音"):
     if original.is_connected:
         try:
             await asyncio.wait_for(original.disconnect(), BLE_TIMEOUT)
         except (TimeoutError, asyncio.TimeoutError) as error:
-            raise CheckError("断开原录音连接超时") from error
+            raise CheckError(f"断开原{purpose}连接超时") from error
     if original.is_connected:
-        raise CheckError("原录音连接仍未断开")
+        raise CheckError(f"原{purpose}连接仍未断开")
 
     last_error = None
     for _ in range(BLE_RECONNECT_ATTEMPTS):
@@ -351,14 +353,14 @@ async def reconnect_recording(original, address, scanner, create_client, bleak_e
                 await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
 
     reason = str(last_error) or type(last_error).__name__
-    raise CheckError(f"尝试 {BLE_RECONNECT_ATTEMPTS} 次后仍无法重连原录音设备（{address}）。{reason}") from last_error
+    raise CheckError(f"尝试 {BLE_RECONNECT_ATTEMPTS} 次后仍无法重连原{purpose}设备（{address}）。{reason}") from last_error
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
                     nose_guide_test=False, address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
                     reconnect_test=False, require_fingerprint=False, nose_auto_stop=False, breath_archive_check=False,
-                    save_breath_baseline=None, compare_breath_baseline=None):
+                    save_breath_baseline=None, compare_breath_baseline=None, emotion_link_test=False):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -371,7 +373,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                     and (not address or device.address.casefold() == address.casefold()))
 
         if (guide_test or nose_guide_test or record_test or nose_record_test or input_test or standby_test
-                or breath_archive_check) and not address:
+                or breath_archive_check or emotion_link_test) and not address:
             discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
             candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
             if len(candidates) > 1:
@@ -394,6 +396,16 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 raise CheckError("设备未提供 S3 联调 GATT 服务")
 
             print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
+            if emotion_link_test:
+                def reconnect_guide():
+                    return reconnect_s3(client, board.address, BleakScanner, create_client, BleakError, purpose="引导")
+
+                try:
+                    await verify_emotion_link(client, service, reconnect=reconnect_guide,
+                                              report=lambda message: print(message, flush=True))
+                except EmotionLinkCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
             if breath_archive_check:
                 try:
                     snapshot = await asyncio.wait_for(
@@ -425,7 +437,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 return
             if record_test or nose_record_test:
                 def reconnect():
-                    return reconnect_recording(client, board.address, BleakScanner, create_client, BleakError)
+                    return reconnect_s3(client, board.address, BleakScanner, create_client, BleakError)
 
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
@@ -534,6 +546,8 @@ def main(argv=None):
                       help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
     mode.add_argument("--breath-archive-check", action="store_true",
                       help="逐页验收保留的板载呼吸记录，检查时间和启动来源")
+    mode.add_argument("--emotion-link-test", action="store_true",
+                      help="验收情绪在 5 秒内回报、断开蓝牙后持续引导以及重连保留情绪")
     parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--transfer", choices=("block", "window"),
@@ -576,6 +590,8 @@ def main(argv=None):
         parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.breath_archive_check and (args.usb_only or args.monitor):
         parser.error("--breath-archive-check 不能和 --usb-only 或 --monitor 同时使用")
+    if args.emotion_link_test and (args.usb_only or args.monitor):
+        parser.error("--emotion-link-test 不能和 --usb-only 或 --monitor 同时使用")
     if (args.save_breath_baseline is not None or args.compare_breath_baseline is not None) and not args.breath_archive_check:
         parser.error("板载呼吸基线选项需要 --breath-archive-check")
     if args.nose_auto_stop and not args.nose_record_test:
@@ -609,7 +625,7 @@ def main(argv=None):
         except CheckError as error:
             print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
             if (args.guide_test or args.nose_guide_test or audio_check or args.input_test or args.standby_test
-                    or args.breath_archive_check):
+                    or args.breath_archive_check or args.emotion_link_test):
                 return 1
             failed = True
     if not args.usb_only:
@@ -624,7 +640,8 @@ def main(argv=None):
                                   transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test,
                                   require_fingerprint=args.require_fingerprint, nose_auto_stop=args.nose_auto_stop,
                                   breath_archive_check=args.breath_archive_check,
-                                  save_breath_baseline=args.save_breath_baseline, compare_breath_baseline=previous_breaths))
+                                  save_breath_baseline=args.save_breath_baseline, compare_breath_baseline=previous_breaths,
+                                  emotion_link_test=args.emotion_link_test))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True

@@ -1,7 +1,13 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import struct
+import sys
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from tools.check_s3 import CheckError, breath_text, feed_status_text, read_device_state, retained_breath_history_text, state_text
+from tools.check_s3 import (CheckError, DEVICE_NAME, SERVICE_UUID, breath_text, check_ble, feed_status_text, main,
+                            read_device_state, retained_breath_history_text, state_text)
 
 
 def state_packet(count, *, extended=False, version=1):
@@ -80,3 +86,81 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
                          struct.pack("<BBI", 1, 2, 260) + old + new):
             with self.subTest(bad_data=bad_data), self.assertRaises(CheckError):
                 retained_breath_history_text(bad_data)
+
+
+class EmotionCliTests(unittest.TestCase):
+    def test_specialized_mode_dispatches_with_usb_preflight_and_selected_address(self):
+        with patch("tools.check_s3.check_usb") as usb, patch("tools.check_s3.check_ble") as ble:
+            self.assertEqual(main(["--emotion-link-test", "--port", "COM9", "--address", "AA:BB:CC:DD:EE:FF"]), 0)
+            usb.assert_called_once_with("COM9")
+            self.assertTrue(ble.await_args.kwargs["emotion_link_test"])
+            self.assertEqual(ble.await_args.kwargs["address"], "AA:BB:CC:DD:EE:FF")
+
+        with redirect_stderr(StringIO()), patch("tools.check_s3.check_ble") as ble, \
+                patch("tools.check_s3.check_usb", side_effect=CheckError("USB 未就绪")):
+            self.assertEqual(main(["--emotion-link-test", "--port", "COM9"]), 1)
+            ble.assert_not_called()
+
+    def test_specialized_mode_rejects_monitor_usb_only_and_other_modes(self):
+        cases = (["--monitor", "5"], ["--usb-only", "--port", "COM9"], ["--guide-test", "default"])
+        with redirect_stderr(StringIO()), patch("tools.check_s3.check_ble") as ble:
+            for options in cases:
+                with self.subTest(options=options), self.assertRaises(SystemExit) as failure:
+                    main(["--emotion-link-test", *options])
+                self.assertEqual(failure.exception.code, 2)
+            ble.assert_not_called()
+
+
+class EmotionLinkDispatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reconnect_stays_on_original_ble_address_and_closes_both_links(self):
+        board = SimpleNamespace(address="AA:BB:CC:DD:EE:FF", name=DEVICE_NAME)
+        other = SimpleNamespace(address="00:00:00:00:00:01", name=DEVICE_NAME)
+        advert = SimpleNamespace(local_name=DEVICE_NAME)
+        service = object()
+        connections = []
+
+        class Client:
+            def __init__(self, device, *, timeout, winrt):
+                self.device = device
+                self.is_connected = False
+                self.services = SimpleNamespace(get_service=self.get_service)
+                connections.append(self)
+                assert not winrt["use_cached_services"]
+
+            def get_service(self, uuid):
+                assert uuid == SERVICE_UUID
+                return service
+
+            async def connect(self):
+                self.is_connected = True
+
+            async def disconnect(self):
+                self.is_connected = False
+
+        scanner = SimpleNamespace(discover=AsyncMock(return_value={board.address: (board, advert)}),
+                                  find_device_by_address=AsyncMock(side_effect=[other, board]))
+        bleak = ModuleType("bleak")
+        bleak.BleakClient = Client
+        bleak.BleakScanner = scanner
+        bleak_error = ModuleType("bleak.exc")
+        bleak_error.BleakError = BackendError
+
+        async def verify(client, initial_service, *, reconnect, report):
+            self.assertTrue(client.is_connected)
+            self.assertIs(initial_service, service)
+            await client.disconnect()
+            async with reconnect() as (reopened, reopened_service):
+                self.assertIsNot(reopened, client)
+                self.assertIs(reopened.device, board)
+                self.assertIs(reopened_service, service)
+                self.assertTrue(reopened.is_connected)
+            self.assertFalse(reopened.is_connected)
+
+        with patch.dict(sys.modules, {"bleak": bleak, "bleak.exc": bleak_error}), redirect_stdout(StringIO()), \
+                patch("tools.check_s3.verify_emotion_link", side_effect=verify) as verify_mode:
+            await check_ble(0, emotion_link_test=True)
+        verify_mode.assert_awaited_once()
+        self.assertEqual([conn.device for conn in connections], [board, board])
+        self.assertFalse(any(conn.is_connected for conn in connections))
+        self.assertEqual([entry.args for entry in scanner.find_device_by_address.await_args_list],
+                         [(board.address,), (board.address,)])
