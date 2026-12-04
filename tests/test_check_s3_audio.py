@@ -154,6 +154,7 @@ class NoseToy(WindowToy):
         self.telemetry = {}
         self.unsubscribed = []
         self.messages = []
+        self.last_hardware = self.hardware_packet(0, ready=self.nose_fault != "no nose")
 
     def get_characteristic(self, uuid):
         characteristic = super().get_characteristic(uuid)
@@ -181,7 +182,7 @@ class NoseToy(WindowToy):
         if characteristic == 2:
             return self.state_packet(flags=4 if self.nose_fault == "mock" else 0)
         if characteristic == 4:
-            return self.hardware_packet(0, ready=self.nose_fault != "no nose")
+            return self.last_hardware
         if characteristic == 5:
             return self.status_packet(flags=0xF1 if self.nose_fault == "USB busy" else 0x71)
         return await super().read_gatt_char(characteristic, use_cached=use_cached)
@@ -200,6 +201,8 @@ class NoseToy(WindowToy):
         return struct.pack("<BBHIII", 1, flags, count, 50_000, clip_id, error)
 
     def emit(self, channel, data):
+        if channel == 4:
+            self.last_hardware = data
         self.telemetry[channel](channel, data)
 
     def saved(self, error=0):
@@ -225,6 +228,25 @@ class NoseToy(WindowToy):
             self.saved(error=0x107 if self.nose_fault == "capture fault" else 0)
             if self.nose_fault != "web stop":
                 self.emit(4, self.hardware_packet(4 if self.nose_fault == "extra stop press" else 3))
+
+
+class AutomaticNoseToy(NoseToy):
+    def report(self, message):
+        super().report(message)
+        if not message.startswith("已确认开始录音") or self.nose_fault in ("premature", "no save"):
+            return
+        if self.nose_fault == "extra stop press":
+            self.emit(4, self.hardware_packet(3, down=True))
+            return
+
+        def finish_recording():
+            if self.nose_fault == "delayed counter":
+                self.last_hardware = self.hardware_packet(3)
+            self.emit(5, self.status_packet(flags=0x75))
+            self.saved(error=0x107 if self.nose_fault == "capture fault" else 0)
+
+        delay = 0.29 if self.nose_fault == "late report" else 0.16
+        asyncio.get_running_loop().call_later(delay, finish_recording)
 
 
 def transfer_offsets(toy, channel):
@@ -660,12 +682,41 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "capture.opus"
 
-    async def verify(self, toy, *, mode="block", ffmpeg=None, reconnect=None, require_fingerprint=False):
+    async def verify(self, toy, *, mode="block", ffmpeg=None, reconnect=None, require_fingerprint=False,
+                     auto_stop=False):
         with patch.multiple("tools.check_s3_audio", NOSE_START_TIMEOUT=0.25, NOSE_REPORT_DELAY=0.2,
                             NOSE_MIN_RECORDING_TIME=0.06, NOSE_STOP_TIMEOUT=0.25):
             await verify_recording(toy, toy, UUID_STEM, None, self.output, ffmpeg=ffmpeg,
                                    transfer_mode=mode, report=toy.report, reconnect=reconnect,
-                                   require_fingerprint=require_fingerprint)
+                                   require_fingerprint=require_fingerprint, nose_auto_stop=auto_stop)
+
+    async def test_automatic_stop_saves_exact_limit_and_verifies_board_fingerprint(self):
+        toy = AutomaticNoseToy(windowed_recording(frames=8))
+        toy.sample_count = 8 * 960
+        with patch.multiple("tools.check_s3_audio", NOSE_RECORDING_LIMIT=0.16, NOSE_DURATION_MARGIN=0.07,
+                            NOSE_AUTO_SAVE_MARGIN=0.2):
+            await self.verify(toy, mode="window", require_fingerprint=True, auto_stop=True)
+        self.assertIn("双击开始并自动停录", "\n".join(toy.messages))
+        self.assertNotIn("现在请单击鼻键一次", "\n".join(toy.messages))
+        self.assertIn("SHA-256 指纹", "\n".join(toy.messages))
+        self.assertEqual(toy.unsubscribed, [5, 4, 2, 7])
+        self.assertEqual(self.output.read_bytes(), toy.content)
+
+    async def test_automatic_stop_rejects_early_stop_extra_press_error_timeout_and_short_audio(self):
+        failures = (("premature", "提前停止录音"), ("extra stop press", "额外鼻键按压"),
+                    ("delayed counter", "额外鼻键按压"), ("capture fault", "0x107.*录音编号 42"),
+                    ("no save", "未观察到设备自动停录"), ("late report", "无法确认设备按时停录"),
+                    ("short duration", "自动停录保存了 0.14 秒"))
+        with patch.multiple("tools.check_s3_audio", NOSE_RECORDING_LIMIT=0.16, NOSE_DURATION_MARGIN=0.07,
+                            NOSE_AUTO_SAVE_MARGIN=0.2):
+            for fault, message in failures:
+                with self.subTest(fault=fault):
+                    toy = AutomaticNoseToy(windowed_recording(frames=7), fault)
+                    toy.sample_count = 7 * 960
+                    with self.assertRaisesRegex(RecordingCheckError, message):
+                        await self.verify(toy, mode="window", auto_stop=True)
+                    self.assertFalse(self.output.exists())
+                    self.assertEqual(transfer_offsets(toy, 7), [])
 
     async def test_physical_early_stop_downloads_in_either_mode_without_control_writes(self):
         for mode in ("block", "window"):
@@ -742,14 +793,15 @@ class DecoderUnitTests(unittest.TestCase):
     def test_cli_exposes_nose_mode_and_its_recording_options(self):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"
-            args = ["--nose-record-test", "--output", str(output), "--transfer", "window", "--reconnect-test",
-                    "--ffmpeg", "ffmpeg.exe", "--require-fingerprint"]
+            args = ["--nose-record-test", "--nose-auto-stop", "--output", str(output), "--transfer", "window",
+                    "--reconnect-test", "--ffmpeg", "ffmpeg.exe", "--require-fingerprint"]
             with patch("tools.check_s3.find_ffmpeg", return_value=Path("ffmpeg.exe")) as decoder, \
                  patch("tools.check_s3.check_ble") as ble:
                 self.assertEqual(main(args), 0)
                 decoder.assert_called_once_with(Path("ffmpeg.exe"))
                 ble.assert_awaited_once()
                 self.assertTrue(ble.await_args.kwargs["nose_record_test"])
+                self.assertTrue(ble.await_args.kwargs["nose_auto_stop"])
                 self.assertIsNone(ble.await_args.kwargs["record_test"])
                 self.assertEqual(ble.await_args.kwargs["transfer_mode"], "window")
                 self.assertTrue(ble.await_args.kwargs["reconnect_test"])
@@ -760,6 +812,14 @@ class DecoderUnitTests(unittest.TestCase):
                         main(invalid)
                     self.assertEqual(error.exception.code, 2)
                 ble.assert_not_called()
+
+    def test_auto_stop_requires_the_physical_nose_check(self):
+        with patch("tools.check_s3.check_ble") as ble, redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as failure:
+                main(["--nose-auto-stop", "--record-test", "60", "--output", "unused.opus"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("--nose-auto-stop 需要 --nose-record-test", stderr.getvalue())
+            ble.assert_not_called()
 
     def test_cli_passes_explicit_or_default_transfer_mode(self):
         with TemporaryDirectory() as temporary:

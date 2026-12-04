@@ -1,4 +1,4 @@
-"""检查 Zhihu-S3 的 USB OTA 和 BLE，或验收呼吸引导、板载录音和默认接线。"""
+"""检查 Zhihu-S3 的 USB OTA 和 BLE，或验收呼吸引导、板载记录、录音和默认接线。"""
 
 import argparse
 import asyncio
@@ -10,11 +10,15 @@ from datetime import datetime
 from pathlib import Path
 
 if __package__:
+    from .check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
+                                   read_snapshot, save_baseline, snapshot_text)
     from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                  GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
 else:
+    from check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
+                                  read_snapshot, save_baseline, snapshot_text)
     from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
@@ -25,6 +29,7 @@ DEVICE_NAME = "Zhihu-S3"
 UUID_STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
 SERVICE_UUID = UUID_STEM + "0000"
 BLE_TIMEOUT = 8
+ARCHIVE_TIMEOUT = 45
 BLE_RECONNECT_ATTEMPTS = 3
 USB_TIMEOUT = 3
 PRESSURE_UNAVAILABLE = -32768
@@ -157,24 +162,17 @@ def breath_history_text(data):
 
 
 def retained_breath_history_text(data):
-    header_bytes, record_bytes = 6, 23
-    check_packet(data, "板载呼吸记录", *(header_bytes + record_bytes * count for count in range(9)))
-    _, count, latest = struct.unpack_from("<BBI", data)
-    if len(data) != header_bytes + count * record_bytes or (count == 0) != (latest == 0):
-        raise CheckError("板载呼吸记录条数、长度或游标有误")
-    if not count:
+    try:
+        latest, records = parse_archive_page(data)
+    except ArchiveCheckError as error:
+        raise CheckError(str(error)) from error
+    if bool(records) != bool(latest):
+        raise CheckError("板载呼吸记录条数与最新游标不符")
+    if not records:
         return "暂无持久记录"
-    first = previous = undated = 0
-    boots = set()
-    for offset in range(header_bytes, len(data), record_bytes):
-        cursor, nonce, sequence, flags, _, epoch_seconds = struct.unpack_from("<I8sIBhI", data, offset)
-        if not previous < cursor <= latest or not sequence or not flags & 1:
-            raise CheckError("板载呼吸记录条目有误")
-        first = first or cursor
-        previous = cursor
-        boots.add(nonce)
-        undated += epoch_seconds == 0
-    return (f"最新游标 {latest}，首批 {count} 口（游标 {first} 到 {previous}），"
+    boots = {record.boot for record in records}
+    undated = sum(record.epoch == 0 for record in records)
+    return (f"最新游标 {latest}，首批 {len(records)} 口（游标 {records[0].cursor} 到 {records[-1].cursor}），"
             f"来自 {len(boots)} 次启动，{undated} 口完成时间未知")
 
 
@@ -359,7 +357,8 @@ async def reconnect_recording(original, address, scanner, create_client, bleak_e
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
                     nose_guide_test=False, address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
-                    reconnect_test=False, require_fingerprint=False):
+                    reconnect_test=False, require_fingerprint=False, nose_auto_stop=False, breath_archive_check=False,
+                    save_breath_baseline=None, compare_breath_baseline=None):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -371,7 +370,8 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
             return ((advert.local_name or device.name) == DEVICE_NAME
                     and (not address or device.address.casefold() == address.casefold()))
 
-        if (guide_test or nose_guide_test or record_test or nose_record_test or input_test or standby_test) and not address:
+        if (guide_test or nose_guide_test or record_test or nose_record_test or input_test or standby_test
+                or breath_archive_check) and not address:
             discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
             candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
             if len(candidates) > 1:
@@ -394,6 +394,23 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 raise CheckError("设备未提供 S3 联调 GATT 服务")
 
             print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
+            if breath_archive_check:
+                try:
+                    snapshot = await asyncio.wait_for(
+                        read_snapshot(client, service, UUID_STEM, board.address, BLE_TIMEOUT), ARCHIVE_TIMEOUT)
+                    if compare_breath_baseline is not None:
+                        matched, expired, resolved = compare_baseline(compare_breath_baseline, snapshot)
+                        print(f"跨重启保存  已核对 {matched} 口；{expired} 口已滚动移出，{resolved} 口已补齐完成时间",
+                              flush=True)
+                    if save_breath_baseline is not None:
+                        save_baseline(save_breath_baseline, snapshot)
+                        print(f"板载呼吸基线  已保存至 {save_breath_baseline}", flush=True)
+                except ArchiveCheckError as error:
+                    raise CheckError(str(error)) from error
+                except TimeoutError as error:
+                    raise CheckError("读取板载呼吸记录超时") from error
+                print(f"板载呼吸记录  {snapshot_text(snapshot)}", flush=True)
+                return
             if guide_test:
                 try:
                     await verify_guide(client, service, guide_test, guide_cycles, three_rounds=guide_three_rounds)
@@ -413,7 +430,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
                                            transfer_mode=transfer_mode, reconnect=reconnect if reconnect_test else None,
-                                           require_fingerprint=require_fingerprint,
+                                           require_fingerprint=require_fingerprint, nose_auto_stop=nose_auto_stop,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
                     raise CheckError(str(error)) from error
@@ -515,6 +532,8 @@ def main(argv=None):
                       help="按提示操作实物，验收 GPIO13 鼻键、GPIO9 气流和 INMP441 采样")
     mode.add_argument("--standby-test", action="store_true",
                       help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
+    mode.add_argument("--breath-archive-check", action="store_true",
+                      help="逐页验收保留的板载呼吸记录，检查时间和启动来源")
     parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--transfer", choices=("block", "window"),
@@ -523,6 +542,13 @@ def main(argv=None):
                         help="录音下载期间断开 BLE，重连同一设备并验收续传")
     parser.add_argument("--require-fingerprint", action="store_true",
                         help="验收设备返回的录音 SHA-256，并与完整下载文件核对")
+    parser.add_argument("--nose-auto-stop", action="store_true",
+                        help="配合 --nose-record-test 等待鼻键录音自动停止")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--save-breath-baseline", type=Path, metavar="文件.json",
+                          help="配合 --breath-archive-check 保存重启前的板载记录")
+    baseline.add_argument("--compare-breath-baseline", type=Path, metavar="文件.json",
+                          help="配合 --breath-archive-check 对比同一设备重启前的板载记录")
     guide_run = parser.add_mutually_exclusive_group()
     guide_run.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
                            help="持续引导每种节拍验收的完整呼吸轮数，默认 1")
@@ -548,6 +574,12 @@ def main(argv=None):
         parser.error("--input-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.standby_test and (args.usb_only or args.monitor):
         parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.breath_archive_check and (args.usb_only or args.monitor):
+        parser.error("--breath-archive-check 不能和 --usb-only 或 --monitor 同时使用")
+    if (args.save_breath_baseline is not None or args.compare_breath_baseline is not None) and not args.breath_archive_check:
+        parser.error("板载呼吸基线选项需要 --breath-archive-check")
+    if args.nose_auto_stop and not args.nose_record_test:
+        parser.error("--nose-auto-stop 需要 --nose-record-test")
     if audio_check != (args.output is not None):
         parser.error("--output 需要与 --record-test 或 --nose-record-test 同时提供")
     if args.ffmpeg is not None and not audio_check:
@@ -560,10 +592,15 @@ def main(argv=None):
         parser.error("--require-fingerprint 需要 --record-test 或 --nose-record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
+    if args.save_breath_baseline is not None and args.save_breath_baseline.exists():
+        parser.error(f"基线文件已存在：{args.save_breath_baseline}")
     try:
         ffmpeg = find_ffmpeg(args.ffmpeg) if audio_check else None
-    except RecordingCheckError as error:
+        previous_breaths = load_baseline(args.compare_breath_baseline) if args.compare_breath_baseline else None
+    except (ArchiveCheckError, RecordingCheckError) as error:
         parser.error(str(error))
+    if previous_breaths and args.address and previous_breaths.address.casefold() != args.address.casefold():
+        parser.error(f"指定设备地址与板载呼吸基线不符（{previous_breaths.address}）")
 
     failed = False
     if args.port:
@@ -571,7 +608,8 @@ def main(argv=None):
             check_usb(args.port)
         except CheckError as error:
             print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
-            if args.guide_test or args.nose_guide_test or audio_check or args.input_test or args.standby_test:
+            if (args.guide_test or args.nose_guide_test or audio_check or args.input_test or args.standby_test
+                    or args.breath_archive_check):
                 return 1
             failed = True
     if not args.usb_only:
@@ -579,11 +617,14 @@ def main(argv=None):
             guide_cycles = GUIDE_THREE_ROUNDS if args.guide_three_rounds else (args.guide_cycles or 1)
             asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=guide_cycles,
                                   guide_three_rounds=args.guide_three_rounds, nose_guide_test=args.nose_guide_test,
-                                  address=args.address, record_test=args.record_test, output=args.output,
+                                  address=args.address or (previous_breaths.address if previous_breaths else None),
+                                  record_test=args.record_test, output=args.output,
                                   input_test=args.input_test, standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
                                   transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test,
-                                  require_fingerprint=args.require_fingerprint))
+                                  require_fingerprint=args.require_fingerprint, nose_auto_stop=args.nose_auto_stop,
+                                  breath_archive_check=args.breath_archive_check,
+                                  save_breath_baseline=args.save_breath_baseline, compare_breath_baseline=previous_breaths))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True

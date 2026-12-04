@@ -87,7 +87,7 @@ python .\tools\usb_ota.py --port COM9
 
 开发板重新枚举时，USB 检查会显示实际响应的 COM 端口。若设备回复缺少备用 OTA 槽，可用 `usb_ota.py --layout` 只读核对当前分区表。
 
-引导、待机、录音或实物输入专项验收如果同时指定 `--port`，工具先完成该串口的 USB OTA 检查。USB 检查失败时结束本轮专项验收。普通诊断可同时查看 USB 和 BLE 的独立结果。
+引导、待机、录音、实物输入或板载记录专项验收如果同时指定 `--port`，工具先完成该串口的 USB OTA 检查。USB 检查失败时结束本轮专项验收。普通诊断可同时查看 USB 和 BLE 的独立结果。
 
 从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令。阶段内按设备剩余时间核对 100 ms 脉冲及连续脉冲间的 80 ms 间隔。测试结束时发出停止指令，核对待机状态和两次停止提示。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
 
@@ -108,6 +108,10 @@ python .\tools\usb_ota.py --port COM9
 设备报告录音错误时，即使已保存新文件，本次验收仍记为失败。工具会显示已保存的板载编号，便于在上位机按编号找到并导出这段录音。
 
 要验收鼻键录音手势，断开网页蓝牙，在设备待机时运行 `python .\tools\check_s3.py --nose-record-test --transfer window --output .\recordings\nose-record.opus`。按提示双击鼻键开始，再单击提前停止。命令根据设备的按键和录音状态回报核对本次操作，收齐并校验音频后才写入文件。也可省略 `--transfer window`，使用默认分块下载。
+
+要验收 PRD 的 60 秒自动停录，加入 `--nose-auto-stop` 并选择新的输出文件。双击开始后保持鼻键松开。工具核对两次鼻键按压、设备自行停录以及保存的 2,880,000 个样本，再按所选方式下载并校验音频。请确保板载空间能容纳一段 60 秒录音。
+
+运行 `python .\tools\check_s3.py --breath-archive-check` 可检查设备保存的全部呼吸记录。用 `--save-breath-baseline` 保存 JSON 基线，重启并完成至少一口新呼吸后，用 `--compare-breath-baseline` 核对同一台设备的重启前记录。[跨重启验收步骤](docs/功能框图.md#跨重启记录验收)
 
 验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
 

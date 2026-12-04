@@ -39,6 +39,7 @@ NOSE_STOP_TIMEOUT = 10
 NOSE_REPORT_DELAY = 1
 NOSE_DURATION_MARGIN = 2
 NOSE_RECORDING_LIMIT = 60
+NOSE_AUTO_SAVE_MARGIN = 12
 
 
 class RecordingCheckError(Exception):
@@ -195,7 +196,7 @@ class NoseRecorder:
         self.events = asyncio.Queue()
         self.subscriptions = []
         self.listening = False
-        self.started_at = self.press_at = self.saved_at = None
+        self.started_at = self.stopped_at = self.press_at = self.saved_at = None
 
     def notification(self, field):
         def callback(_characteristic, data):
@@ -276,6 +277,9 @@ class NoseRecorder:
                     flags, _, clip_id, _ = self.status
                     if flags & STATUS_RECORDING and self.started_at is None:
                         self.started_at = at
+                    if (self.started_at is not None and self.stopped_at is None and
+                            (flags & STATUS_STOPPING or not flags & STATUS_RECORDING)):
+                        self.stopped_at = at
                     if not flags & STATUS_BUSY and clip_id > self.clip_id and self.saved_at is None:
                         self.saved_at = at
             except InputCheckError as error:
@@ -291,7 +295,7 @@ class NoseRecorder:
         if error or not flags & STATUS_RECORDING or flags & STATUS_STOPPING or latest_id != self.clip_id:
             raise RecordingCheckError("在提示停录前，板载录音已结束、开始保存或报告错误")
 
-    async def capture(self, report):
+    async def capture(self, report, *, auto_stop=False):
         report("请在 20 秒内快速双击鼻键（两次按下间隔不超过 400 毫秒），然后松开。")
         deadline = self.armed_at + NOSE_START_TIMEOUT
         while await self.receive(deadline):
@@ -307,6 +311,9 @@ class NoseRecorder:
                     break
         else:
             raise RecordingCheckError("未观察到双击鼻键并进入板载录音")
+
+        if auto_stop:
+            return await self.capture_to_limit(report)
 
         report("已确认开始录音。请对麦克风说话，等待停录提示。")
         hold_until = self.loop.time() + NOSE_MIN_RECORDING_TIME
@@ -335,6 +342,40 @@ class NoseRecorder:
                     raise RecordingCheckError("未观察到与单击停录对应的新录音")
                 return count, clip_id, flags, self.press_at - self.started_at
         raise RecordingCheckError("未观察到单击鼻键提前停录并保存新录音")
+
+    async def capture_to_limit(self, report):
+        report(f"已确认开始录音。请保持鼻键松开，等待 {NOSE_RECORDING_LIMIT:g} 秒自动停止并保存。")
+        deadline = self.started_at + NOSE_RECORDING_LIMIT + NOSE_AUTO_SAVE_MARGIN
+        while await self.receive(deadline):
+            flags, count, clip_id, error = self.status
+            if self.presses != 2 or self.hardware.flags & NOSE_DOWN:
+                raise RecordingCheckError("等待自动停录期间收到了额外鼻键按压")
+            if error:
+                if clip_id > self.clip_id and not flags & STATUS_BUSY:
+                    raise saved_recording_error(clip_id, error)
+                raise RecordingCheckError(f"板载录音报告错误 0x{error:x}")
+            if self.stopped_at is None:
+                continue
+            elapsed = self.stopped_at - self.started_at
+            if elapsed < NOSE_RECORDING_LIMIT - NOSE_DURATION_MARGIN:
+                raise RecordingCheckError(f"设备在 {elapsed:.2f} 秒时提前停止录音，请检查剩余录音空间")
+            if elapsed > NOSE_RECORDING_LIMIT + NOSE_DURATION_MARGIN:
+                raise RecordingCheckError(f"{elapsed:.2f} 秒后才收到自动停录状态，无法确认设备按时停录")
+            if clip_id > self.clip_id and not flags & STATUS_BUSY and not self.state.flags & STATE_RECORDING:
+                if count != self.count + 1:
+                    raise RecordingCheckError("自动停录后新增的录音数量异常")
+                # Verify the physical counter even if its final notification has not arrived yet.
+                try:
+                    packet = await gatt(self.client.read_gatt_char(self.characteristics[1], use_cached=False),
+                                        "核对自动停录后的鼻键计数")
+                    self.hardware = parse_hardware(packet)
+                except InputCheckError as exc:
+                    raise RecordingCheckError(str(exc)) from exc
+                self.validate()
+                if self.presses != 2 or self.hardware.flags & NOSE_DOWN:
+                    raise RecordingCheckError("等待自动停录期间收到了额外鼻键按压")
+                return count, clip_id, flags, elapsed
+        raise RecordingCheckError("未观察到设备自动停录并保存新录音")
 
 
 class WindowReader:
@@ -507,11 +548,13 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
 
 
 async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, transfer_mode="block",
-                           report=print, reconnect=None, require_fingerprint=False):
+                           report=print, reconnect=None, require_fingerprint=False, nose_auto_stop=False):
     if transfer_mode not in ("block", "window"):
         raise RecordingCheckError("未知的录音验收传输方式")
     state = service.get_characteristic(f"{uuid_stem}0002")
     nose_mode = seconds is None
+    if nose_auto_stop and not nose_mode:
+        raise RecordingCheckError("自动停录验收需要从实体鼻键开始")
     command_or_diagnostics = service.get_characteristic(f"{uuid_stem}{'0004' if nose_mode else '0001'}")
     if state is None or command_or_diagnostics is None:
         raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
@@ -533,7 +576,7 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
         if nose_mode:
             async with NoseRecorder(client, state, command_or_diagnostics, source.status) as recorder:
                 try:
-                    count, clip_id, flags, elapsed = await recorder.capture(report)
+                    count, clip_id, flags, elapsed = await recorder.capture(report, auto_stop=nose_auto_stop)
                 except (RecordingCheckError, asyncio.CancelledError):
                     if recorder.started_at is not None and recorder.status[0] & STATUS_RECORDING:
                         report("如果设备仍在录音，请单击鼻键结束。")
@@ -550,10 +593,15 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
             raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
         if nose_mode:
             duration = samples / SAMPLE_RATE
-            if (samples % OPUS_FRAME_SAMPLES or not 1 <= duration < NOSE_RECORDING_LIMIT
+            if nose_auto_stop:
+                if samples != NOSE_RECORDING_LIMIT * SAMPLE_RATE:
+                    raise RecordingCheckError(f"自动停录保存了 {duration:.2f} 秒，预期 {NOSE_RECORDING_LIMIT:g} 秒")
+                report(f"观察到双击开始并自动停录，设备已保存 {duration:g} 秒录音。")
+            elif (samples % OPUS_FRAME_SAMPLES or not 1 <= duration < NOSE_RECORDING_LIMIT
                     or abs(duration - elapsed) > NOSE_DURATION_MARGIN):
                 raise RecordingCheckError(f"录音时长 {duration:.2f} 秒与单击提前停录的观测不符")
-            report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
+            else:
+                report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
 
         fingerprint = await source.read_fingerprint(clip_id, size) if require_fingerprint else None
         method = "0007 窗口通知" if source.windows is not None else "0006 分块读取"
