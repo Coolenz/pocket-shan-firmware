@@ -859,7 +859,12 @@ function createBreathHistorySync({onBreath, isActive, onReplay}) {
       readPage = reader;
       return schedule();
     },
-    async observe(entry) {
+    recoverTail() {
+      if (boot.retry) resumeRetry(boot);
+      request(boot, boot.latest, boot.latest + 1);
+      return schedule();
+    },
+    async observe(entry, onAdvance) {
       if (!entry || !isActive()) return false;
       const {bootKey, breath} = entry;
       if (boot.bootKey === undefined) boot.bootKey = bootKey;
@@ -872,11 +877,56 @@ function createBreathHistorySync({onBreath, isActive, onReplay}) {
         if (breath.sequence > boot.latest + 1) request(boot, boot.latest, breath.sequence - 1);
         boot.latest = breath.sequence;
         if (boot.retry) resumeRetry(boot);
+        onAdvance?.();
       }
       const recorded = onBreath(bootKey, breath);
       void schedule();
       return recorded;
     },
+  };
+}
+
+function createBreathTailRecovery({ isActive, recover }) {
+  const graceMs = 250;
+  let count;
+  let lastLiveAt = -Infinity;
+  let missing = 0;
+  let timer;
+
+  function clearPending() {
+    clearTimeout(timer);
+    timer = undefined;
+    missing = 0;
+  }
+
+  return {
+    observeCount(next) {
+      if (next === undefined) return;
+      const previous = count;
+      count = next;
+      if (previous === undefined || next === previous) return;
+      if (next < previous) {
+        // Each practice starts counting from zero. Keep any check already due for the preceding practice.
+        lastLiveAt = -Infinity;
+        return;
+      }
+      const alreadyNotified = performance.now() - lastLiveAt <= graceMs;
+      lastLiveAt = -Infinity;
+      missing += next - previous - Number(alreadyNotified);
+      if (!missing || timer !== undefined) return;
+      timer = setTimeout(() => {
+        clearPending();
+        if (isActive()) void recover();
+      }, graceMs);
+    },
+    noteLive() {
+      if (missing) {
+        if (--missing === 0) clearPending();
+      } else {
+        lastLiveAt = performance.now();
+      }
+    },
+    stop: clearPending,
   };
 }
 
@@ -906,6 +956,7 @@ function observationCsvFilename(deviceId, daily, now = Date.now()) {
 
 globalThis.zhihuDeviceHistory = {
   store: observationStore, readBreathObservation, createBreathObservationReader, replayBreathObservations, createBreathHistorySync,
+  createBreathTailRecovery,
   createRetainedBreathQuery, replayRetainedBreaths, createRetainedBreathBackfill, retainedBreathStatusText,
   formatObservationCsv, formatDailyObservationCsv, observationCsvFilename, observationDetailLimit, guidePresetNames,
 };

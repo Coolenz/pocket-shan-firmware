@@ -2,7 +2,7 @@
 
 #include "driver/gpio.h"
 
-enum { AUTO_IDLE_STABLE_MS = 100, STARTUP_MAX_SAMPLE_GAP_MS = 50 };
+enum { AUTO_IDLE_STABLE_MS = 100, MAX_SAMPLE_GAP_MS = 50 };
 
 esp_err_t toy_gpio_input_init(toy_gpio_input_t *input, int pin, bool pull_up, uint16_t debounce_ms,
                              toy_gpio_input_polarity_t polarity)
@@ -24,13 +24,6 @@ esp_err_t toy_gpio_input_init(toy_gpio_input_t *input, int pin, bool pull_up, ui
 
 static void confirm_idle(toy_gpio_input_t *input, bool level, uint32_t now_ms)
 {
-    // A gap in observations cannot establish that the startup level stayed unchanged.
-    if (!input->sampled || level != input->raw || now_ms - input->last_sample_at > STARTUP_MAX_SAMPLE_GAP_MS) {
-        input->candidate_at = now_ms;
-    }
-    input->sampled = true;
-    input->raw = level;
-    input->last_sample_at = now_ms;
     const bool automatic = input->polarity == TOY_GPIO_IDLE_AUTO;
     const uint16_t settle_ms = automatic ? AUTO_IDLE_STABLE_MS : input->debounce_ms;
     if ((automatic || level == input->idle) && now_ms - input->candidate_at >= settle_ms) {
@@ -42,13 +35,16 @@ static void confirm_idle(toy_gpio_input_t *input, bool level, uint32_t now_ms)
 bool toy_gpio_input_sample(toy_gpio_input_t *input, uint32_t now_ms)
 {
     const bool level = gpio_get_level(input->pin) != 0;
+    // Restart an unconfirmed level after a sampling gap, preserving the last stable level.
+    if (!input->sampled || level != input->raw || now_ms - input->last_sample_at > MAX_SAMPLE_GAP_MS) {
+        input->candidate_at = now_ms;
+    }
+    input->sampled = true;
+    input->raw = level;
+    input->last_sample_at = now_ms;
     if (!input->ready) {
         confirm_idle(input, level, now_ms);
         return false;
-    }
-    if (level != input->raw) {
-        input->raw = level;
-        input->candidate_at = now_ms;
     }
     if (level != input->stable && now_ms - input->candidate_at >= input->debounce_ms) {
         input->stable = level;

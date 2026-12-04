@@ -37,9 +37,22 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const deletionResultWindow = 18000; // The board allows the final nose release before 15 seconds.
   const verifyRemovalMarker = Symbol();
   const autoReceivePreference = 'zhihu-audio-auto-receive';
+  const deferredReceiptStorage = 'zhihu-audio-deferred-receipts';
+  const deferredReceipts = new Map();
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
   } catch { /* Use the default when browser preferences are unavailable. */ }
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(deferredReceiptStorage) ?? '[]');
+    for (const receipt of Array.isArray(saved) ? saved : []) {
+      if (typeof receipt?.deviceId === 'string' && receipt.deviceId &&
+          Number.isInteger(receipt.id) && receipt.id > 0 && receipt.id <= 0xffffffff &&
+          Number.isInteger(receipt.bytes) && receipt.bytes > 0 && receipt.bytes <= maxClipBytes &&
+          typeof receipt.digest === 'string' && /^[0-9a-f]{64}$/.test(receipt.digest)) {
+        deferredReceipts.set(JSON.stringify([receipt.deviceId, receipt.id]), receipt);
+      }
+    }
+  } catch { /* Deferred receipts remain available until the current page closes. */ }
   const oggCrcTable = Uint32Array.from({ length: 256 }, (_, value) => {
     let crc = value << 24;
     for (let bit = 0; bit < 8; ++bit) crc = (crc << 1) ^ (crc < 0 ? 0x04c11db7 : 0);
@@ -418,9 +431,40 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return `录音 ${file.id} · ${(file.bytes / 1024).toFixed(1)} KiB${confirmation}`;
   }
 
+  function deferredReceiptKey(current, file) {
+    return JSON.stringify([current.session.device.id, file.id]);
+  }
+
+  function saveDeferredReceipts() {
+    try {
+      if (deferredReceipts.size) sessionStorage.setItem(deferredReceiptStorage, JSON.stringify([...deferredReceipts.values()]));
+      else sessionStorage.removeItem(deferredReceiptStorage);
+    } catch { /* Keep these receipts in this page's memory. */ }
+  }
+
+  function rememberDeferredReceipt(current, file, digest) {
+    const key = deferredReceiptKey(current, file);
+    const prior = deferredReceipts.get(key);
+    if (prior?.bytes === file.bytes && prior?.digest === digest) return;
+    deferredReceipts.set(key, { deviceId: current.session.device.id, id: file.id, bytes: file.bytes, digest });
+    saveDeferredReceipts();
+  }
+
+  function forgetDeferredReceipt(current, file, digest) {
+    const key = deferredReceiptKey(current, file);
+    const stored = deferredReceipts.get(key);
+    if (stored?.bytes !== file.bytes || stored?.digest !== digest) return;
+    deferredReceipts.delete(key);
+    saveDeferredReceipts();
+  }
+
   function setPendingReceipt(current, file, receipt) {
     if (receipt) current.pendingReceipts.set(file.id, receipt);
-    else current.pendingReceipts.delete(file.id);
+    else {
+      const pending = pendingReceipt(current, file);
+      if (pending) forgetDeferredReceipt(current, file, pending.digest);
+      current.pendingReceipts.delete(file.id);
+    }
     if (connection !== current) return;
     for (const option of clips.options) {
       if (option.value === String(file.id)) option.textContent = clipLabel(current, file);
@@ -450,8 +494,22 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function waitForUsbReceipt(current, file, receipt) {
     if (!current.usbCapture) return false;
     receipt.waitingForUsb = true;
+    rememberDeferredReceipt(current, file, receipt.digest);
     receiptStatus(current, file, '已存入本机录音库。USB 原声录音结束后将自动确认。');
     return true;
+  }
+
+  function confirmReceipt(current, file, receipt) {
+    check(current);
+    if (pendingReceipt(current, file) !== receipt) return;
+    setPendingReceipt(current, file);
+    file.acknowledged = true;
+    const selected = selectedFile(current);
+    if (selected?.id === file.id && selected.bytes === file.bytes) {
+      selected.acknowledged = true;
+      renderClipInfo(selected);
+    }
+    receiptStatus(current, file, '已存入本机录音库，设备已确认。');
   }
 
   async function acknowledgeDelivery(current, file) {
@@ -461,6 +519,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const deviceId = current.session.device.id;
     let reply;
     try {
+      if (receipt.recovered && await readReceipt(current, file)) {
+        confirmReceipt(current, file, receipt);
+        return;
+      }
       await audioArchive.withRemovalLock(deviceId, file.id, receipt.digest, async () => {
         check(current);
         const saved = await audioArchive.get(deviceId, file.id, receipt.digest);
@@ -486,16 +548,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       const response = await reply;
       if (!response) return;
       if (response.byteLength !== 1 || response.getUint8(0) !== 1) throw new Error('设备未返回下载确认');
-      check(current);
-      if (pendingReceipt(current, file) !== receipt) return;
-      setPendingReceipt(current, file);
-      file.acknowledged = true;
-      const selected = selectedFile(current);
-      if (selected?.id === file.id && selected.bytes === file.bytes) {
-        selected.acknowledged = true;
-        renderClipInfo(selected);
-      }
-      receiptStatus(current, file, '已存入本机录音库，设备已确认。');
+      confirmReceipt(current, file, receipt);
     } catch (error) {
       if (isConnection(current) && pendingReceipt(current, file) === receipt && !waitForUsbReceipt(current, file, receipt)) {
         if (error?.name === 'RecordingRemovalBusyError') {
@@ -1188,12 +1241,60 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   }
 
+  async function recoverDeferredReceipt(current, file, intent) {
+    current.working = true;
+    current.checkedDeferredReceipts.add(intent);
+    controls();
+    const key = deferredReceiptKey(current, file);
+    try {
+      const digest = await readClipDigest(current, file);
+      check(current);
+      if (deferredReceipts.get(key) !== intent || !digest) return;
+      if (digest !== intent.digest) {
+        forgetDeferredReceipt(current, file, intent.digest);
+        return;
+      }
+      const saved = await audioArchive.get(intent.deviceId, file.id, digest);
+      check(current);
+      if (deferredReceipts.get(key) !== intent) return;
+      if (!hasCurrentDirectory(current) || !current.files.includes(file)) {
+        current.checkedDeferredReceipts.delete(intent);
+        return;
+      }
+      if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
+        forgetDeferredReceipt(current, file, digest);
+        return;
+      }
+      current.transferred.add(file.id);
+      setPendingReceipt(current, file, { bytes: file.bytes, digest, recovered: true });
+      if (selectedFile(current) === file) renderClipInfo(file);
+      await acknowledgeDelivery(current, file);
+    } catch (error) {
+      if (isConnection(current)) receiptStatus(current, file, `无法恢复设备确认。${error.message}。`);
+    } finally {
+      if (isConnection(current)) {
+        current.working = false;
+        controls();
+        maybeTransfer(current);
+      }
+    }
+  }
+
   function maybeTransfer(current) {
     if (!canTransfer(current)) return;
     const deferred = !current.usbCapture && current.files.find((file) => pendingReceipt(current, file)?.waitingForUsb);
     if (deferred) {
       void retryDeferredReceipt(current, deferred);
       return;
+    }
+    if (current.supportsDeliveryAck && deferredReceipts.size) {
+      for (const file of current.files) {
+        const intent = deferredReceipts.get(deferredReceiptKey(current, file));
+        if (intent?.bytes === file.bytes && !current.checkedDeferredReceipts.has(intent) && !pendingReceipt(current, file)) {
+          void recoverDeferredReceipt(current, file, intent);
+          return;
+        }
+      }
     }
     const selected = selectedFile(current);
     if (matchesFile(current, selected)) {
@@ -1358,6 +1459,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         return;
       }
       active.archived = true;
+      if (current.supportsDeliveryAck && !file.acknowledged && current.usbCapture) {
+        rememberDeferredReceipt(current, file, digest);
+      }
       const clip = recordingMemo.createClip(saved ?? entry);
       offerRecording(active, clip);
       recordingMemo.recordingArchived?.(clip);
@@ -1609,7 +1713,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         const deleteReports = await enqueueGatt(() => lookup(9), link).catch(() => undefined);
         if (!isCurrentSetup(attempt)) return;
         current = { session: currentSession, link, status, transfer, stream, recordingHint: attempt.recordingHint,
-          transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), copies: new Map(), copySession: Symbol() };
+          transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), checkedDeferredReceipts: new Set(),
+          copies: new Map(), copySession: Symbol() };
         connection = current;
         current.notify = (event) => statusChanged(current, event.target.value);
         status.addEventListener('characteristicvaluechanged', current.notify);

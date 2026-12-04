@@ -79,6 +79,7 @@ function readState(data, extended) {
   const count = extended ? data.getUint32(3, true) : data.getUint8(3);
   return {
     phase: data.getUint8(1), emotion: data.getUint8(2),
+    count,
     countLabel: !extended && count === 255 ? '≥255' : String(count),
     battery: data.getUint8(4 + offset),
     brightness: data.getUint8(5 + offset), halo: data.getUint8(6 + offset),
@@ -286,6 +287,7 @@ async function observeBreaths(current, primary, link) {
   const deviceId = current.device.id;
   const active = () => session === current && linkActive(link) && current.device.gatt.connected && !mockAvailable;
   if (!deviceId || !active()) return;
+  const initialCount = link.stateReport?.count;
   showObservationDevice(deviceId);
 
   const refresh = (changed) => {
@@ -296,12 +298,12 @@ async function observeBreaths(current, primary, link) {
     onBreath: (bootKey, breath) => active() && observations.noteBreath(deviceId, bootKey, breath),
     onReplay: refresh,
   });
-  const record = (entry) => {
+  const record = (entry, onAdvance) => {
     if (active()) {
-      void sync.observe(entry).then(refresh).catch(() => {});
+      return sync.observe(entry, onAdvance).then(refresh).catch(() => {});
     }
   };
-  const reader = observationHistory.createBreathObservationReader(record);
+  const reader = observationHistory.createBreathObservationReader((entry) => record(entry, link.breathTail?.noteLive));
   const get = (number) => retryGattSetup(link, active,
     () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
 
@@ -322,12 +324,21 @@ async function observeBreaths(current, primary, link) {
     });
   }
 
-  // Replay carries the completion time. Read the cached live value after processing it.
-  if (live && active()) {
+  const readLatest = async () => {
     const entry = await enqueueGatt(() => reader.readCached(() => live.readValue()), link).catch(() => undefined);
-    record(entry);
-  }
+    await record(entry);
+  };
+  // Replay carries the completion time. Read the cached live value after processing it.
+  if (live && active()) await readLatest();
   if (!active()) return;
+  if (replay || live) {
+    link.breathTail = observationHistory.createBreathTailRecovery({
+      isActive: active,
+      recover: replay ? sync.recoverTail : readLatest,
+    });
+    link.breathTail.observeCount(initialCount);
+    link.breathTail.observeCount(link.stateReport?.count);
+  }
   let retained;
   const backfill = observationHistory.createRetainedBreathBackfill({
     readPage: (afterCursor) => enqueueGatt(async () => {
@@ -499,6 +510,7 @@ function endLink(current, resumeDownload) {
   current.command = undefined;
   clearTimeout(link.guideStateTimer);
   link.retained?.stop();
+  link.breathTail?.stop();
   showRetainedHistory('idle');
   link.controller.abort();
   for (const [source, listener] of link.listeners) {
@@ -631,6 +643,7 @@ async function observeState(primary, link) {
       const state = readState(data, extended);
       if (!state) return false;
       link.stateReport = state;
+      link.breathTail?.observeCount(state.count);
       if (session.command) renderState(state);
       watchGuideState(link);
       return true;

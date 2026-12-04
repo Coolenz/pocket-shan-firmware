@@ -23,5 +23,6 @@ typedef struct {
 esp_err_t toy_gpio_input_init(toy_gpio_input_t *input, int pin, bool pull_up, uint16_t debounce_ms,
                              toy_gpio_input_polarity_t polarity);
 // Start polling once the physical input has settled. Initial idle confirmation does not emit an edge.
+// Sampling gaps greater than 50 ms restart any pending debounce.
 bool toy_gpio_input_sample(toy_gpio_input_t *input, uint32_t now_ms);
 bool toy_gpio_input_active(const toy_gpio_input_t *input);

@@ -134,6 +134,42 @@ static void test_fixed_polarity_ignores_held_boot_input(toy_gpio_input_polarity_
     assert(!toy_gpio_input_active(&input));
 }
 
+static void test_runtime_gap_preserves_stable_level(int pin, bool active, uint16_t debounce_ms, uint32_t startup)
+{
+    toy_gpio_input_t input;
+    const toy_gpio_input_polarity_t polarity = active ? TOY_GPIO_ACTIVE_HIGH : TOY_GPIO_ACTIVE_LOW;
+    assert(toy_gpio_input_init(&input, pin, pin == 9, debounce_ms, polarity) == ESP_OK);
+    set_level(&input, !active, startup, false);
+    set_level(&input, !active, startup + debounce_ms, false);
+    assert(input.ready && !toy_gpio_input_active(&input));
+
+    const uint32_t first_press = startup + debounce_ms + 20;
+    set_level(&input, active, first_press, false);
+    const uint32_t last_candidate = first_press + debounce_ms - 1;
+    set_level(&input, active, last_candidate, false);
+    const uint32_t resumed_press = last_candidate + 51;
+    set_level(&input, active, resumed_press, false);
+    assert(input.ready && input.raw == active && !toy_gpio_input_active(&input));
+    set_level(&input, active, resumed_press + debounce_ms - 1, false);
+    set_level(&input, active, resumed_press + debounce_ms, true);
+    assert(toy_gpio_input_active(&input));
+
+    const uint32_t first_release = resumed_press + debounce_ms + 20;
+    set_level(&input, !active, first_release, false);
+    const uint32_t resumed_release = first_release + 51;
+    set_level(&input, !active, resumed_release, false);
+    assert(input.ready && input.raw != active && toy_gpio_input_active(&input));
+    set_level(&input, !active, resumed_release + debounce_ms - 1, false);
+    set_level(&input, !active, resumed_release + debounce_ms, true);
+    assert(!toy_gpio_input_active(&input));
+
+    const uint32_t boundary_press = resumed_release + debounce_ms + 20;
+    set_level(&input, active, boundary_press, false);
+    // A gap exactly at the limit preserves debounce progress.
+    set_level(&input, active, boundary_press + 50, true);
+    assert(toy_gpio_input_active(&input));
+}
+
 int main(void)
 {
     test_nose_bounce_and_release();
@@ -141,6 +177,8 @@ int main(void)
     test_startup_learns_inputs_independently();
     test_fixed_polarity_ignores_held_boot_input(TOY_GPIO_ACTIVE_HIGH);
     test_fixed_polarity_ignores_held_boot_input(TOY_GPIO_ACTIVE_LOW);
-    puts("GPIO inputs passed: independent 100 ms startup confirmation, fixed polarity, debounce and timer wrap");
+    test_runtime_gap_preserves_stable_level(13, true, 35, 1000);
+    test_runtime_gap_preserves_stable_level(9, false, 20, UINT32_MAX - 69);
+    puts("GPIO inputs passed: startup confirmation, polarity, runtime sample gaps and timer wrap");
     return 0;
 }
