@@ -54,6 +54,8 @@ static inline void host_crash_at(const char *point)
 }
 
 static FILE *host_final_marker_file;
+static FILE *host_metadata_writer;
+static FILE *host_color_writer;
 static FILE *host_color_file;
 static FILE *host_footer_file;
 static FILE *host_failed_read;
@@ -69,6 +71,13 @@ static inline bool host_metadata_fault(const char *point)
     return true;
 }
 
+static inline bool host_space_tight(void)
+{
+    struct stat info;
+    return stat("audio/00000001.opus", &info) == 0 ||
+           (host_fail_at("space-repeated") && stat("audio/00000002.opus", &info) == 0);
+}
+
 static inline FILE *host_fopen(const char *path, const char *mode)
 {
     const bool reading_color = strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.rgb") == 0;
@@ -79,8 +88,19 @@ static inline FILE *host_fopen(const char *path, const char *mode)
     if (writing_marker) {
         host_crash_at("before-intent");
         ++host_actions[HOST_MARKER_OPEN];
+        host_probe_clip_mutation(path);
         if (host_fail_at("fail-marker-write") ||
             (host_actions[HOST_MARKER_OPEN] == 1 && host_fail_at("fail-marker-write-once"))) {
+            errno = EIO;
+            return NULL;
+        }
+        if ((host_fail_at("space-marker") || host_fail_at("space-repeated") || host_fail_at("space-mixed") ||
+             host_fail_at("space-retry-io")) &&
+            host_space_tight()) {
+            errno = host_fail_at("space-mixed") && host_actions[HOST_MARKER_OPEN] == 1 ? EIO : ENOSPC;
+            return NULL;
+        }
+        if (host_fail_at("space-retry-io")) {
             errno = EIO;
             return NULL;
         }
@@ -103,6 +123,12 @@ static inline FILE *host_fopen(const char *path, const char *mode)
     if (writing_marker) {
         host_final_marker_file = file;
     }
+    if (*mode == 'w' && strcmp(path, "/audio/metadata.tmp") == 0) {
+        host_metadata_writer = file;
+    }
+    if (*mode == 'w' && strcmp(path, "/audio/color.tmp") == 0) {
+        host_color_writer = file;
+    }
     if (reading_color) {
         host_color_file = file;
     }
@@ -116,11 +142,18 @@ static inline int host_fclose(FILE *file)
 {
     const bool final_marker = file == host_final_marker_file;
     const bool color_file = file == host_color_file;
+    const bool finish_color = file == host_color_writer;
     if (final_marker) {
         host_final_marker_file = NULL;
     }
     if (color_file) {
         host_color_file = NULL;
+    }
+    if (finish_color) {
+        host_color_writer = NULL;
+    }
+    if (file == host_metadata_writer) {
+        host_metadata_writer = NULL;
     }
     if (file == host_footer_file) {
         host_footer_file = NULL;
@@ -134,6 +167,10 @@ static inline int host_fclose(FILE *file)
         return EOF;
     }
     if (result == 0 && color_file && host_metadata_fault("rgb-close-io")) {
+        return EOF;
+    }
+    if (result == 0 && finish_color && host_fail_at("space-color") && host_space_tight()) {
+        errno = ENOSPC;
         return EOF;
     }
     return result;
@@ -163,6 +200,10 @@ static inline int host_fseek(FILE *file, long offset, int origin)
 
 static inline size_t host_fwrite(const void *bytes, size_t size, size_t count, FILE *file)
 {
+    if (file == host_metadata_writer && host_fail_at("space-metadata") && host_space_tight()) {
+        errno = ENOSPC;
+        return 0;
+    }
     const uint8_t *page = bytes;
     if (host_fail_at("during-capture") && size == 1 && count >= 27 && memcmp(page, "OggS", 4) == 0 && (page[5] & 4)) {
         assert(fflush(file) == 0);
@@ -197,7 +238,7 @@ static inline int host_rename(const char *source, const char *target)
         errno = EIO;
         return -1;
     }
-    if (is_audio && host_fail_at("audio-both-names")) {
+    if (is_audio && (host_fail_at("audio-both-names") || host_fail_at("space-rename"))) {
         // Model two names becoming visible without deleting either one's bytes.
         FILE *staging = fopen(host_path(source), "rb");
         FILE *published = fopen(host_path(target), "wb");
@@ -208,7 +249,7 @@ static inline int host_rename(const char *source, const char *target)
             assert(fwrite(buffer, 1, count, published) == count);
         }
         assert(!ferror(staging) && fclose(staging) == 0 && fclose(published) == 0);
-        errno = EIO;
+        errno = host_fail_at("space-rename") ? ENOSPC : EIO;
         return -1;
     }
     const int result = rename(host_path(source), host_path(target));

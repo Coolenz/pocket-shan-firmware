@@ -64,9 +64,9 @@ static SemaphoreHandle_t lock;
 static StaticSemaphore_t clip_files_mutex;
 static SemaphoreHandle_t clip_files_lock;
 static audio_store_status_t status;
-static bool mounting, writing_receipt, update_reserved;
+static bool mounting, writing_receipt, update_reserved, publishing_recovery;
 static bool recovery_pending;
-static uint32_t deleted_id;
+static uint32_t deleted_id, space_blocked_capture_id;
 static esp_err_t sequence_error;
 
 typedef struct {
@@ -96,7 +96,8 @@ typedef struct {
 static recording_request_t request;
 
 static esp_err_t recover_staged_clip(void);
-static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result);
+static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
+                                 uint32_t *blocked_id);
 static void discard_recording_temps(void);
 static esp_err_t remove_recovery_file(const char *path);
 static esp_err_t newest_other_clip(uint32_t skip, uint32_t *latest);
@@ -313,8 +314,9 @@ static esp_err_t mount_store(void)
         discard_recording_temps();
         recovery_result = remove_recovery_file(TEMP_COMMIT_PATH);
     }
+    uint32_t blocked_id = 0;
     if (recovery_result == ESP_OK) {
-        recovery_result = recover_capture(persisted_deleted_id, sequence_result);
+        recovery_result = recover_capture(persisted_deleted_id, sequence_result, 0, &blocked_id);
     }
     const bool read_only = recovery_result != ESP_OK;
     if (read_only) {
@@ -331,6 +333,7 @@ static esp_err_t mount_store(void)
     deleted_id = persisted_deleted_id;
     sequence_error = sequence_result;
     recovery_pending = read_only;
+    space_blocked_capture_id = blocked_id;
     status = (audio_store_status_t){
         .ready = true, .count = catalog.count, .latest_id = catalog.latest_id, .free_bytes = available,
         .last_error = read_only ? recovery_result : sequence_result,
@@ -600,19 +603,34 @@ done:
     return result;
 }
 
-static bool write_clip_bytes(const char *path, const uint8_t *bytes, size_t size)
+static esp_err_t clip_write_error(void)
 {
-    FILE *file = fopen(path, "wb");
-    if (!file) {
-        return false;
-    }
-    const bool wrote = fwrite(bytes, 1, size, file) == size;
-    return fclose(file) == 0 && wrote;
+    return errno == ENOSPC ? ESP_ERR_NO_MEM : ESP_MUXER_ERR_WRITE_DATA;
 }
 
-static bool save_clip_sidecar(const char *temp, const char *path, const uint8_t *bytes, size_t size)
+static esp_err_t write_clip_bytes(const char *path, const uint8_t *bytes, size_t size)
 {
-    return write_clip_bytes(temp, bytes, size) && rename(temp, path) == 0;
+    errno = 0;
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        return clip_write_error();
+    }
+    errno = 0;
+    const esp_err_t result = fwrite(bytes, 1, size, file) == size ? ESP_OK : clip_write_error();
+    errno = 0;
+    if (fclose(file) != 0 && result != ESP_MUXER_ERR_WRITE_DATA) {
+        return clip_write_error();
+    }
+    return result;
+}
+
+static esp_err_t save_clip_sidecar(const char *temp, const char *path, const uint8_t *bytes, size_t size)
+{
+    const esp_err_t result = write_clip_bytes(temp, bytes, size);
+    if (result != ESP_OK) {
+        return result;
+    }
+    return rename(temp, path) == 0 ? ESP_OK : ESP_MUXER_ERR_WRITE_DATA;
 }
 
 static void discard_recording_temps(void)
@@ -657,9 +675,14 @@ static esp_err_t save_marker(const char *path, const staged_clip_t *clip)
     bytes[COMMIT_TAIL_SIZE_OFFSET + 1] = clip->tail.size >> 8;
     write_le_u32(bytes + COMMIT_TAIL_CRC_OFFSET, clip->tail.crc);
     write_le_u32(bytes + COMMIT_CRC_OFFSET, ogg_crc32(bytes, COMMIT_CRC_OFFSET));
+    esp_err_t failure = ESP_ERR_NO_MEM;
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        if (write_clip_bytes(path, bytes, sizeof(bytes))) {
+        const esp_err_t written = write_clip_bytes(path, bytes, sizeof(bytes));
+        if (written == ESP_OK) {
             return ESP_OK;
+        }
+        if (written != ESP_ERR_NO_MEM) {
+            failure = written;
         }
         uint8_t actual[COMMIT_BYTES];
         // A failed close can still leave the full marker on flash. Verify before reopening with truncation.
@@ -668,10 +691,10 @@ static esp_err_t save_marker(const char *path, const staged_clip_t *clip)
             return ESP_OK;
         }
         if (result == ESP_FAIL) {
-            break;
+            return ESP_MUXER_ERR_WRITE_DATA;
         }
     }
-    return ESP_MUXER_ERR_WRITE_DATA;
+    return failure;
 }
 
 static esp_err_t read_marker(const char *path, bool complete, staged_clip_t *clip)
@@ -860,8 +883,8 @@ static esp_err_t commit_clip(const char *staging, const recording_request_t *act
         METADATA_VERSION, active->emotion, tail->size, tail->size >> 8,
         tail->crc, tail->crc >> 8, tail->crc >> 16, tail->crc >> 24,
     };
-    bool saved = save_clip_sidecar(TEMP_METADATA_PATH, meta_path, bytes, sizeof(bytes));
-    if (saved && active->has_color) {
+    esp_err_t saved = save_clip_sidecar(TEMP_METADATA_PATH, meta_path, bytes, sizeof(bytes));
+    if (saved == ESP_OK && active->has_color) {
         uint8_t color[COLOR_BYTES];
         memcpy(color, bytes, sizeof(bytes));
         color[0] = COLOR_VERSION;
@@ -873,20 +896,29 @@ static esp_err_t commit_clip(const char *staging, const recording_request_t *act
         saved = save_clip_sidecar(TEMP_COLOR_PATH, rgb_path, color, sizeof(color));
     }
     // Publish last. Keep staging on failure so a boot can replay the commit.
-    return saved && rename(staging, path) == 0 ? ESP_OK : ESP_MUXER_ERR_WRITE_DATA;
+    if (saved != ESP_OK) {
+        return saved;
+    }
+    return rename(staging, path) == 0 ? ESP_OK : ESP_MUXER_ERR_WRITE_DATA;
 }
 
 static esp_err_t commit_clip_with_retry(const char *staging, const staged_clip_t *clip)
 {
     esp_err_t result = commit_clip(staging, &clip->recording, &clip->tail);
-    if (result != ESP_MUXER_ERR_WRITE_DATA) {
+    if (result != ESP_MUXER_ERR_WRITE_DATA && result != ESP_ERR_NO_MEM) {
         return result;
     }
+    const bool first_no_space = result == ESP_ERR_NO_MEM;
     char path[32];
     struct stat info;
     clip_path(path, clip->recording.id);
-    if (stat(path, &info) != 0 && errno == ENOENT && verify_staged_audio(staging, clip) == ESP_OK) {
+    const bool can_retry = stat(path, &info) != 0 && errno == ENOENT && verify_staged_audio(staging, clip) == ESP_OK;
+    if (can_retry) {
         result = commit_clip(staging, &clip->recording, &clip->tail);
+    }
+    if (result == ESP_ERR_NO_MEM && (!can_retry || !first_no_space)) {
+        // Only a coherent pair of pre-rename ENOSPC failures can allow a reclamation retry.
+        result = ESP_MUXER_ERR_WRITE_DATA;
     }
     // SPIFFS may report failure after moving the index. If both names survive, they may share one object.
     if (result == ESP_MUXER_ERR_WRITE_DATA && stat(staging, &info) != 0 && errno == ENOENT &&
@@ -951,21 +983,15 @@ static esp_err_t publish_capture(const staged_clip_t *clip, bool *published)
     return intent_result != ESP_OK ? intent_result : marker_result;
 }
 
-static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result)
+static esp_err_t validate_capture_identity(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
+                                           staged_clip_t *clip)
 {
-    struct stat info;
-    if (stat(CAPTURE_PATH, &info) != 0) {
-        if (errno == ENOENT) {
-            return remove_recovery_file(CAPTURE_INTENT_PATH);
-        }
-        return ESP_FAIL;
-    }
-    staged_clip_t clip;
-    esp_err_t result = read_marker(CAPTURE_INTENT_PATH, false, &clip);
+    esp_err_t result = read_marker(CAPTURE_INTENT_PATH, false, clip);
     if (result != ESP_OK) {
         return result;
     }
-    if (sequence_result != ESP_OK || clip.recording.id <= high_water) {
+    const uint32_t id = clip->recording.id;
+    if (sequence_result != ESP_OK || id <= high_water || (expected_id && id != expected_id)) {
         return sequence_result != ESP_OK ? sequence_result : ESP_ERR_INVALID_STATE;
     }
     uint32_t latest;
@@ -973,12 +999,37 @@ static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result)
     if (result != ESP_OK) {
         return result;
     }
-    if (clip.recording.id <= latest) {
+    if (id <= latest) {
         // An interrupted rename may leave two names. A downgrade may also have used and then removed this ID.
         return ESP_ERR_INVALID_STATE;
     }
+    char path[32];
+    struct stat info;
+    clip_path(path, id);
+    if (stat(path, &info) == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return errno == ENOENT ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
+                                 uint32_t *blocked_id)
+{
+    *blocked_id = 0;
+    struct stat info;
+    if (stat(CAPTURE_PATH, &info) != 0) {
+        if (errno == ENOENT && !expected_id) {
+            return remove_recovery_file(CAPTURE_INTENT_PATH);
+        }
+        return ESP_FAIL;
+    }
+    staged_clip_t clip;
+    esp_err_t result = validate_capture_identity(high_water, sequence_result, expected_id, &clip);
+    if (result != ESP_OK) {
+        return result;
+    }
     result = recover_capture_footer(CAPTURE_PATH, &clip);
-    if (result == ESP_ERR_INVALID_RESPONSE) {
+    if (result == ESP_ERR_INVALID_RESPONSE && !expected_id) {
         // No complete EOS survived. This is a fresh capture with a validated identity and no catalog entry.
         result = remove_recovery_file(CAPTURE_PATH);
         if (result == ESP_OK) {
@@ -993,6 +1044,8 @@ static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result)
     result = publish_capture(&clip, &published);
     if (published) {
         ESP_LOGI(TAG, "Recovered recording %" PRIu32, clip.recording.id);
+    } else if (result == ESP_ERR_NO_MEM) {
+        *blocked_id = clip.recording.id;
     }
     return result;
 }
@@ -1035,9 +1088,24 @@ static void recorder(void *arg)
     // The catalog and recorder status change together when a clip is published.
     xSemaphoreTake(clip_files_lock, portMAX_DELAY);
     bool published = false;
+    uint32_t blocked_id = 0;
     if (result == ESP_OK) {
         result = publish_capture(&clip, &published);
         recovery_needed = !published;
+        if (recovery_needed && result == ESP_ERR_NO_MEM) {
+            xSemaphoreTake(lock, portMAX_DELAY);
+            const uint32_t high_water = deleted_id;
+            const esp_err_t sequence_result = sequence_error;
+            xSemaphoreGive(lock);
+            staged_clip_t saved;
+            if (validate_capture_identity(high_water, sequence_result, clip.recording.id, &saved) == ESP_OK &&
+                recover_capture_footer(CAPTURE_PATH, &saved) == ESP_OK && saved.bytes == clip.bytes &&
+                saved.tail.size == clip.tail.size && saved.tail.crc == clip.tail.crc) {
+                blocked_id = clip.recording.id;
+            } else {
+                result = ESP_MUXER_ERR_WRITE_DATA;
+            }
+        }
     }
     bool pending_recovery = recovery_needed || (published && result != ESP_OK);
     if (result != ESP_OK) {
@@ -1064,6 +1132,7 @@ static void recorder(void *arg)
     status.recording = false;
     status.stopping = false;
     recovery_pending = pending_recovery;
+    space_blocked_capture_id = blocked_id;
     xSemaphoreGive(lock);
     xSemaphoreGive(clip_files_lock);
     vTaskDelete(NULL);
@@ -1170,7 +1239,7 @@ bool audio_store_reserve_update(void)
     if (xSemaphoreTake(lock, 0) != pdTRUE) {
         return false;
     }
-    const bool available = !update_reserved && !mounting && !writing_receipt &&
+    const bool available = !update_reserved && !mounting && !writing_receipt && !publishing_recovery &&
                            !status.recording && !status.stopping && !status.usb_capture;
     if (available) {
         update_reserved = true;
@@ -1572,6 +1641,35 @@ static esp_err_t remove_acknowledged_clip(uint32_t id)
     return result;
 }
 
+static void retry_capture_after_delete(void *arg)
+{
+    xSemaphoreTake(clip_files_lock, portMAX_DELAY);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const uint32_t blocked_id = space_blocked_capture_id;
+    const uint32_t high_water = deleted_id;
+    const esp_err_t sequence_result = sequence_error;
+    xSemaphoreGive(lock);
+
+    uint32_t next_blocked_id;
+    const esp_err_t result = recover_capture(high_water, sequence_result, blocked_id, &next_blocked_id);
+    clip_catalog_t catalog;
+    const esp_err_t scan_result = scan_recording_catalog(0, false, &catalog);
+    const uint32_t available = free_bytes();
+
+    xSemaphoreTake(lock, portMAX_DELAY);
+    status.ready = scan_result == ESP_OK;
+    status.count = status.ready ? catalog.count : 0;
+    status.latest_id = status.ready ? catalog.latest_id : 0;
+    status.free_bytes = available;
+    status.last_error = scan_result == ESP_OK ? result : scan_result;
+    recovery_pending = status.last_error != ESP_OK;
+    space_blocked_capture_id = scan_result == ESP_OK ? next_blocked_id : 0;
+    publishing_recovery = false;
+    xSemaphoreGive(lock);
+    xSemaphoreGive(clip_files_lock);
+    vTaskDelete(NULL);
+}
+
 esp_err_t audio_store_delete(uint32_t id)
 {
     if (id == 0) {
@@ -1579,18 +1677,29 @@ esp_err_t audio_store_delete(uint32_t id)
     }
     xSemaphoreTake(clip_files_lock, portMAX_DELAY);
     bool synced;
+    bool retry_capture = false;
     esp_err_t result = clip_sync_state(id, &synced);
     if (result == ESP_OK) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (!synced || status.recording || status.stopping || update_reserved || mounting || recovery_pending) {
+        const bool can_reclaim = space_blocked_capture_id && id < space_blocked_capture_id;
+        if (!synced || status.recording || status.stopping || update_reserved || mounting || publishing_recovery ||
+            (recovery_pending && !can_reclaim)) {
             result = ESP_ERR_INVALID_STATE;
         } else if (sequence_error != ESP_OK) {
             result = sequence_error;
         } else {
             result = remove_acknowledged_clip(id);
+            retry_capture = result == ESP_OK && can_reclaim;
+            publishing_recovery = retry_capture;
         }
         xSemaphoreGive(lock);
     }
     xSemaphoreGive(clip_files_lock);
+    if (retry_capture && xTaskCreate(retry_capture_after_delete, "audio_reclaim", 6144, NULL, 3, NULL) != pdPASS) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+        status.last_error = ESP_ERR_NO_MEM;
+        publishing_recovery = false;
+        xSemaphoreGive(lock);
+    }
     return result;
 }

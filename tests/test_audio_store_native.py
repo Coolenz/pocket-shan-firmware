@@ -104,6 +104,39 @@ class AudioStoreNativeTests(unittest.TestCase):
                 run(directory, scenario, fault=fault)
                 self.assertEqual((capture.read_bytes(), intent.read_bytes()), before)
 
+            for fault in ("space-marker", "space-metadata", "space-color", "space-repeated"):
+                with self.subTest(storage_fault=fault):
+                    directory = seeded_store(f"live-{fault}", "record")
+                    run(directory, "space-live", fault=fault)
+                    audio = directory / "audio"
+                    self.assertFalse((audio / "00000001.opus").exists())
+                    self.assertTrue((audio / "00000003.opus").is_file())
+                    self.assertTrue((audio / "00000004.opus").is_file())
+
+            for fault in ("space-marker", "space-metadata", "space-color"):
+                with self.subTest(restarted_storage_fault=fault):
+                    directory = seeded_store(f"resume-{fault}", "record")
+                    run(directory, "space-stage", fault=fault)
+                    audio = directory / "audio"
+                    capture = (audio / "capture.tmp").read_bytes()
+                    retained = {path: path.read_bytes() for path in audio.glob("00000002.*")}
+                    run(directory, "space-resume", fault=fault)
+                    self.assertEqual((audio / "00000003.opus").read_bytes(), capture)
+                    self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+
+            for fault in ("fail-marker-write", "space-mixed", "space-rename"):
+                with self.subTest(ambiguous_storage_fault=fault):
+                    directory = seeded_store(f"protected-{fault}", "record")
+                    run(directory, "space-read-only", fault=fault)
+                    self.assertTrue((directory / "audio" / "00000001.opus").is_file())
+
+            directory = seeded_store("space-then-io", "record")
+            run(directory, "space-stage", fault="space-retry-io")
+            check_preserved(directory, "space-resume", fault="space-retry-io")
+            audio = directory / "audio"
+            self.assertFalse((audio / "00000001.opus").exists())
+            self.assertTrue((audio / "00000002.opus").is_file())
+
             directory = seeded_store("catalog-retry", "record")
             audio = directory / "audio"
             retained = {path: path.read_bytes() for path in audio.iterdir()

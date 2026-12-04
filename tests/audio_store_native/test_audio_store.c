@@ -44,6 +44,7 @@ bool host_fail_receipt_rename;
 bool host_fail_catalog_list;
 static const char *mutation_probe_path;
 static unsigned mutation_probes;
+static uint32_t persisted_deleted_id;
 
 SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *mutex)
 {
@@ -78,6 +79,8 @@ int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack_size, void
         assert(!audio_store_reserve_update());
         const audio_store_status_t status = audio_store_status();
         assert(status.recording && !status.capturing && !status.stopping);
+    } else if (strcmp(name, "audio_reclaim") == 0) {
+        assert(!audio_store_reserve_update() && !audio_store_status().recording);
     }
     pending_task = task;
     return pdPASS;
@@ -187,24 +190,49 @@ esp_err_t esp_spiffs_info(const char *label, size_t *total, size_t *used)
 
 esp_err_t nvs_open(const char *space, nvs_open_mode_t mode, nvs_handle_t *handle)
 {
-    assert(strcmp(space, "audio_store") == 0 && mode == NVS_READONLY);
+    assert(strcmp(space, "audio_store") == 0);
     if (host_fail_at("sequence-unavailable")) return ESP_FAIL;
-    if (host_fail_at("tombstoned")) {
-        *handle = 1;
+    if (mode == NVS_READWRITE) {
+        *handle = 2;
         return ESP_OK;
     }
-    return ESP_ERR_NVS_NOT_FOUND;
+    assert(mode == NVS_READONLY);
+    if (host_fail_at("tombstoned")) {
+        persisted_deleted_id = 2;
+    } else {
+        FILE *file = fopen("deleted-id", "rb");
+        if (!file) {
+            return errno == ENOENT ? ESP_ERR_NVS_NOT_FOUND : ESP_FAIL;
+        }
+        assert(fread(&persisted_deleted_id, sizeof(persisted_deleted_id), 1, file) == 1 && fclose(file) == 0);
+    }
+    *handle = 1;
+    return ESP_OK;
 }
 
 esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value)
 {
-    assert(handle == 1 && strcmp(key, "deleted_id") == 0 && host_fail_at("tombstoned"));
-    *value = 2;
+    assert(handle == 1 && strcmp(key, "deleted_id") == 0);
+    *value = persisted_deleted_id;
     return ESP_OK;
 }
-esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value) { return ESP_FAIL; }
-esp_err_t nvs_commit(nvs_handle_t handle) { return ESP_FAIL; }
-void nvs_close(nvs_handle_t handle) { }
+
+esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value)
+{
+    assert(handle == 2 && strcmp(key, "deleted_id") == 0 && value > persisted_deleted_id);
+    persisted_deleted_id = value;
+    return ESP_OK;
+}
+
+esp_err_t nvs_commit(nvs_handle_t handle)
+{
+    assert(handle == 2);
+    FILE *file = fopen("deleted-id", "wb");
+    assert(file && fwrite(&persisted_deleted_id, sizeof(persisted_deleted_id), 1, file) == 1 && fclose(file) == 0);
+    return ESP_OK;
+}
+
+void nvs_close(nvs_handle_t handle) { assert(handle == 1 || handle == 2); }
 
 esp_err_t bsp_mic_record_begin(size_t count)
 {
@@ -765,6 +793,75 @@ static void check_catalog_clips(void)
     check_color(2, recording_color);
 }
 
+static void stage_space_blocked_capture(esp_err_t expected)
+{
+    check_idle(2, 2, ESP_OK);
+    if (host_fail_at("space-repeated") || host_fail_at("space-retry-io")) {
+        assert(audio_store_acknowledge(2, check_recording(2, 1, SHORT_FRAMES)) == ESP_OK);
+    }
+    frames_before_stop = SHORT_FRAMES;
+    assert(audio_store_record_with_color(1, 3, recording_color) == ESP_OK);
+    finish_task();
+    check_idle(2, 2, expected);
+}
+
+static void delete_for_space(uint32_t id, unsigned expected_count)
+{
+    assert(audio_store_reserve_update());
+    assert(audio_store_delete(id) == ESP_ERR_INVALID_STATE && !pending_task);
+    audio_store_release_update();
+    assert(audio_store_delete(id) == ESP_OK && pending_task && !audio_store_reserve_update());
+    assert(audio_store_status().count == expected_count && !audio_store_status().recording);
+    assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE);
+    const unsigned before = mutation_probes;
+    mutation_probe_path = "/audio/commit.tmp";
+    finish_task();
+    mutation_probe_path = NULL;
+    assert(mutation_probes > before);
+    assert(audio_store_reserve_update());
+    audio_store_release_update();
+}
+
+static void check_reclaiming_space(void)
+{
+    check_idle(2, 2, ESP_ERR_NO_MEM);
+    check_recording(1, 3, LONG_FRAMES);
+    check_receipt(1, true);
+    check_recording(2, 1, SHORT_FRAMES);
+    const bool repeated = host_fail_at("space-repeated");
+    const bool retry_io = host_fail_at("space-retry-io");
+    check_receipt(2, repeated || retry_io);
+    if (!repeated && !retry_io) {
+        assert(audio_store_delete(2) == ESP_ERR_INVALID_STATE && !pending_task);
+    }
+    delete_for_space(1, 1);
+    if (retry_io) {
+        // The original space failure was known. The new failure no longer authorizes reclamation.
+        check_idle(1, 2, ESP_MUXER_ERR_WRITE_DATA);
+        assert(audio_store_delete(2) == ESP_ERR_INVALID_STATE && !pending_task);
+        return;
+    }
+    if (repeated) {
+        // The earlier deletion succeeded even though retrying the new recording is still out of space.
+        check_idle(1, 2, ESP_ERR_NO_MEM);
+        check_receipt(2, true);
+        delete_for_space(2, 0);
+    }
+    check_idle(repeated ? 1 : 2, 3, ESP_OK);
+    if (!repeated) {
+        check_recording(2, 1, SHORT_FRAMES);
+        check_color(2, recording_color);
+    }
+    check_recording(3, 3, SHORT_FRAMES);
+    check_color(3, recording_color);
+    check_receipt(3, false);
+    check_no_staging_files();
+    frames_before_stop = 0;
+    assert(audio_store_record(1, 0) == ESP_OK);
+    finish_task();
+    check_idle(repeated ? 2 : 3, 4, ESP_OK);
+}
+
 static void check_catalog_scan_retried(void)
 {
     assert(host_actions[HOST_CATALOG_READ_ERRORS] == 1 && mount_calls == 1 && format_calls == 0);
@@ -1040,6 +1137,19 @@ int main(int argc, char **argv)
         check_capture_prefix();
     } else if (strcmp(argv[1], "capture-fault-at-stop") == 0) {
         check_capture_fault_at_stop();
+    } else if (strcmp(argv[1], "space-stage") == 0) {
+        stage_space_blocked_capture(ESP_ERR_NO_MEM);
+    } else if (strcmp(argv[1], "space-live") == 0) {
+        stage_space_blocked_capture(ESP_ERR_NO_MEM);
+        check_reclaiming_space();
+    } else if (strcmp(argv[1], "space-resume") == 0) {
+        check_reclaiming_space();
+    } else if (strcmp(argv[1], "space-read-only") == 0) {
+        stage_space_blocked_capture(ESP_MUXER_ERR_WRITE_DATA);
+        check_receipt(1, true);
+        assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE && !pending_task);
+        assert(audio_store_reserve_update());
+        audio_store_release_update();
     } else if (strcmp(argv[1], "catalog-scan-retried") == 0) {
         check_catalog_scan_retried();
     } else if (strcmp(argv[1], "catalog-stage") == 0) {
