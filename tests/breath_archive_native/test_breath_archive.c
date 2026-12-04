@@ -19,7 +19,7 @@ static TaskFunction_t worker;
 static jmp_buf pause_worker;
 static TickType_t ticks;
 static bool lock_taken, worker_running, pause_writes, fail_remove;
-static bool committing_anchor;
+static bool committing_anchor, fail_anchor_writes;
 static unsigned set_calls, commit_calls, set_failures, commit_failures, anchor_set_calls, anchor_failures;
 
 void portENTER_CRITICAL(portMUX_TYPE *lock)
@@ -144,6 +144,9 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, 
     if (committing_anchor) {
         ++anchor_set_calls;
         assert(length == 64);
+        if (fail_anchor_writes) {
+            return ESP_FAIL;
+        }
     } else {
         ++set_calls;
     }
@@ -326,13 +329,37 @@ static void test_anchor_fault(const char *scenario)
     assert(breath_archive_submit(1, 5000, 1, 100) == ESP_OK && breath_archive_flush(50) == ESP_OK);
     if (strcmp(scenario, "anchor-transient") == 0) {
         anchor_failures = 1;
-    } else if (strcmp(scenario, "anchor-permanent") == 0) {
-        anchor_failures = 2;
     }
     check_row(read_page(0, 10000, UTC, 1, 1), 0, 1, first_boot, 1, 1, 100, UTC - 5);
     assert(breath_archive_flush(50) == ESP_OK && set_calls == 1);
     assert(anchor_set_calls == (strcmp(scenario, "anchor-corrupt-store") == 0 ? 0 : 2));
     assert(breath_archive_submit(2, 20000, 1, -100) == ESP_OK && breath_archive_flush(50) == ESP_OK);
+}
+
+static void test_anchor_retry(bool flush_only, bool persistent)
+{
+    assert(breath_archive_init(first_boot) == ESP_OK);
+    assert(breath_archive_submit(1, 5000, 1, 100) == ESP_OK && breath_archive_flush(50) == ESP_OK);
+    anchor_failures = 2;
+    fail_anchor_writes = persistent;
+    check_row(read_page(0, 10000, UTC, 1, 1), 0, 1, first_boot, 1, 1, 100, UTC - 5);
+    drain();
+    assert(anchor_set_calls == 2);
+    // Another time packet cannot replace the first clock or start a second worker wake.
+    check_row(read_page(0, 12000, UTC + 3600, 1, 1), 0, 1, first_boot, 1, 1, 100, UTC - 5);
+    vTaskDelay(1);
+    assert(anchor_set_calls == 2);
+
+    if (flush_only) {
+        pause_writes = true;
+        assert(breath_archive_flush(3) == ESP_ERR_TIMEOUT && anchor_set_calls == 2);
+        pause_writes = false;
+    } else {
+        assert(breath_archive_submit(2, 20000, 1, -100) == ESP_OK);
+    }
+    assert(breath_archive_flush(50) == ESP_OK && set_calls == (flush_only ? 1 : 2));
+    assert(anchor_set_calls == (persistent ? 4 : 3));
+    assert(breath_archive_flush(50) == ESP_OK && anchor_set_calls == (persistent ? 4 : 3));
 }
 
 static void test_reopen_anchor(bool anchored, bool next_row)
@@ -437,8 +464,11 @@ int main(int argc, char **argv)
     } else if (strcmp(scenario, "queue") == 0) {
         test_full_queue();
     } else if (strcmp(scenario, "anchor-cut") == 0 || strcmp(scenario, "anchor-transient") == 0 ||
-               strcmp(scenario, "anchor-permanent") == 0 || strcmp(scenario, "anchor-corrupt-store") == 0) {
+               strcmp(scenario, "anchor-corrupt-store") == 0) {
         test_anchor_fault(scenario);
+    } else if (strcmp(scenario, "anchor-retry") == 0 || strcmp(scenario, "anchor-retry-flush") == 0 ||
+               strcmp(scenario, "anchor-permanent") == 0) {
+        test_anchor_retry(strcmp(scenario, "anchor-retry-flush") == 0, strcmp(scenario, "anchor-permanent") == 0);
     } else if (strcmp(scenario, "anchor-queue") == 0) {
         test_anchor_full_queue();
     } else if (strcmp(scenario, "anchor-boot") == 0) {

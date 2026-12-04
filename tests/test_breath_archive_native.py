@@ -72,6 +72,8 @@ class BreathArchiveNativeTests(unittest.TestCase):
                     run(path, "anchor-cut", cut, code)
                     run(path, recovery)
             for fault, recovery in (("anchor-transient", "anchor-reopen-saved"),
+                                    ("anchor-retry", "anchor-reopen-saved"),
+                                    ("anchor-retry-flush", "anchor-cut-after"),
                                     ("anchor-permanent", "anchor-reopen-failed"),
                                     ("anchor-corrupt-store", "anchor-reopen-failed")):
                 path = directory(fault)
@@ -79,6 +81,8 @@ class BreathArchiveNativeTests(unittest.TestCase):
                     (path / "clock_v1").write_bytes(b"unknown")
                 run(path, fault)
                 run(path, recovery)
+                if fault == "anchor-corrupt-store":
+                    self.assertEqual((path / "clock_v1").read_bytes(), b"unknown")
 
             path = directory("anchor-unsigned-overflow")
             run(path, "anchor-cut", "before-anchor", 86)

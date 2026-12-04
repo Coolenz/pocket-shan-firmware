@@ -55,7 +55,7 @@ static archive_anchor_t anchors[ANCHOR_CAPACITY];
 static uint32_t latest_relative_cursor;
 static uint32_t latest_cursor, barrier_requested, barrier_finished;
 static esp_err_t worker_error = ESP_ERR_INVALID_STATE;
-static bool readable, anchor_writable, anchor_pending;
+static bool readable, anchor_writable, anchor_pending, anchor_retry_used;
 
 static void shard_key(char key[4], uint32_t cursor)
 {
@@ -242,6 +242,13 @@ static void persist_pending_anchor(void)
     }
     const esp_err_t result = store_blob(ANCHOR_KEY, bytes, sizeof(bytes));
     if (result != ESP_OK) {
+        portENTER_CRITICAL(&archive_lock);
+        if (result != ESP_ERR_NVS_REMOVE_FAILED && !anchor_retry_used) {
+            // Retry at most once, on later work. A bad NVS partition must not keep this worker awake.
+            anchor_pending = true;
+            anchor_retry_used = true;
+        }
+        portEXIT_CRITICAL(&archive_lock);
         ESP_LOGW(TAG, "Could not preserve the breath archive clock: %s", esp_err_to_name(result));
         return;
     }
