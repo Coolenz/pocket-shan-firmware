@@ -366,7 +366,7 @@ class UsbRecordTest(unittest.TestCase):
 
     def test_microphone_busy_and_legacy_errors_explain_the_next_action(self):
         for code, message in (
-            (b"MIC_BUSY", "请等待当前录音结束后重试"),
+            (b"MIC_BUSY", "请等待设备空闲后重试"),
             (b"ESP_ERR_INVALID_STATE", "如正在录音，请等待结束后重试"),
             (b"ESP_ERR_NOT_SUPPORTED", "请确认设备已正常启动"),
         ):

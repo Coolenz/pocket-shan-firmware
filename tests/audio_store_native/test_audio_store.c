@@ -74,13 +74,16 @@ int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack_size, void
     assert(!pending_task && arg == NULL && handle == NULL);
     if (strcmp(name, "audio_mount") == 0) {
         assert(!audio_store_reserve_update());
+        assert(!audio_store_reserve_usb_capture());
     } else if (strcmp(name, "audio_record") == 0) {
         // The request reserves the recorder before scheduling any actual capture.
         assert(!audio_store_reserve_update());
+        assert(!audio_store_reserve_usb_capture());
         const audio_store_status_t status = audio_store_status();
         assert(status.recording && !status.capturing && !status.stopping);
     } else if (strcmp(name, "audio_reclaim") == 0) {
         assert(!audio_store_reserve_update() && !audio_store_status().recording);
+        assert(!audio_store_reserve_usb_capture());
     }
     pending_task = task;
     return pdPASS;
@@ -92,6 +95,7 @@ void host_probe_clip_mutation(const char *path)
         assert(strcmp(mutation_probe_path, path) == 0);
         ++mutation_probes;
         assert(!audio_store_reserve_update());
+        assert(!audio_store_reserve_usb_capture());
     }
 }
 
@@ -157,6 +161,7 @@ esp_err_t esp_partition_read(const esp_partition_t *partition, size_t offset, vo
 esp_err_t esp_vfs_spiffs_register(const esp_vfs_spiffs_conf_t *config)
 {
     assert(strcmp(config->base_path, "/audio") == 0 && strcmp(config->partition_label, "audio") == 0);
+    assert(!audio_store_reserve_usb_capture());
     ++mount_calls;
     if (config->format_if_mount_failed) {
         assert(format_case != FORMAT_NONE && format_case != FORMAT_MOUNTED);
@@ -670,20 +675,36 @@ static void check_ota_mutation_guard(void)
 
     mutation_probe_path = "/audio/sync.tmp";
     assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
-    assert(audio_store_reserve_update());
-    assert(audio_store_acknowledge(2, second_bytes) == ESP_ERR_INVALID_STATE && mutation_probes == 1);
-    assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
-    assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
-    check_idle(2, 2, ESP_OK);
-    check_receipt(1, true);
-    check_receipt(2, false);
-    check_recording(2, 1, 1000 / FRAME_MS);
-    audio_store_release_update();
+    const struct {
+        bool (*reserve)(void);
+        void (*release)(void);
+    } reservations[] = {
+        { audio_store_reserve_update, audio_store_release_update },
+        { audio_store_reserve_usb_capture, audio_store_release_usb_capture },
+    };
+    for (size_t i = 0; i < sizeof(reservations) / sizeof(reservations[0]); ++i) {
+        assert(reservations[i].reserve());
+        assert(audio_store_status().usb_capture == (reservations[i].reserve == audio_store_reserve_usb_capture));
+        assert(audio_store_acknowledge(2, second_bytes) == ESP_ERR_INVALID_STATE && mutation_probes == 1);
+        assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
+        assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
+        struct stat receipt_temp;
+        assert(stat("/audio/sync.tmp", &receipt_temp) != 0);
+        check_idle(2, 2, ESP_OK);
+        check_receipt(1, true);
+        check_receipt(2, false);
+        assert(check_recording(1, 3, 1000 / FRAME_MS) == first_bytes);
+        assert(check_recording(2, 1, 1000 / FRAME_MS) == second_bytes);
+        reservations[i].release();
+        assert(!audio_store_status().usb_capture);
+    }
 
     host_fail_receipt_rename = true;
     assert(audio_store_acknowledge(2, second_bytes) == ESP_FAIL && mutation_probes == 2);
     assert(audio_store_reserve_update());
     audio_store_release_update();
+    assert(audio_store_reserve_usb_capture());
+    audio_store_release_usb_capture();
     host_fail_receipt_rename = false;
     assert(audio_store_acknowledge(2, second_bytes) == ESP_OK && mutation_probes == 3);
 
@@ -694,7 +715,7 @@ static void check_ota_mutation_guard(void)
     check_receipt(2, true);
     assert(audio_store_reserve_update());
     audio_store_release_update();
-    puts("Audio store passed: USB OTA excludes mount, receipt publication and deletion, with reads still available");
+    puts("Audio store passed: USB upgrade and raw capture exclude flash mutations and preserve read-only playback");
 }
 
 static void record(void)
@@ -814,7 +835,13 @@ static void delete_for_space(uint32_t id, unsigned expected_count)
     assert(audio_store_reserve_update());
     assert(audio_store_delete(id) == ESP_ERR_INVALID_STATE && !pending_task);
     audio_store_release_update();
+    // Paused recovery is compatible with raw capture. Its deletion and restart can wait for a new request.
+    assert(audio_store_reserve_usb_capture());
+    assert(audio_store_delete(id) == ESP_ERR_INVALID_STATE && !pending_task);
+    check_receipt(id, true);
+    audio_store_release_usb_capture();
     assert(audio_store_delete(id) == ESP_OK && pending_task && !audio_store_reserve_update());
+    assert(!audio_store_reserve_usb_capture());
     assert(audio_store_status().count == expected_count && !audio_store_status().recording);
     assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE);
     const unsigned before = mutation_probes;
@@ -824,6 +851,8 @@ static void delete_for_space(uint32_t id, unsigned expected_count)
     assert(mutation_probes > before);
     assert(audio_store_reserve_update());
     audio_store_release_update();
+    assert(audio_store_reserve_usb_capture());
+    audio_store_release_usb_capture();
 }
 
 static void check_reclaiming_space(void)
@@ -1104,6 +1133,8 @@ static void check_initial_format(const char *scenario)
         const audio_store_status_t current = audio_store_status();
         assert(!current.ready && current.last_error == ESP_FAIL);
         assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+        assert(audio_store_reserve_usb_capture());
+        audio_store_release_usb_capture();
     }
     assert(mount_calls == (initialize ? 2 : 1) && format_calls == (initialize ? 1 : 0));
 }

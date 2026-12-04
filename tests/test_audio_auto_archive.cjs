@@ -267,9 +267,9 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     return data;
   }
 
-  function disconnect() {
+  function disconnect(resumeDownload = true) {
     if (context.session) context.session.device.gatt.connected = false;
-    panel.disconnect(true);
+    panel.disconnect(resumeDownload);
     context.session = undefined;
   }
 
@@ -1719,6 +1719,79 @@ test('resumes an interrupted automatic receive from a complete verified window',
   assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
 });
 
+test('disabling automatic receive keeps the interrupted checkpoint idle after reconnect', async (t) => {
+  for (const resumeBy of ['manual download', 'enable automatic receive']) {
+    await t.test(resumeBy, async () => {
+      const checkpoints = checkpointFixture();
+      const panel = makePanel({ checkpoints });
+      const original = recording(0xad);
+      const key = { deviceId: 'S3', id: 7, bytes: original.length };
+      panel.files.set(7, original);
+      await panel.connect({ interruptAt: 4096 });
+      await until(() => panel.windows.length === 2, 'automatic download did not reach the interruption');
+      assert.deepEqual(panel.windows, [[7, 0], [7, 4096]]);
+      assert.equal((await checkpoints.get(key))?.received, 4096);
+
+      const automatic = panel.el('audio-auto-receive');
+      automatic.checked = false;
+      automatic.emit('change');
+      await panel.connect();
+      const download = panel.el('audio-download');
+      await until(() => !download.disabled, 'paused automatic download was not available after reconnect');
+      await panel.enqueueGatt(async () => {});
+      assert.deepEqual(panel.windows, [[7, 0], [7, 4096]], 'reconnect must respect the disabled setting');
+      assert.deepEqual(panel.reads, [], 'no checkpoint checks read audio while auto receive is off');
+      assert.deepEqual(panel.writes, [], 'reconnect must not save or acknowledge the deferred recording');
+      assert.equal((await checkpoints.get(key))?.received, 4096);
+      assert.equal(download.textContent, '继续下载');
+
+      if (resumeBy === 'manual download') {
+        await download.emit('click');
+      } else {
+        automatic.checked = true;
+        automatic.emit('change');
+      }
+      await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 7),
+        'explicitly resumed recording was not acknowledged');
+      assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 4096], [7, 8192]]);
+      assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+      assert.equal(await checkpoints.get(key), undefined);
+    });
+  }
+});
+
+test('changing automatic receive during reconnect checks preserves the same pending download', async () => {
+  const opened = deferred();
+  const release = deferred();
+  let hold = false;
+  const panel = makePanel({ beforeRemovedDigests: async () => {
+    if (hold) {
+      opened.resolve();
+      await release.promise;
+    }
+  } });
+  panel.files.set(7, recording(0xad));
+  await panel.connect({ interruptAt: 4096 });
+  await until(() => panel.windows.length === 2, 'automatic download did not reach the interruption');
+  hold = true;
+  await panel.connect();
+  await opened.promise;
+
+  const automatic = panel.el('audio-auto-receive');
+  automatic.checked = false;
+  automatic.emit('change');
+  hold = false;
+  release.resolve();
+  await until(() => !panel.el('audio-download').disabled, 'deferred download did not return to waiting');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096]]);
+  assert.deepEqual(panel.writes, []);
+  automatic.checked = true;
+  automatic.emit('change');
+  await until(() => panel.writes.length === 3, 'released download did not archive');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 4096], [7, 8192]]);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+});
+
 test('restarts a requested manual download when the link dropped before its first byte', async () => {
   const panel = makePanel({ autoReceive: false });
   const original = recording(0xad);
@@ -1739,6 +1812,44 @@ test('restarts a requested manual download when the link dropped before its firs
   assert.deepEqual(panel.archive.map(({ id }) => id), [7]);
   assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
   assert.equal(panel.el('audio-auto-receive').checked, false);
+});
+
+test('a deliberately paused manual download lets a different recording receive automatically', async (t) => {
+  for (const offset of [0, 4096]) {
+    await t.test(`resume from ${offset}`, async () => {
+      const panel = makePanel({ autoReceive: false, checkpoints: checkpointFixture({ failAppend: true }) });
+      const original = recording(0x67);
+      panel.files.set(7, original);
+      await panel.connect({ interruptAt: offset });
+      const download = panel.el('audio-download');
+      await until(() => !download.disabled, 'manual download was not ready');
+      await download.emit('click');
+      assert.equal(panel.el('audio-progress').value, offset);
+      panel.disconnect(false);
+
+      const automatic = panel.el('audio-auto-receive');
+      automatic.checked = true;
+      automatic.emit('change');
+      panel.files.set(8, recording(0x91));
+      const requestsBeforeReconnect = panel.windows.length;
+      await panel.connect();
+      await until(() => panel.writes.some(([operation, id]) => operation === 'ACK' && id === 8),
+        'the other recording was not received automatically');
+      assert.deepEqual(panel.windows.slice(requestsBeforeReconnect).map(([id]) => id), [8, 8, 8]);
+      assert.deepEqual(panel.archive.map(({ id }) => id), [8]);
+
+      const clips = panel.el('audio-clips');
+      clips.value = '7';
+      clips.emit('change');
+      await until(() => !download.disabled && download.textContent === '继续下载', 'paused recording could not be selected');
+      assert.equal(panel.el('audio-progress').value, offset);
+      await download.emit('click');
+      assert.equal(panel.windows.findLast(([id]) => id === 7)?.[1], 8192);
+      const manualRequests = panel.windows.slice(requestsBeforeReconnect).filter(([id]) => id === 7);
+      assert.equal(manualRequests[0]?.[1], offset);
+      assert.deepEqual(Buffer.from(await panel.archive.find(({ id }) => id === 7).blob.arrayBuffer()), original);
+    });
+  }
 });
 
 test('a partial same-link read failure lets subsequent clips archive and preserves manual resume', async (t) => {

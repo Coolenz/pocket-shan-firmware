@@ -100,7 +100,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function pauseTransfer(current, active) {
     const used = [...current.pausedTransfers.values()].reduce((bytes, paused) => bytes + paused.file.bytes, 0);
     // Keep failed transfers available without exceeding the board's audio capacity in paused buffers.
-    if (used + active.file.bytes <= maxClipBytes) current.pausedTransfers.set(active.file.id, active);
+    if (used + active.file.bytes > maxClipBytes) return false;
+    current.pausedTransfers.set(active.file.id, active);
+    return true;
   }
 
   function selectPausedTransfer(current, file) {
@@ -1155,14 +1157,24 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function maybeTransfer(current) {
     if (!canTransfer(current)) return;
     const selected = selectedFile(current);
-    if (downloadState?.resumeOnReconnect && matchesFile(current, selected)) {
-      downloadState.resumeOnReconnect = false;
-      if (downloadState.automatic && autoReceive.checked) void receiveAutomatically(current, selected, true);
-      else void downloadFile(current, selected, downloadState.automatic);
-      return;
+    if (matchesFile(current, selected)) {
+      const active = downloadState;
+      if (active.resumeOnReconnect) {
+        if (active.automatic) {
+          if (autoReceive.checked) void receiveAutomatically(current, selected, active);
+        } else {
+          active.resumeOnReconnect = false;
+          void downloadFile(current, selected, false);
+        }
+        return;
+      }
+      if (!pausedTransfer(current, selected) &&
+          (active.content || (active.awaitingMetadata && canRetryArchive(current, selected)))) {
+        // Keep this transfer available when another recording takes over the selected download.
+        if (!pauseTransfer(current, active)) return;
+        controls();
+      }
     }
-    if (!pausedTransfer(current, selected) &&
-        (canResume(current, selected) || (canRetryArchive(current, selected) && downloadState.awaitingMetadata))) return;
     if (!autoReceive.checked || current.archiveUnavailable) return;
     const next = current.files?.find((file) => file.bytes && !current.transferred.has(file.id) &&
       !pendingReceipt(current, file) && !pausedTransfer(current, file));
@@ -1180,11 +1192,12 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return true;
   }
 
-  async function receiveAutomatically(current, file, resuming = false) {
+  async function receiveAutomatically(current, file, resume) {
     current.working = true;
     current.transferred.add(file.id);
     controls();
     let shouldDownload = false;
+    let deferResume = false;
     let expectedDigest;
     try {
       const deviceId = current.session.device.id;
@@ -1211,7 +1224,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           }
           return;
         }
-      } else if (!resuming) {
+      } else if (!resume) {
         let saved;
         try {
           saved = await audioArchive.get(deviceId, file.id);
@@ -1236,6 +1249,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       check(current);
       if (!autoReceive.checked || current.recording || current.stopping || pendingDeletion(current) ||
           !hasCurrentDirectory(current)) {
+        deferResume = true;
         current.transferred.delete(file.id);
         return;
       }
@@ -1245,6 +1259,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     } finally {
       if (connection === current) {
         current.working = false;
+        if (resume && !deferResume) resume.resumeOnReconnect = false;
         if (shouldDownload) {
           clips.value = String(file.id);
           void downloadFile(current, file, true, expectedDigest);
@@ -1631,7 +1646,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         const active = current.downloading;
         if (!active.blob) {
           active.resumeOnReconnect = resumeDownload;
-          const followup = resumeDownload ? '重连后继续下载。' : '重新连接后可以手动继续下载。';
+          const followup = resumeDownload && (!active.automatic || autoReceive.checked)
+            ? '重连后继续下载。' : '重新连接后可以手动继续下载。';
           showProgress(active, `蓝牙已断开，${followup}`);
         }
       }

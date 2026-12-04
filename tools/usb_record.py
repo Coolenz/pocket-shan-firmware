@@ -24,7 +24,7 @@ NO_OTA_TARGET = b"UOTA ERROR ESP_ERR_NOT_FOUND"
 READY_REPLY = re.compile(rb"UOTA INFO 1 [a-zA-Z0-9_-]{1,16} [0-9]{1,10} [a-fA-F0-9]{64}"
                          rb"(?: (?P<recovery>RECOVERY_(?:BSP|APP|VERIFY)))?\r?\n|" + NO_OTA_TARGET + rb"\r?\n")
 RECORD_ERRORS = {
-    "UOTA ERROR MIC_BUSY": "麦克风正在录音。请等待当前录音结束后重试。",
+    "UOTA ERROR MIC_BUSY": "设备正在录音或写入板载录音区。请等待设备空闲后重试。",
     "UOTA ERROR ESP_ERR_INVALID_STATE": "麦克风暂不可用。如正在录音，请等待结束后重试。",
     "UOTA ERROR ESP_ERR_NOT_SUPPORTED": "设备当前不支持 USB 原声录音。请确认设备已正常启动。",
 }

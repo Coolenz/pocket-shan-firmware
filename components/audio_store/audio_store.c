@@ -1240,10 +1240,20 @@ esp_err_t audio_store_stop(void)
     return recording ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
+// The caller holds the store lock. A paused recovery has no in-flight writes.
+static bool can_reserve_store_io(void)
+{
+    return !update_reserved && !mounting && !writing_receipt && !publishing_recovery &&
+           !status.recording && !status.stopping && !status.usb_capture;
+}
+
 bool audio_store_reserve_usb_capture(void)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
-    const bool available = !status.usb_capture && !status.recording && !update_reserved;
+    // Deletion holds the store lock during flash writes. Decline immediately in that case.
+    if (xSemaphoreTake(lock, 0) != pdTRUE) {
+        return false;
+    }
+    const bool available = can_reserve_store_io();
     if (available) {
         status.usb_capture = true;
     }
@@ -1264,8 +1274,7 @@ bool audio_store_reserve_update(void)
     if (xSemaphoreTake(lock, 0) != pdTRUE) {
         return false;
     }
-    const bool available = !update_reserved && !mounting && !writing_receipt && !publishing_recovery &&
-                           !status.recording && !status.stopping && !status.usb_capture;
+    const bool available = can_reserve_store_io();
     if (available) {
         update_reserved = true;
     }
@@ -1685,7 +1694,7 @@ static esp_err_t acknowledge_clip(uint32_t id, uint32_t bytes)
     result = sync_marker_matches(path, stamp, &matches);
     if (result == ESP_OK && !matches) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (update_reserved || mounting || recovery_pending) {
+        if (status.usb_capture || update_reserved || mounting || recovery_pending) {
             xSemaphoreGive(lock);
             return ESP_ERR_INVALID_STATE;
         }
@@ -1815,7 +1824,8 @@ esp_err_t audio_store_delete(uint32_t id)
     if (result == ESP_OK) {
         xSemaphoreTake(lock, portMAX_DELAY);
         const bool can_reclaim = space_blocked_capture_id && id < space_blocked_capture_id;
-        if (!synced || status.recording || status.stopping || update_reserved || mounting || publishing_recovery ||
+        if (!synced || status.recording || status.stopping || status.usb_capture ||
+            update_reserved || mounting || publishing_recovery ||
             (recovery_pending && !can_reclaim)) {
             result = ESP_ERR_INVALID_STATE;
         } else if (sequence_error != ESP_OK) {
