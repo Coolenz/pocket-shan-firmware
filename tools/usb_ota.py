@@ -118,6 +118,8 @@ def read_reply(connection, timeout, *, info_only=False):
         if info_only:
             if reply.startswith(b"UOTA INFO "):
                 return reply
+            if reply == b"UOTA ERROR ESP_ERR_NOT_FOUND":
+                raise OtaError("设备已响应，但没有可用的备用 OTA 分区。可用 tools/usb_ota.py 的 --layout 查询实际分区表。")
         elif reply == b"UOTA ERROR RECORDING":
             raise OtaError("设备正在录音或处理板载录音文件，请等待完成后重新开始升级。")
         elif reply.startswith(b"UOTA ERROR "):

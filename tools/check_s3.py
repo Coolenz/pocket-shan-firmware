@@ -255,19 +255,20 @@ def peripherals_text(data):
 def check_usb(port):
     try:
         if __package__:
-            from .usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, wait_for_info
+            from .usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, probe
         else:
-            from usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, wait_for_info
+            from usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, probe
     except ImportError as error:
         raise CheckError("USB 检查需要 pyserial（python -m pip install pyserial）") from error
 
     try:
-        info = wait_for_info(port, timeout=USB_TIMEOUT)
+        _, active_port, info = probe(port, timeout=USB_TIMEOUT)
     except (OtaError, OSError, ValueError) as error:
         raise CheckError(str(error)) from error
     if not re.fullmatch(r"[0-9a-fA-F]{64}", info.elf_sha) or info.capacity <= 0:
         raise CheckError("USB OTA 返回了无效的镜像标识或分区容量")
-    print(f"USB OTA  {port}，运行分区 {info.slot}，备用槽 {info.capacity:,} 字节，ELF SHA-256 {info.elf_sha}", flush=True)
+    print(f"USB OTA  {active_port}，运行分区 {info.slot}，备用槽 {info.capacity:,} 字节，ELF SHA-256 {info.elf_sha}",
+          flush=True)
     if info.startup_error is not None:
         raise CheckError(f"设备处于 USB 恢复模式（{RECOVERY_LABELS[info.startup_error]}）")
     if info.layout_state in ("legacy", "different"):

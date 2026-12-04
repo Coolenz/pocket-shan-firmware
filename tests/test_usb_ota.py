@@ -1,6 +1,6 @@
 """Exercise USB OTA over an in-memory serial transport."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 from pathlib import Path
@@ -15,6 +15,7 @@ from zlib import crc32
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 with patch.object(sys, "path", [str(TOOLS), *sys.path]):
+    import check_s3
     import usb_ota
     from usb_ota_port import NATIVE_USB_SERIAL_JTAG, OtaPort, list_ports
 
@@ -283,6 +284,39 @@ class UsbOtaTest(unittest.TestCase):
         self.assertIn("旧分区表", output.getvalue())
         self.assertIn("audio 分区缺失", output.getvalue())
         self.assertEqual(self.device.info_times, [])
+        self.assertEqual(self.device.transfers, [])
+
+    def test_usb_acceptance_reports_the_pinned_boards_renumbered_port(self):
+        vid, pid = NATIVE_USB_SERIAL_JTAG
+        old_port = SimpleNamespace(device=PORT, vid=vid, pid=pid, serial_number="board-a", location="1-2")
+        active = SimpleNamespace(device=REOPENED_PORT, vid=vid, pid=pid, serial_number="board-a", location="1-2")
+        self.device.port = REOPENED_PORT
+        self.device.layout = usb_ota.RECORDING_LAYOUT
+        output = StringIO()
+        with (patch.object(usb_ota, "OtaPort", OtaPort),
+              patch.object(list_ports, "comports", side_effect=[[old_port], [active], [active]]), redirect_stdout(output)):
+            self.assertEqual(check_s3.main(["--port", PORT, "--usb-only"]), 0)
+        self.assertIn(f"USB OTA  {REOPENED_PORT}", output.getvalue())
+        self.assertNotIn(PORT, output.getvalue())
+        self.assertEqual(len(self.device.info_times), 1)
+        self.assertEqual(self.device.transfers, [])
+
+    def test_usb_acceptance_distinguishes_missing_backup_slot_from_no_reply(self):
+        for reply, message in ((b"UOTA ERROR ESP_ERR_NOT_FOUND", "没有可用的备用 OTA 分区"),
+                               (None, "USB OTA 服务没有响应")):
+            with self.subTest(reply=reply):
+                def respond(link, request):
+                    self.assertEqual(request.strip(), b"UOTA INFO")
+                    if reply is not None:
+                        link.reply(reply)
+
+                stderr = StringIO()
+                with patch.object(self.device, "write", side_effect=respond) as write, redirect_stderr(stderr):
+                    self.assertEqual(check_s3.main(["--port", PORT, "--usb-only"]), 1)
+                self.assertIn(message, stderr.getvalue())
+                if reply is not None:
+                    self.assertIn("--layout", stderr.getvalue())
+                    write.assert_called_once()
         self.assertEqual(self.device.transfers, [])
 
     def test_cli_reports_layout_exit_code_without_repeating_a_successful_app_upload(self):
