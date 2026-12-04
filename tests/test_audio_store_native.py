@@ -83,6 +83,13 @@ class AudioStoreNativeTests(unittest.TestCase):
             (final_capture_fault / "audio").mkdir(parents=True)
             run(final_capture_fault, "capture-fault-at-stop")
 
+            for failure in ("color", "marker", "persistent", "collision", "damaged-stage"):
+                with self.subTest(live_retry=failure):
+                    scenario = f"live-retry-{failure}"
+                    directory = output / scenario
+                    (directory / "audio").mkdir(parents=True)
+                    run(directory, scenario)
+
             for image in ("blank", "prefix", "torn-magic", "torn-count", "foreign-data",
                           "bad-magic", "non-prefix", "read-error", "moved", "mounted"):
                 with self.subTest(flash_image=image):

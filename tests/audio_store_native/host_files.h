@@ -16,6 +16,8 @@ enum {
     HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_CATALOG_READ_ERRORS, HOST_ACTION_COUNT,
 };
 extern unsigned host_actions[HOST_ACTION_COUNT];
+extern unsigned host_color_rename_failures;
+extern unsigned host_marker_write_failures;
 extern bool host_fail_receipt_rename;
 extern bool host_fail_catalog_list;
 void host_probe_clip_mutation(const char *path);
@@ -94,6 +96,11 @@ static inline FILE *host_fopen(const char *path, const char *mode)
         host_crash_at("before-intent");
         ++host_actions[HOST_MARKER_OPEN];
         host_probe_clip_mutation(path);
+        if (host_marker_write_failures) {
+            --host_marker_write_failures;
+            errno = EIO;
+            return NULL;
+        }
         if (host_fail_at("fail-marker-write") ||
             (host_actions[HOST_MARKER_OPEN] == 1 && host_fail_at("fail-marker-write-once"))) {
             errno = EIO;
@@ -242,6 +249,11 @@ static inline int host_rename(const char *source, const char *target)
         ++host_actions[HOST_COLOR_RENAME];
     } else if (is_audio) {
         ++host_actions[HOST_AUDIO_RENAME];
+    }
+    if (is_color && host_color_rename_failures) {
+        --host_color_rename_failures;
+        errno = EIO;
+        return -1;
     }
     if ((is_metadata && host_actions[HOST_METADATA_RENAME] == 1 && host_fail_at("fail-metadata-once")) ||
         (is_color && (host_fail_at("fail-color") ||

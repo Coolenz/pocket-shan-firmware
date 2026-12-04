@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "ogg_muxer.h"
 
@@ -40,11 +41,23 @@ static bool capture_open, fail_muxer_close;
 static esp_err_t capture_begin_error, capture_end_error;
 static esp_audio_err_t encoder_open_error;
 unsigned host_actions[HOST_ACTION_COUNT];
+unsigned host_color_rename_failures;
+unsigned host_marker_write_failures;
 bool host_fail_receipt_rename;
 bool host_fail_catalog_list;
 static const char *mutation_probe_path;
 static unsigned mutation_probes;
 static uint32_t persisted_deleted_id;
+
+typedef enum {
+    RETRY_UNOBSERVED, RETRY_COLOR, RETRY_MARKER, RETRY_PERSISTENT, RETRY_COLLISION, RETRY_DAMAGED_STAGE,
+} publication_retry_case_t;
+static publication_retry_case_t publication_retry_case;
+static unsigned publication_delays;
+static uint8_t staged_bytes[1024], previous_digest[AUDIO_STORE_SHA256_BYTES];
+static size_t staged_size;
+static uint32_t previous_size;
+static const uint8_t occupied_id_contents[] = {0x41, 0x19, 0x5e, 0x00};
 
 SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *mutex)
 {
@@ -529,6 +542,61 @@ static void check_color(uint32_t id, const uint8_t expected[3])
     }
 }
 
+static size_t read_fixture_file(const char *path, uint8_t *bytes, size_t capacity)
+{
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    const size_t size = fread(bytes, 1, capacity, file);
+    assert(size > 0 && feof(file) && !ferror(file) && fclose(file) == 0);
+    return size;
+}
+
+static void write_fixture_file(const char *path, const uint8_t *bytes, size_t size)
+{
+    FILE *file = fopen(path, "wb");
+    assert(file && fwrite(bytes, 1, size, file) == size && fclose(file) == 0);
+}
+
+static void check_previous_fingerprint(void)
+{
+    uint32_t size;
+    uint8_t digest[AUDIO_STORE_SHA256_BYTES];
+    assert(audio_store_fingerprint(1, &size, digest) == ESP_OK && size == previous_size);
+    assert(memcmp(digest, previous_digest, sizeof(digest)) == 0);
+}
+
+void vTaskDelay(TickType_t ticks)
+{
+    if (publication_retry_case == RETRY_UNOBSERVED) {
+        return;
+    }
+    const TickType_t expected[] = {pdMS_TO_TICKS(500), pdMS_TO_TICKS(1500)};
+    assert(publication_delays < sizeof(expected) / sizeof(expected[0]));
+    assert(ticks == expected[publication_delays] && !pending_task);
+
+    const audio_store_status_t status = audio_store_status();
+    assert(status.ready && status.recording && !status.capturing && status.stopping);
+    assert(status.count == 1 && status.latest_id == 1 && status.capture_sequence == 2);
+    assert(!audio_store_reserve_update() && !audio_store_reserve_usb_capture());
+    assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE);
+    // These calls acquire the catalog mutex, as a connected host would between attempts.
+    assert(check_recording(1, 3, 1000 / FRAME_MS) == previous_size);
+    check_previous_fingerprint();
+    assert(host_actions[HOST_AUDIO_RENAME] == 0);
+
+    if (++publication_delays == 1) {
+        staged_size = read_fixture_file("/audio/capture.tmp", staged_bytes, sizeof(staged_bytes));
+        if (publication_retry_case == RETRY_COLLISION) {
+            write_fixture_file("/audio/00000002.opus", occupied_id_contents, sizeof(occupied_id_contents));
+        } else if (publication_retry_case == RETRY_DAMAGED_STAGE) {
+            // Leave the final page intact. Retrying only a footer check would publish altered audio.
+            assert(staged_size > 37);
+            staged_bytes[37] ^= 0x40;
+            write_fixture_file("/audio/capture.tmp", staged_bytes, staged_size);
+        }
+    }
+}
+
 static void check_metadata_io_retry(void)
 {
     audio_store_metadata_t metadata;
@@ -809,6 +877,61 @@ static void check_next_recording(uint32_t id)
     check_no_staging_files();
 }
 
+static void check_same_boot_publication_retry(publication_retry_case_t scenario)
+{
+    assert(audio_store_record(1, 3) == ESP_OK);
+    finish_task();
+    assert(audio_store_fingerprint(1, &previous_size, previous_digest) == ESP_OK);
+    memset(host_actions, 0, sizeof(host_actions));
+
+    publication_retry_case = scenario;
+    if (scenario == RETRY_COLOR) {
+        host_color_rename_failures = 4;
+    } else {
+        host_marker_write_failures = scenario == RETRY_PERSISTENT ? 100 : 2;
+    }
+    frames_before_stop = SHORT_FRAMES;
+    assert(audio_store_record_with_color(1, 1, recording_color) == ESP_OK);
+    finish_task();
+    publication_retry_case = RETRY_UNOBSERVED;
+
+    const bool recovered = scenario == RETRY_COLOR || scenario == RETRY_MARKER;
+    assert(publication_delays == (scenario == RETRY_COLOR || scenario == RETRY_PERSISTENT ? 2u : 1u));
+    assert(host_actions[HOST_AUDIO_RENAME] == (recovered ? 1u : 0u));
+    check_previous_fingerprint();
+
+    uint8_t bytes[sizeof(staged_bytes)];
+    if (recovered) {
+        check_idle(2, 2, ESP_OK);
+        assert(check_recording(2, 1, SHORT_FRAMES) == staged_size);
+        check_color(2, recording_color);
+        size_t read;
+        assert(audio_store_read(2, 0, bytes, sizeof(bytes), &read) == ESP_OK && read == staged_size);
+        assert(memcmp(bytes, staged_bytes, staged_size) == 0);
+        uint32_t size;
+        uint8_t digest[AUDIO_STORE_SHA256_BYTES], expected_digest[AUDIO_STORE_SHA256_BYTES];
+        assert(mbedtls_sha256(staged_bytes, staged_size, expected_digest, 0) == 0);
+        assert(audio_store_fingerprint(2, &size, digest) == ESP_OK && size == staged_size);
+        assert(memcmp(digest, expected_digest, sizeof(digest)) == 0);
+        check_no_staging_files();
+        check_next_recording(3);
+        return;
+    }
+
+    check_idle(1, 1, ESP_MUXER_ERR_WRITE_DATA);
+    assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+    assert(read_fixture_file("/audio/capture.tmp", bytes, sizeof(bytes)) == staged_size);
+    assert(memcmp(bytes, staged_bytes, staged_size) == 0);
+    struct stat info;
+    assert(stat("/audio/capture.intent", &info) == 0);
+    if (scenario == RETRY_COLLISION) {
+        assert(read_fixture_file("/audio/00000002.opus", bytes, sizeof(bytes)) == sizeof(occupied_id_contents));
+        assert(memcmp(bytes, occupied_id_contents, sizeof(occupied_id_contents)) == 0);
+    } else {
+        assert(stat("/audio/00000002.opus", &info) != 0);
+    }
+}
+
 static void check_catalog_clips(void)
 {
     check_recording(1, 3, LONG_FRAMES);
@@ -1044,14 +1167,14 @@ static void check_commit_recovery(const char *scenario)
         }
     } else if (strcmp(scenario, "stage") == 0) {
         stage_colored_clip();
-        // Crash injections exit before here. A returned I/O error keeps the pending recording for a later boot.
+        // Crash injections exit before here. Persistent I/O errors keep the pending recording for a later boot.
         assert(host_fail_at("fail-color") || host_fail_at("fail-marker-write"));
         check_read_only(1, 1);
         assert(host_actions[HOST_AUDIO_RENAME] == 0);
         if (host_fail_at("fail-marker-write")) {
-            assert(host_actions[HOST_MARKER_OPEN] == 2 && host_actions[HOST_COLOR_RENAME] == 0);
+            assert(host_actions[HOST_MARKER_OPEN] == 6 && host_actions[HOST_COLOR_RENAME] == 0);
         } else {
-            assert(host_actions[HOST_MARKER_OPEN] == 1 && host_actions[HOST_COLOR_RENAME] == 2);
+            assert(host_actions[HOST_MARKER_OPEN] == 3 && host_actions[HOST_COLOR_RENAME] == 6);
         }
     } else if (strcmp(scenario, "no-capture") == 0) {
         stage_colored_clip();
@@ -1216,6 +1339,16 @@ int main(int argc, char **argv)
         check_capture_prefix();
     } else if (strcmp(argv[1], "capture-fault-at-stop") == 0) {
         check_capture_fault_at_stop();
+    } else if (strcmp(argv[1], "live-retry-color") == 0) {
+        check_same_boot_publication_retry(RETRY_COLOR);
+    } else if (strcmp(argv[1], "live-retry-marker") == 0) {
+        check_same_boot_publication_retry(RETRY_MARKER);
+    } else if (strcmp(argv[1], "live-retry-persistent") == 0) {
+        check_same_boot_publication_retry(RETRY_PERSISTENT);
+    } else if (strcmp(argv[1], "live-retry-collision") == 0) {
+        check_same_boot_publication_retry(RETRY_COLLISION);
+    } else if (strcmp(argv[1], "live-retry-damaged-stage") == 0) {
+        check_same_boot_publication_retry(RETRY_DAMAGED_STAGE);
     } else if (strcmp(argv[1], "space-stage") == 0) {
         stage_space_blocked_capture(ESP_ERR_NO_MEM);
     } else if (strcmp(argv[1], "space-live") == 0) {

@@ -1075,6 +1075,61 @@ static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result,
     return result;
 }
 
+static esp_err_t verify_finished_capture(const staged_clip_t *expected, staged_clip_t *saved)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const uint32_t high_water = deleted_id;
+    const esp_err_t sequence_result = sequence_error;
+    xSemaphoreGive(lock);
+
+    esp_err_t result = validate_capture_identity(high_water, sequence_result, expected->recording.id, saved);
+    if (result == ESP_OK) {
+        result = recover_capture_footer(CAPTURE_PATH, saved);
+    }
+    if (result != ESP_OK) {
+        return result;
+    }
+    if ((expected->bytes && saved->bytes != expected->bytes) || saved->tail.size != expected->tail.size ||
+        saved->tail.crc != expected->tail.crc || saved->recording.emotion != expected->recording.emotion ||
+        saved->recording.has_color != expected->recording.has_color ||
+        (expected->recording.has_color && memcmp(saved->recording.rgb, expected->recording.rgb, 3) != 0)) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+static bool retryable_capture_io(esp_err_t result)
+{
+    return result == ESP_FAIL || result == ESP_MUXER_ERR_WRITE_DATA;
+}
+
+// The recorder keeps its write reservation. Let readers use existing clips between attempts.
+// Enter and return with clip_files_lock held.
+static esp_err_t retry_finished_capture(const staged_clip_t *expected, esp_err_t initial_error, bool *published)
+{
+    const uint16_t delays_ms[] = {500, 1500};
+    for (unsigned attempt = 0; attempt < sizeof(delays_ms) / sizeof(delays_ms[0]); ++attempt) {
+        xSemaphoreGive(clip_files_lock);
+        vTaskDelay(pdMS_TO_TICKS(delays_ms[attempt]));
+        xSemaphoreTake(clip_files_lock, portMAX_DELAY);
+
+        staged_clip_t saved;
+        esp_err_t result = verify_finished_capture(expected, &saved);
+        if (result == ESP_OK) {
+            result = publish_capture(&saved, published);
+            if (*published) {
+                ESP_LOGI(TAG, "Recovered recording %" PRIu32 " during save", saved.recording.id);
+                return result;
+            }
+        }
+        if (!retryable_capture_io(result)) {
+            break;
+        }
+    }
+    // A new ENOSPC result cannot make the original ambiguous failure eligible for deletion.
+    return initial_error;
+}
+
 static void recorder(void *arg)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -1088,6 +1143,7 @@ static void recorder(void *arg)
     esp_err_t result = new_capture ? save_marker(CAPTURE_INTENT_PATH, &clip) : ESP_ERR_INVALID_STATE;
     esp_err_t capture_error = ESP_OK;
     bool recovery_needed = !new_capture;
+    bool finalized = false;
     if (result == ESP_OK) {
         FILE *file = fopen(CAPTURE_PATH, "wb");
         result = ESP_MUXER_ERR_WRITE_DATA;
@@ -1097,6 +1153,7 @@ static void recorder(void *arg)
             if (result == ESP_OK) {
                 // Never discard a finalized capture because a later filesystem operation reported an error.
                 recovery_needed = true;
+                finalized = true;
                 if (stat(CAPTURE_PATH, &info) == 0 && info.st_size > clip.tail.size &&
                     (uint64_t)info.st_size <= AUDIO_PARTITION_BYTES) {
                     clip.bytes = (uint32_t)info.st_size;
@@ -1118,19 +1175,17 @@ static void recorder(void *arg)
         result = publish_capture(&clip, &published);
         recovery_needed = !published;
         if (recovery_needed && result == ESP_ERR_NO_MEM) {
-            xSemaphoreTake(lock, portMAX_DELAY);
-            const uint32_t high_water = deleted_id;
-            const esp_err_t sequence_result = sequence_error;
-            xSemaphoreGive(lock);
             staged_clip_t saved;
-            if (validate_capture_identity(high_water, sequence_result, clip.recording.id, &saved) == ESP_OK &&
-                recover_capture_footer(CAPTURE_PATH, &saved) == ESP_OK && saved.bytes == clip.bytes &&
-                saved.tail.size == clip.tail.size && saved.tail.crc == clip.tail.crc) {
+            if (verify_finished_capture(&clip, &saved) == ESP_OK) {
                 blocked_id = clip.recording.id;
             } else {
                 result = ESP_MUXER_ERR_WRITE_DATA;
             }
         }
+    }
+    if (finalized && recovery_needed && retryable_capture_io(result)) {
+        result = retry_finished_capture(&clip, result, &published);
+        recovery_needed = !published;
     }
     bool pending_recovery = recovery_needed || (published && result != ESP_OK);
     if (result != ESP_OK) {
