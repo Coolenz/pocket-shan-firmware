@@ -103,17 +103,23 @@ static void clear_haptics(toy_t *toy)
 {
     toy->haptic_head = 0;
     toy->haptic_count = 0;
-    toy->guide_mood_haptic_pending = false;
+    if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_GUIDE) {
+        toy->pending_mood_haptic = TOY_MOOD_HAPTIC_NONE;
+    }
 }
 
-static void play_guide_mood_haptic(toy_t *toy, uint32_t now)
+static void play_pending_mood_haptic(toy_t *toy, uint32_t now)
 {
-    // Save the whole mood pulse and its trailing off interval for a quiet part of the phase.
-    if (toy->guide_mood_haptic_pending && !toy->haptic_count &&
-        toy_remaining(toy, now) >= HAPTIC_LONG_MS + HAPTIC_GAP_MS) {
-        toy->guide_mood_haptic_pending = false;
-        haptic(toy, now, HAPTIC_LONG_MS, false);
+    if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_NONE || toy->haptic_count ||
+        toy->recording || toy->phase == TOY_CALIBRATE) {
+        return;
     }
+    // Keep the entire pulse and trailing gap clear of the next breathing cue.
+    if (toy->phase != TOY_IDLE && toy_remaining(toy, now) < HAPTIC_LONG_MS + HAPTIC_GAP_MS) {
+        return;
+    }
+    toy->pending_mood_haptic = TOY_MOOD_HAPTIC_NONE;
+    haptic(toy, now, HAPTIC_LONG_MS, false);
 }
 
 void toy_init(toy_t *toy, uint32_t now)
@@ -210,15 +216,23 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
     toy->emotion = emotion;
     toy->valence = valence;
     toy->arousal = arousal;
-    if (emotion_changed && toy->phase != TOY_CALIBRATE && !toy->recording) {
-        advance_haptics(toy, now);
-        if (toy->phase == TOY_IDLE) {
-            haptic(toy, now, HAPTIC_LONG_MS, false);
-        } else {
-            toy->guide_mood_haptic_pending = true;
-            play_guide_mood_haptic(toy, now);
-        }
+    if (!emotion_changed) {
+        return true;
     }
+    if (toy->phase == TOY_CALIBRATE || toy->recording) {
+        // These modes suppress emotion vibration through calibration or the entire recording operation.
+        toy->pending_mood_haptic = TOY_MOOD_HAPTIC_DEFERRED;
+        return true;
+    }
+    advance_haptics(toy, now);
+    if (toy->phase == TOY_IDLE && toy->pending_mood_haptic != TOY_MOOD_HAPTIC_DEFERRED) {
+        haptic(toy, now, HAPTIC_LONG_MS, false);
+        return true;
+    }
+    if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_NONE) {
+        toy->pending_mood_haptic = TOY_MOOD_HAPTIC_GUIDE;
+    }
+    play_pending_mood_haptic(toy, now);
     return true;
 }
 
@@ -473,7 +487,7 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
 bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t *breath)
 {
     advance_haptics(toy, now);
-    play_guide_mood_haptic(toy, now);
+    play_pending_mood_haptic(toy, now);
     const bool new_mic_window = observe_mic_airflow(toy, input, now);
     if (toy->feed_waiting && !toy_feed_wait_active(toy, now)) {
         toy->feed_waiting = false;

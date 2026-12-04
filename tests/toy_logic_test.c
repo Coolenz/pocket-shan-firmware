@@ -975,6 +975,75 @@ static void test_emotion_profile_during_guide_and_recording(void)
     assert_emotion_color(&toy, 3550, 31, 113, 224);
 }
 
+static void test_mood_feedback_deferred_from_calibration(void)
+{
+    const bsp_inputs_t input = { .squeeze = 50 };
+    toy_t toy;
+    toy_init(&toy, 0);
+    toy_start(&toy, 0);
+    for (uint32_t now = 20; now <= 3000; now += 20) {
+        if (now == 400 || now == 1500 || now == 2200) {
+            toy_emotion(&toy, TOY_HAPPY, now);
+        } else if (now == 1460) {
+            toy_emotion(&toy, TOY_TIRED, now);
+        }
+        assert(!toy_step(&toy, &input, now, NULL));
+        const bool expected = (now >= 2000 && now < 2100) || (now >= 2180 && now < 2380);
+        assert(toy_outputs(&toy, now).motor == expected);
+        if (now == 1400) assert_emotion_color(&toy, now, 232, 160, 176);
+        if (now == 2500) assert_emotion_color(&toy, now, 232, 160, 176);
+    }
+}
+
+static void test_mood_feedback_deferred_from_recording(void)
+{
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    toy_init(&toy, 0);
+    for (uint32_t now = 0; now <= 2000; now += 20) {
+        if (now == 20) {
+            toy_set_recording(&toy, true, false, now);
+        } else if (now == 100) {
+            toy_set_recording(&toy, true, true, now);
+        } else if (now == 1000) {
+            toy_set_recording(&toy, true, false, now);
+        } else if (now == 1400) {
+            toy_set_recording(&toy, false, false, now);
+        }
+        if (now == 40 || now == 1380 || now == 1480 || now == 1700) {
+            toy_emotion(&toy, TOY_HAPPY, now);
+        } else if (now == 500 || now == 1200) {
+            toy_emotion(&toy, TOY_TIRED, now);
+        }
+        assert(!toy_step(&toy, &quiet, now, NULL));
+        const bool expected = (now >= 100 && now < 200) || (now >= 1000 && now < 1100) ||
+                              (now >= 1180 && now < 1280) || (now >= 1400 && now < 1600);
+        assert(toy_outputs(&toy, now).motor == expected);
+        if (now >= 100 && now < 1000) assert_emotion_color(&toy, now, 255, 255, 255);
+    }
+}
+
+static void test_deferred_mood_feedback_survives_stop_and_restart(void)
+{
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    toy_init(&toy, 0);
+    toy_start(&toy, 0);
+    for (uint32_t now = 20; now <= 3800; now += 20) {
+        if (now == 400) {
+            toy_emotion(&toy, TOY_HAPPY, now);
+        } else if (now == 1000) {
+            assert(!toy_stop(&toy, NULL, now, NULL));
+        } else if (now == 1360) {
+            toy_start(&toy, now);
+        }
+        assert(!toy_step(&toy, &quiet, now, NULL));
+        const bool expected = (now >= 1000 && now < 1100) || (now >= 1180 && now < 1280) ||
+                              (now >= 3360 && now < 3460) || (now >= 3540 && now < 3740);
+        assert(toy_outputs(&toy, now).motor == expected);
+    }
+}
+
 static void test_guide_haptic_priority(void)
 {
     toy_t toy;
@@ -999,9 +1068,9 @@ static void test_guide_haptic_priority(void)
             toy_emotion(&toy, now == 7980 ? TOY_ANXIOUS : now == 13980 ? TOY_CALM : TOY_TIRED, now);
         }
         if (nose_click(&nose, now == 14320, now) == NOSE_SINGLE_CLICK) {
-            assert(now == 14720 && toy.guide_mood_haptic_pending);
+            assert(now == 14720 && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_GUIDE);
             toy_stop(&toy, NULL, now, NULL);
-            assert(toy.phase == TOY_IDLE && !toy.guide_mood_haptic_pending);
+            assert(toy.phase == TOY_IDLE && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_NONE);
             nose_set_mode(&nose, NOSE_IDLE);
         }
         assert(toy_step(&toy, &quiet, now, &report) == (now == 14000));
@@ -1073,6 +1142,9 @@ int main(void)
     test_emotion_sync_during_feed();
     test_emotion_profile();
     test_emotion_profile_during_guide_and_recording();
+    test_mood_feedback_deferred_from_calibration();
+    test_mood_feedback_deferred_from_recording();
+    test_deferred_mood_feedback_survives_stop_and_restart();
     test_guide_haptic_priority();
     test_recording_feedback();
     test_recording_feedback_for_short_capture();

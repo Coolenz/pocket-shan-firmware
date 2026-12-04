@@ -16,6 +16,7 @@ typedef enum {
 } toy_flow_source_t;
 
 typedef enum { TOY_ANXIOUS, TOY_HAPPY, TOY_CALM, TOY_TIRED, TOY_EMOTION_COUNT } toy_emotion_t;
+typedef enum { TOY_MOOD_HAPTIC_NONE, TOY_MOOD_HAPTIC_GUIDE, TOY_MOOD_HAPTIC_DEFERRED } toy_mood_haptic_t;
 
 typedef struct { uint8_t channel[3]; } toy_rgb_t;
 
@@ -62,7 +63,7 @@ typedef struct {
     uint32_t feed_wait_at;
     bool recording, capturing;
     uint32_t recording_at;
-    bool guide_mood_haptic_pending;
+    toy_mood_haptic_t pending_mood_haptic;
     uint16_t haptics[24];
     uint8_t haptic_head, haptic_count;
     uint32_t haptic_at;
