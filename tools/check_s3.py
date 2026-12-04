@@ -10,11 +10,13 @@ from pathlib import Path
 
 if __package__:
     from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
-    from .check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
+    from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
+                                 GuideCheckError, read_preset_report, verify_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
 else:
     from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
-    from check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
+    from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
+                                GuideCheckError, read_preset_report, verify_guide, verify_standby)
     from check_s3_inputs import InputCheckError, verify_inputs
 
 
@@ -88,13 +90,16 @@ def breath_text(data):
 
 
 def guide_text(data):
-    check_packet(data, "引导节拍", 3)
-    _, mask, active = data
-    if not mask or (active != 0xFF and (active > 7 or not mask & (1 << active))):
-        raise CheckError("运行节拍与支持列表不符")
+    try:
+        mask, active = read_preset_report(data)
+    except GuideCheckError as error:
+        raise CheckError(str(error)) from error
     supported = "、".join(label for preset, label in enumerate(GUIDE_PRESETS) if mask & (1 << preset)) or "未知"
     current = "待机" if active == 0xFF else choice_text(active, GUIDE_PRESETS)
-    return f"当前 {current}，支持 {supported}"
+    if mask & GUIDE_FINITE_ACTIVE:
+        current += "（三轮练习）"
+    finite = "，支持三轮练习" if mask & GUIDE_FINITE_SUPPORTED else ""
+    return f"当前 {current}，支持 {supported}{finite}"
 
 
 def emotion_profile_text(data):
@@ -309,7 +314,8 @@ async def read_telemetry(client, characteristics):
     return values
 
 
-async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, record_test=None, output=None,
+async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
+                    address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block"):
     try:
         from bleak import BleakClient, BleakScanner
@@ -344,7 +350,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
             print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
             if guide_test:
                 try:
-                    await verify_guide(client, service, guide_test, guide_cycles)
+                    await verify_guide(client, service, guide_test, guide_cycles, three_rounds=guide_three_rounds)
                 except GuideCheckError as error:
                     raise CheckError(str(error)) from error
                 return
@@ -455,8 +461,11 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--transfer", choices=("block", "window"),
                         help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
-    parser.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
-                        help="每种节拍验收的完整呼吸轮数，默认 1")
+    guide_run = parser.add_mutually_exclusive_group()
+    guide_run.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
+                           help="持续引导每种节拍验收的完整呼吸轮数，默认 1")
+    guide_run.add_argument("--guide-three-rounds", action="store_true",
+                           help="验收三轮练习完成后自动待机，需要 --guide-test")
     args = parser.parse_args(argv)
     if args.usb_only and not args.port:
         parser.error("--usb-only 需要同时提供 --port")
@@ -466,6 +475,8 @@ def main(argv=None):
         parser.error("--guide-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.guide_cycles is not None and not args.guide_test:
         parser.error("--guide-cycles 需要 --guide-test")
+    if args.guide_three_rounds and not args.guide_test:
+        parser.error("--guide-three-rounds 需要 --guide-test")
     audio_check = args.record_test is not None or args.nose_record_test
     if audio_check and (args.usb_only or args.monitor):
         parser.error("录音验收不能和 --usb-only 或 --monitor 同时使用")
@@ -497,7 +508,9 @@ def main(argv=None):
             failed = True
     if not args.usb_only:
         try:
-            asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=args.guide_cycles or 1,
+            guide_cycles = GUIDE_THREE_ROUNDS if args.guide_three_rounds else (args.guide_cycles or 1)
+            asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=guide_cycles,
+                                  guide_three_rounds=args.guide_three_rounds,
                                   address=args.address, record_test=args.record_test, output=args.output,
                                   input_test=args.input_test, standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,

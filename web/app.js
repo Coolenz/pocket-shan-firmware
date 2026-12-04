@@ -45,10 +45,22 @@ function connectionStatus(label) {
   el('connect').hidden = Boolean(session);
   el('connect').disabled = choosing || !navigator.bluetooth;
   el('disconnect').hidden = !session;
-  for (const button of document.querySelectorAll('[data-live]')) {
-    button.disabled = !session?.command || (deviceRecording && button.dataset.command === '2');
-  }
+  updateGuideControls();
   for (const button of document.querySelectorAll('[data-mock]')) button.disabled = !session?.command || !mockAvailable;
+}
+
+function updateGuideControls() {
+  const link = session?.link;
+  const phase = link?.stateReport?.phase;
+  const completing = link?.finiteGuideSupported && phase === 5;
+  for (const button of document.querySelectorAll('[data-live]')) {
+    const command = button.dataset.command;
+    button.disabled = !session?.command || (command === '2' && (deviceRecording || completing)) ||
+      (command === '3' && completing);
+  }
+  const finite = el('guide-three-rounds');
+  finite.hidden = !session?.command || !link?.finiteGuideSupported;
+  finite.disabled = finite.hidden || phase !== 0 || deviceRecording || Boolean(link?.finiteGuideWrite);
 }
 
 function eventLine(text) {
@@ -659,6 +671,12 @@ async function attach(current) {
     if (linkActive(link)) {
       void observeOptionalDiagnostic(primary, link, 'c', renderMicFaults);
       void observeOptionalDiagnostic(primary, link, 'd', renderMicAirflow);
+      void observeOptionalDiagnostic(primary, link, 0x0e, (data) => {
+        if (!(data instanceof DataView) || data.byteLength !== 3 || data.getUint8(0) !== 1) return false;
+        link.finiteGuideSupported = (data.getUint8(1) & 0x81) === 0x81;
+        updateGuideControls();
+        return true;
+      });
     }
   } catch (error) {
     if (!linkActive(link)) return;
@@ -742,6 +760,18 @@ const packet = (operation, ...args) => Uint8Array.of(1, operation, ...args);
 for (const button of document.querySelectorAll('[data-command]')) {
   button.addEventListener('click', () => send(packet(Number(button.dataset.command))));
 }
+el('guide-three-rounds').addEventListener('click', async (event) => {
+  if (event.currentTarget.disabled) return;
+  const link = session.link;
+  link.finiteGuideWrite = true;
+  updateGuideControls();
+  try {
+    await send(packet(21, 0));
+  } finally {
+    link.finiteGuideWrite = false;
+    if (linkActive(link)) updateGuideControls();
+  }
+});
 for (const button of document.querySelectorAll('[data-grip]')) {
   button.addEventListener('click', () => send(packet(8, Number(button.dataset.grip))));
 }

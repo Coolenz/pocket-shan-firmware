@@ -4,7 +4,7 @@
 
 typedef enum {
     TOY_IDLE, TOY_CALIBRATE, TOY_INHALE, TOY_HOLD, TOY_EXHALE,
-    TOY_REST = 6, // Wire value 5 is reserved for the historical finished phase.
+    TOY_COMPLETE = 5, TOY_REST = 6,
 } toy_phase_t;
 
 typedef enum {
@@ -32,6 +32,7 @@ typedef struct {
 typedef struct {
     toy_phase_t phase;
     toy_guide_preset_t guide_preset;
+    bool guide_finite;
     uint32_t phase_at;
     uint32_t activity_at;
     uint32_t count;
@@ -72,6 +73,7 @@ typedef struct {
 void toy_init(toy_t *toy, uint32_t now);
 void toy_start(toy_t *toy, uint32_t now);
 bool toy_start_preset(toy_t *toy, toy_guide_preset_t preset, uint32_t now);
+bool toy_start_three_rounds(toy_t *toy, toy_guide_preset_t preset, uint32_t now);
 // Returns true when the current exhale reached its deadline before stopping. The latest input may be null.
 bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t *breath);
 void toy_emotion(toy_t *toy, toy_emotion_t emotion, uint32_t now);

@@ -13,6 +13,8 @@ static unsigned metadata_color_reads;
 static esp_err_t metadata_color_result;
 static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
 static unsigned feed_updates;
+static uint8_t guide_wire[3];
+static unsigned guide_updates;
 static bool board_running, board_recording;
 static uint32_t board_ms;
 static bool board_record_end_edge;
@@ -346,6 +348,12 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (channel == CONNECTIVITY_BLE_GUIDE) {
+        assert(length == sizeof(guide_wire));
+        memcpy(guide_wire, packet, length);
+        ++guide_updates;
+        return;
+    }
     if (checking_startup) {
         if (channel == CONNECTIVITY_BLE_BREATH_OBSERVATION) {
             assert(length == WIRE_BREATH_OBSERVATION_LEN && packet[0] == 1 && packet[1] == 0);
@@ -418,6 +426,41 @@ static void expect_feed(feed_status_t status, uint32_t token)
 {
     publish_feed_status();
     assert(feed_wire[0] == 1 && feed_wire[1] == status && read_u32(feed_wire + 2) == token);
+}
+
+static void check_finite_guide_wire(void)
+{
+    toy_t toy;
+    uint8_t mode = MODE_IDLE;
+    const bsp_inputs_t quiet = {0};
+    const uint8_t start[] = {1, 21, TOY_GUIDE_46};
+    const uint8_t bad_preset[] = {1, 21, TOY_GUIDE_COUNT};
+    toy_init(&toy, 0);
+    publish_guide(NULL);
+    assert(memcmp(guide_wire, (uint8_t[]){1, 0x87, UINT8_MAX}, sizeof(guide_wire)) == 0);
+
+    ++current_session;
+    assert(queue_command(start, sizeof(start) - 1, current_session) == ESP_ERR_INVALID_ARG);
+    assert(queue_command(bad_preset, sizeof(bad_preset), current_session) == ESP_ERR_INVALID_ARG);
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    ++current_session;
+    assert(!dispatch(&toy, 0, &mode) && toy.phase == TOY_IDLE);
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    assert(dispatch(&toy, 0, &mode) && toy.phase == TOY_CALIBRATE);
+    publish_guide(&toy);
+    assert(memcmp(guide_wire, (uint8_t[]){1, 0xc7, TOY_GUIDE_46}, sizeof(guide_wire)) == 0);
+
+    const unsigned running_updates = guide_updates;
+    current_session = 0;
+    for (uint32_t now = 20; now <= 32000; now += 20) {
+        assert(toy_step(&toy, &quiet, now, NULL) == (now == 12000 || now == 22000 || now == 32000));
+        publish_guide(&toy);
+    }
+    assert(toy.phase == TOY_COMPLETE && guide_updates == running_updates + 1);
+    assert(memcmp(guide_wire, (uint8_t[]){1, 0x87, UINT8_MAX}, sizeof(guide_wire)) == 0);
+    assert(!toy_step(&toy, &quiet, 35000, NULL) && toy.phase == TOY_IDLE);
+    publish_guide(&toy);
+    assert(guide_updates == running_updates + 1);
 }
 
 static void check_feed_transactions(void)
@@ -750,6 +793,8 @@ int main(void)
     assert(dispatch(&toy, 270, &last_mode) && record_stops == 1);
     assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
     assert(!dispatch(&toy, 290, &last_mode) && !toy.feed_waiting);
+    check_finite_guide_wire();
+    ++current_session;
     check_feed_transactions();
     check_nose_recording_precedes_queued_feed();
     check_stale_stop_leaves_input_unread();

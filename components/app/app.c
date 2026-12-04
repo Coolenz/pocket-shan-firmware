@@ -34,7 +34,7 @@ enum {
     CMD_SYNC = 1, CMD_START, CMD_STOP, CMD_REMIND, CMD_FEED, CMD_NOSE, CMD_BLOW, CMD_SQUEEZE, CMD_RECORD_AUDIO,
     CMD_CANTEEN_WAIT, CMD_CANTEEN_EMOTION, CMD_CANTEEN_CANCEL, CMD_STOP_RECORDING,
     CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
-    CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL,
+    CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL, CMD_START_FINITE_GUIDE,
     TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
     TRANSFER_METADATA_COLOR,
     AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
@@ -45,6 +45,7 @@ enum {
     QUEUE_DEPTH = 16,
     WIRE_DELETE_LEN = 14,
     WIRE_FEED_STATUS_LEN = 6,
+    WIRE_GUIDE_FINITE_RUNNING = 1u << 6, WIRE_GUIDE_FINITE_SUPPORTED = 1u << 7,
 };
 
 _Static_assert((unsigned)WIRE_STATE_EXTENDED_LEN <= CONNECTIVITY_BLE_PACKET_MAX,
@@ -57,6 +58,7 @@ static const uint8_t command_lengths[] = {
     [CMD_DELETE_CLIP] = 10, [CMD_CANCEL_DELETE] = 6, [CMD_START_GUIDE] = 3,
     [CMD_SET_EMOTION_PROFILE] = WIRE_EMOTION_COMMAND_LEN,
     [CMD_FEED_START] = 6, [CMD_FEED_APPLY] = 7, [CMD_FEED_CANCEL] = 6,
+    [CMD_START_FINITE_GUIDE] = 3,
 };
 static const toy_emotion_t feed_emotions[] = {
     TOY_CALM, TOY_CALM, TOY_HAPPY, TOY_HAPPY, TOY_HAPPY,
@@ -130,6 +132,7 @@ static esp_err_t queue_command(const uint8_t *packet, size_t length, uint32_t se
         }
         break;
     case CMD_START_GUIDE:
+    case CMD_START_FINITE_GUIDE:
         if (packet[2] >= TOY_GUIDE_COUNT) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -415,6 +418,7 @@ static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, u
                                        (toy_rgb_t){{packet[8], packet[9], packet[10]}}, now);
     case CMD_START: toy_start(toy, now); break;
     case CMD_START_GUIDE: return toy_start_preset(toy, packet[2], now);
+    case CMD_START_FINITE_GUIDE: return toy_start_three_rounds(toy, packet[2], now);
     case CMD_STOP:
         if (toy->phase == TOY_EXHALE && toy_remaining(toy, now) == 0) {
             // Settle the exhale with this tick's input. The nose still sees the same edge.
@@ -493,13 +497,20 @@ static void publish_airflow_diagnostics(const toy_t *toy, const bsp_inputs_t *in
     }
 }
 
+static bool guide_active(const toy_t *toy)
+{
+    return toy != NULL && toy->phase != TOY_IDLE && toy->phase != TOY_COMPLETE;
+}
+
 static void publish_guide(const toy_t *toy)
 {
-    static uint8_t previous = UINT8_MAX - 1;
-    const uint8_t active = toy != NULL && toy->phase != TOY_IDLE ? toy->guide_preset : UINT8_MAX;
-    if (active != previous) {
-        previous = active;
-        const uint8_t packet[] = {WIRE_VERSION, (1u << TOY_GUIDE_COUNT) - 1, active};
+    static uint8_t previous[3];
+    const bool running = guide_active(toy);
+    const uint8_t mask = ((1u << TOY_GUIDE_COUNT) - 1) | WIRE_GUIDE_FINITE_SUPPORTED |
+                         (running && toy->guide_finite ? WIRE_GUIDE_FINITE_RUNNING : 0);
+    const uint8_t packet[sizeof(previous)] = {WIRE_VERSION, mask, running ? toy->guide_preset : UINT8_MAX};
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
         connectivity_ble_publish(CONNECTIVITY_BLE_GUIDE, packet, sizeof(packet));
     }
 }
@@ -510,7 +521,7 @@ static void publish_emotion_profile(const toy_t *toy)
     uint8_t mode = MODE_IDLE;
     if (toy->recording) {
         mode = MODE_RECORD;
-    } else if (toy->phase != TOY_IDLE) {
+    } else if (guide_active(toy)) {
         mode = MODE_GUIDE;
     } else if (toy->feed_waiting) {
         mode = MODE_FEED;

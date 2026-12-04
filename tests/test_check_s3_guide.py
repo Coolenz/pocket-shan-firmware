@@ -3,7 +3,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from tools import check_s3_guide as guide
+from tools import check_s3, check_s3_guide as guide
 
 
 PATTERNS = (
@@ -29,7 +29,7 @@ class FakeService:
 class FakeClient:
     is_connected = True
 
-    def __init__(self, cycles, fault=None):
+    def __init__(self, cycles, fault=None, *, finite_supported=False):
         self.cycles = cycles
         self.fault = fault
         self.clock = 100.0
@@ -38,8 +38,9 @@ class FakeClient:
             self.state = packet(brightness=0)
         elif fault == "changing_feed_light":
             self.state = packet(flags=0x10, brightness=15)
-        self.mask = 0b111
+        self.mask = 0b111 | (guide.GUIDE_FINITE_SUPPORTED if finite_supported else 0)
         self.active = 255
+        self.finish_at = None
         self.commands = []
         self.notifier = None
 
@@ -57,7 +58,11 @@ class FakeClient:
 
     async def read_gatt_char(self, characteristic, *, use_cached):
         assert use_cached is False
-        return self.state if characteristic == 2 else bytes((1, self.mask, self.active))
+        if characteristic == 2:
+            return self.state
+        if self.finish_at is not None and self.clock >= self.finish_at:
+            return bytes((1, self.mask & ~guide.GUIDE_FINITE_ACTIVE, 255))
+        return bytes((1, self.mask, self.active))
 
     def emit(self, at, phase, count, remaining=0, motor=False, brightness=20):
         self.clock = at
@@ -130,12 +135,17 @@ class FakeClient:
         if command == bytes((1, 3)):
             count = self.state[3]
             self.active = 255
+            self.mask &= ~guide.GUIDE_FINITE_ACTIVE
             pulses = {"stop_pulse": 1, "extra_stop_pulse": 3}.get(self.fault, 2)
             self.pulse_phase(self.clock + 0.02, 0, count, 0, pulses)
             return
 
-        assert command[0] == 1 and command[1] in (2, 16)
-        preset = command[2] if command[1] == 16 else 0
+        assert command[0] == 1 and command[1] in (2, 16, 21)
+        preset = command[2] if command[1] != 2 else 0
+        finite = command[1] == 21 and self.fault != "finite_as_continuous"
+        self.finish_at = None
+        if finite:
+            self.mask |= guide.GUIDE_FINITE_ACTIVE
         self.active = 2 if self.fault == "different_preset" else preset
         if self.fault in ("lost_start", "start_ack", "notify_cleanup", "unrelated_start"):
             self.clock += 0.05
@@ -149,6 +159,8 @@ class FakeClient:
         at = calibration_start + (3 if self.fault == "bad_timing" else 2)
         for cycle in range(self.cycles):
             for phase, duration in PATTERNS[preset]:
+                if phase == guide.REST and cycle == 2 and self.fault == "finite_skips_final_rest":
+                    break
                 count = cycle + (phase == 6)
                 if self.fault == "bad_count" and phase == 6:
                     count -= 1
@@ -162,15 +174,30 @@ class FakeClient:
             if self.fault == "legacy_ends" and cycle == 2:
                 self.emit(at, 5, 3, 2000, True)
                 return
+        if finite:
+            self.finish_at = at
+            if self.fault == "finite_short_complete":
+                self.emit(at, guide.COMPLETE, self.cycles, 3000, preset != 2)
+                self.emit(at + 0.10, guide.COMPLETE, self.cycles, 2900)
+                self.emit(at + 1.40, guide.COMPLETE, self.cycles, 1600)
+                self.emit(at + 1.95, guide.IDLE, self.cycles)
+            else:
+                pulses = int(preset != 2)
+                self.pulse_phase(at, guide.COMPLETE, self.cycles, 3, pulses)
+                self.emit(at + (4 if self.fault == "finite_long_complete" else 3), guide.IDLE, self.cycles,
+                          motor=self.fault == "finite_extra_motor")
+            return
         self.pulse_phase(at, 2, self.cycles, 4, 1 if preset == 2 else 2)
 
 
 class GuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
-    async def verify(self, client, preset, cycles, service=None):
+    async def verify(self, client, preset, cycles, service=None, *, three_rounds=False):
+        link_class = TimedGuideLink if three_rounds else guide.GuideLink
         with (patch.object(guide, "monotonic", lambda: client.clock),
+              patch.object(guide, "GuideLink", link_class),
               patch.object(guide, "START_TIMEOUT", 0.05),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
-            await guide.verify_guide(client, service or FakeService(), preset, cycles)
+            await guide.verify_guide(client, service or FakeService(), preset, cycles, three_rounds=three_rounds)
 
     async def test_all_preset_sequences_and_ten_continuous_cycles(self):
         client = FakeClient(10)
@@ -188,6 +215,47 @@ class GuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(guide.GuideCheckError, "阶段顺序异常"):
             await self.verify(legacy, "default", 10, FakeService(presets=False))
         self.assertIsNone(legacy.notifier)
+
+    async def test_three_rounds_all_presets_complete_and_return_idle_without_stop(self):
+        client = FakeClient(3, finite_supported=True)
+        await self.verify(client, "all", 3, three_rounds=True)
+        self.assertEqual(client.commands, [bytes((1, 21, preset)) for preset in range(3)])
+        self.assertIsNone(client.notifier)
+
+    async def test_three_rounds_require_explicit_support_and_confirm_requested_mode(self):
+        for service in (FakeService(), FakeService(presets=False)):
+            client = FakeClient(3)
+            with self.assertRaisesRegex(guide.GuideCheckError, "未报告支持三轮练习"):
+                await self.verify(client, "default", 3, service, three_rounds=True)
+            self.assertEqual(client.commands, [])
+            self.assertIsNone(client.notifier)
+
+        client = FakeClient(3, "finite_as_continuous", finite_supported=True)
+        with self.assertRaisesRegex(guide.GuideCheckError, "没有回传.*三轮练习状态"):
+            await self.verify(client, "rectangle", 3, three_rounds=True)
+        self.assertEqual(client.commands, [bytes((1, 21, 1))])
+        self.assertIsNone(client.notifier)
+
+    async def test_three_rounds_reject_skipped_rest_incorrect_completion_time_and_extra_idle_pulse(self):
+        for fault, preset, expected in (
+            ("finite_skips_final_rest", "box", "预期呼气后停顿"),
+            ("finite_short_complete", "default", "完成通知间隔"),
+            ("finite_long_complete", "rectangle", "完成通知间隔"),
+            ("finite_extra_motor", "box", "待机时重复开启了马达"),
+        ):
+            with self.subTest(fault=fault):
+                client = FakeClient(3, fault, finite_supported=True)
+                with self.assertRaisesRegex(guide.GuideCheckError, expected):
+                    await self.verify(client, preset, 3, three_rounds=True)
+                self.assertEqual(len(client.commands), 1)
+                self.assertIsNone(client.notifier)
+
+    async def test_three_rounds_stop_only_a_confirmed_run_on_start_timeout(self):
+        client = FakeClient(3, "lost_start", finite_supported=True)
+        with self.assertRaisesRegex(guide.GuideCheckError, "等待校准通知超时"):
+            await self.verify(client, "box", 3, three_rounds=True)
+        self.assertEqual(client.commands, [bytes((1, 21, 2)), bytes((1, 3))])
+        self.assertIsNone(client.notifier)
 
     async def test_preflight_rejects_recording_conflicting_state_and_missing_presets(self):
         cases = (("recording", "default", FakeService()), ("notification_conflict", "default", FakeService()),
@@ -400,3 +468,22 @@ class StandbyAcceptanceTest(unittest.IsolatedAsyncioTestCase):
                     await self.verify(client)
                 self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
                 self.assertIsNone(client.notifier)
+
+
+class GuideCliTest(unittest.TestCase):
+    def test_three_round_flag_routes_three_cycles_to_ble(self):
+        with patch.object(check_s3, "check_ble") as check_ble:
+            self.assertEqual(check_s3.main(["--guide-test", "all", "--guide-three-rounds"]), 0)
+        check_ble.assert_awaited_once()
+        self.assertEqual(check_ble.await_args.kwargs["guide_test"], "all")
+        self.assertEqual(check_ble.await_args.kwargs["guide_cycles"], 3)
+        self.assertIs(check_ble.await_args.kwargs["guide_three_rounds"], True)
+
+    def test_three_round_flag_requires_guide_test_and_cannot_override_cycle_count(self):
+        cases = (["--guide-three-rounds"], ["--guide-test", "box", "--guide-cycles", "3", "--guide-three-rounds"])
+        for args in cases:
+            with (self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(check_s3, "check_ble") as check_ble, self.assertRaises(SystemExit) as error):
+                check_s3.main(args)
+            self.assertEqual(error.exception.code, 2)
+            check_ble.assert_not_called()

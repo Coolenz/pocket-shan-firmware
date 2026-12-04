@@ -20,10 +20,14 @@ HAPTIC_GAP_MS = 80
 # The app polls at 20 ms (10 ms in acoustic phases) and publishes motor changes.
 HAPTIC_START_TOLERANCE_MS = 60
 HAPTIC_INTERVAL_TOLERANCE_MS = 40
-IDLE, CALIBRATE, INHALE, HOLD, EXHALE, REST = 0, 1, 2, 3, 4, 6
+IDLE, CALIBRATE, INHALE, HOLD, EXHALE, COMPLETE, REST = range(7)
+GUIDE_THREE_ROUNDS = 3
+GUIDE_COMPLETE_SECONDS = 3
+GUIDE_FINITE_SUPPORTED = 0x80
+GUIDE_FINITE_ACTIVE = 0x40
 DIM_LEVEL, FULL_LEVEL = 20, 100
 PHASE_NAMES = {IDLE: "待机", CALIBRATE: "校准", INHALE: "吸气", HOLD: "屏息",
-               EXHALE: "呼气", 5: "旧版训练完成", REST: "呼气后停顿"}
+               EXHALE: "呼气", COMPLETE: "完成", REST: "呼气后停顿"}
 PRESETS = {
     "default": (0, "默认 4–2–6", ((INHALE, 4), (HOLD, 2), (EXHALE, 6))),
     "rectangle": (1, "矩形 4–6", ((INHALE, 4), (EXHALE, 6))),
@@ -62,6 +66,16 @@ def read_state(at, data):
     return State(at, data[1], data[3], int.from_bytes(data[15:17], "little"), data[10], data[5])
 
 
+def read_preset_report(data):
+    if len(data) != 3 or data[0] != 1:
+        raise GuideCheckError("引导节拍状态无效")
+    _, mask, active = data
+    if (not mask or (active != 255 and (active >= len(PRESETS) or not mask & (1 << active))) or
+            (mask & GUIDE_FINITE_ACTIVE and (not mask & GUIDE_FINITE_SUPPORTED or active == 255))):
+        raise GuideCheckError("运行节拍与支持列表不符")
+    return mask, active
+
+
 async def gatt(awaitable, label):
     try:
         return await asyncio.wait_for(awaitable, GATT_TIMEOUT)
@@ -89,9 +103,7 @@ class GuideLink:
 
     async def read_preset(self):
         data = await gatt(self.client.read_gatt_char(self.preset, use_cached=False), "读取引导节拍")
-        if len(data) != 3 or data[0] != 1 or (data[2] != 255 and (data[2] > 7 or not data[1] & (1 << data[2]))):
-            raise GuideCheckError("引导节拍状态无效")
-        return data[1], data[2]
+        return read_preset_report(data)
 
     async def send(self, command):
         await gatt(self.client.write_gatt_char(self.command, command, response=True), "写入引导命令")
@@ -108,16 +120,20 @@ class GuideLink:
             if at >= since:
                 return read_state(at, data)
 
-    async def ensure_idle(self, required_presets):
+    async def ensure_idle(self, required_presets, *, three_rounds=False):
         state = await self.read_state()
         # Check both the read and any notifications delivered during the preflight.
         if self.preset is None:
+            if three_rounds:
+                raise GuideCheckError("当前固件未报告支持三轮练习")
             if required_presets != 1:
                 raise GuideCheckError("当前固件只支持默认 4–2–6，请升级后再验收其他节拍")
         else:
             mask, active = await self.read_preset()
             if mask & required_presets != required_presets:
                 raise GuideCheckError("设备未报告支持所选节拍")
+            if three_rounds and not mask & GUIDE_FINITE_SUPPORTED:
+                raise GuideCheckError("当前固件未报告支持三轮练习")
             if active != 255:
                 raise GuideCheckError("设备正在进行一轮引导")
 
@@ -132,11 +148,11 @@ class GuideLink:
         while not self.queue.empty():
             yield read_state(*self.queue.get_nowait())
 
-    async def active_preset(self, preset_id):
+    async def active_preset(self, preset_id, *, three_rounds=False):
         if self.preset is None:
-            return preset_id == 0
-        _, active = await self.read_preset()
-        return active == preset_id
+            return preset_id == 0 and not three_rounds
+        mask, active = await self.read_preset()
+        return active == preset_id and bool(mask & GUIDE_FINITE_ACTIVE) == three_rounds
 
     async def start_state(self, since):
         deadline = self.loop.time() + START_TIMEOUT
@@ -308,13 +324,13 @@ def matches_start_time(state, issued, pattern):
     return False
 
 
-async def stop_if_owned(link, preset_id, issued, pattern, started, minimum_count):
+async def stop_if_owned(link, preset_id, issued, pattern, started, minimum_count, *, three_rounds=False):
     try:
         state = await link.read_state()
-        if state.phase == IDLE:
+        if state.phase == IDLE or (three_rounds and state.phase == COMPLETE):
             return
         continuous_run = started and state.phase != CALIBRATE and state.count >= minimum_count
-        if (not state.recording and await link.active_preset(preset_id)
+        if (not state.recording and await link.active_preset(preset_id, three_rounds=three_rounds)
                 and (continuous_run or matches_start_time(state, issued, pattern))):
             await link.send(bytes((1, 3)))
             return
@@ -323,48 +339,79 @@ async def stop_if_owned(link, preset_id, issued, pattern, started, minimum_count
         print(f"未能发送验收引导的停止命令。{error}", file=sys.stderr, flush=True)
 
 
-async def verify_one(link, preset_id, name, pattern, cycles, required_presets):
-    idle = await link.ensure_idle(required_presets)
+async def verify_completion(link, state, pulses):
+    check_state(state, COMPLETE, GUIDE_THREE_ROUNDS, GUIDE_COMPLETE_SECONDS)
+    _, active = await link.read_preset()
+    if active != 255:
+        raise GuideCheckError("完成阶段仍报告引导节拍在运行")
+    idle, error = await verify_phase(link, state, COMPLETE, GUIDE_COMPLETE_SECONDS, GUIDE_THREE_ROUNDS, pulses,
+                                     held_level=DIM_LEVEL)
+    check_state(idle, IDLE, GUIDE_THREE_ROUNDS, 0)
+    check_brightness(idle, held_level=DIM_LEVEL)
+    if idle.motor:
+        raise GuideCheckError("三轮练习回到待机时重复开启了马达")
+    _, active = await link.read_preset()
+    if active != 255:
+        raise GuideCheckError("三轮练习回到待机后仍报告引导节拍在运行")
+    return error
+
+
+async def verify_one(link, preset_id, name, pattern, cycles, required_presets, *, three_rounds=False):
+    idle = await link.ensure_idle(required_presets, three_rounds=three_rounds)
     started = False
-    stop_sent = False
+    ended = False
     minimum_count = 0
     issued = monotonic()
     try:
-        await link.send(bytes((1, 16, preset_id)) if preset_id else bytes((1, 2)))
+        if three_rounds:
+            await link.send(bytes((1, 21, preset_id)))
+        else:
+            await link.send(bytes((1, 16, preset_id)) if preset_id else bytes((1, 2)))
         state = await link.start_state(issued)
         started = state.phase == CALIBRATE and not state.recording and matches_start_time(state, issued, pattern)
         # A feed animation can change between the preflight read and the start command.
         calibration_level = state.brightness if idle.flags & 0x10 else idle.brightness
         state, max_error = await verify_phase(link, state, CALIBRATE, 2, 0, 0, calibration_level)
-        if not await link.active_preset(preset_id):
+        if not await link.active_preset(preset_id, three_rounds=three_rounds):
+            if three_rounds:
+                raise GuideCheckError("设备没有回传选定节拍的三轮练习状态")
             raise GuideCheckError("设备没有回传选定的引导节拍")
         # Exhale completion and the next phase are published from the same device tick.
-        continuous_transition = pattern[-1][0] == EXHALE
+        no_rest = pattern[-1][0] == EXHALE
         for cycle in range(cycles):
             for phase, duration in pattern:
                 count = cycle + (phase == REST)
-                pulses = 2 if phase == INHALE and cycle and continuous_transition else 1
+                pulses = 2 if phase == INHALE and cycle and no_rest else 1
                 state, error = await verify_phase(link, state, phase, duration, count, pulses)
                 minimum_count = count
                 max_error = max(max_error, error)
 
-        await verify_pulses(link, state, INHALE, cycles, 2 if continuous_transition else 1, duration=pattern[0][1])
+        if three_rounds:
+            error = await verify_completion(link, state, int(no_rest))
+            ended = True
+            print(f"三轮练习验收  {name}，完成阶段 3 秒后由设备自动回到待机，阶段通知最大时间偏差 "
+                  f"{max(max_error, error):.2f} 秒，已核对亮度和阶段马达指令。", flush=True)
+            return
+
+        await verify_pulses(link, state, INHALE, cycles, 2 if no_rest else 1, duration=pattern[0][1])
         stop_issued = monotonic()
         await link.send(bytes((1, 3)))
-        stop_sent = True
+        ended = True
         state = await link.stop_state(stop_issued)
         await verify_pulses(link, state, IDLE, cycles, 2, held_level=DIM_LEVEL)
         print(f"引导验收  {name}，{cycles} 口，阶段通知最大时间偏差 {max_error:.2f} 秒，已核对阶段马达指令时序和停止提示次数。",
               flush=True)
         print("阶段亮度与停止后的待机亮度指令符合预期。灯环出光和马达震动由实物确认。", flush=True)
     finally:
-        if not stop_sent and link.client.is_connected:
-            await stop_if_owned(link, preset_id, issued, pattern, started, minimum_count)
+        if not ended and link.client.is_connected:
+            await stop_if_owned(link, preset_id, issued, pattern, started, minimum_count, three_rounds=three_rounds)
 
 
-async def verify_guide(client, service, preset_name, cycles):
+async def verify_guide(client, service, preset_name, cycles, *, three_rounds=False):
     if preset_name not in GUIDE_TEST_PRESETS or type(cycles) is not int or not 1 <= cycles <= 10:
         raise GuideCheckError("请选择有效的节拍和 1–10 口验收次数")
+    if three_rounds and cycles != GUIDE_THREE_ROUNDS:
+        raise GuideCheckError("三轮练习必须验收 3 口")
     link = GuideLink(client, service)
     await gatt(client.start_notify(link.state, link.capture), "订阅引导状态")
     check_failed = False
@@ -372,7 +419,7 @@ async def verify_guide(client, service, preset_name, cycles):
         presets = PRESETS.values() if preset_name == "all" else (PRESETS[preset_name],)
         required_presets = sum(1 << preset for preset, _, _ in presets)
         for preset, name, pattern in presets:
-            await verify_one(link, preset, name, pattern, cycles, required_presets)
+            await verify_one(link, preset, name, pattern, cycles, required_presets, three_rounds=three_rounds)
     except BaseException:
         check_failed = True
         raise

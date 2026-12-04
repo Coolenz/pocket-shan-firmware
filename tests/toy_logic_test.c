@@ -1116,6 +1116,83 @@ static void test_standby(void)
     assert(toy_update_standby(&toy, 4999, false));
 }
 
+static void test_three_round_guides(void)
+{
+    const struct {
+        toy_guide_preset_t preset;
+        unsigned first_exhale_end, cycle, final_rest;
+    } variants[] = {
+        {TOY_GUIDE_426, 14000, 12000, 0},
+        {TOY_GUIDE_46, 12000, 10000, 0},
+        {TOY_GUIDE_BOX, 14000, 16000, 4000},
+    };
+    const uint32_t start = UINT32_MAX - 1000;
+    const bsp_inputs_t quiet = {0};
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); ++i) {
+        const unsigned final_exhale_end = variants[i].first_exhale_end + 2 * variants[i].cycle;
+        const unsigned completed_at = final_exhale_end + variants[i].final_rest;
+        toy_t toy;
+        toy_breath_t report;
+        unsigned reports = 0;
+        toy_init(&toy, start);
+        assert(toy_start_three_rounds(&toy, variants[i].preset, start));
+        assert(!toy_start_preset(&toy, TOY_GUIDE_426, start + 20));
+
+        for (unsigned elapsed = 0; elapsed <= completed_at; elapsed += 20) {
+            const bsp_inputs_t sample = {.airflow_active = toy.phase == TOY_EXHALE && toy.count == 1};
+            if (toy_step(&toy, &sample, start + elapsed, &report)) {
+                assert(elapsed == variants[i].first_exhale_end + reports * variants[i].cycle);
+                assert(report.completed_at == start + elapsed && report.preset == variants[i].preset);
+                assert(report.valid == (reports == 1) && report.count == reports + 1);
+                ++reports;
+            }
+            if (variants[i].final_rest && elapsed == final_exhale_end) {
+                assert(toy.phase == TOY_REST && toy_remaining(&toy, start + elapsed) == 4000);
+            }
+        }
+
+        const uint32_t finished = start + completed_at;
+        assert(reports == 3 && toy.phase == TOY_COMPLETE && toy_remaining(&toy, finished) == 3000);
+        assert(toy_outputs(&toy, finished).brightness == 20);
+        assert(toy_outputs(&toy, finished).motor == !variants[i].final_rest);
+        assert(!toy_start_three_rounds(&toy, variants[i].preset, finished + 20));
+        assert(!toy_step(&toy, &quiet, finished + 2999, &report));
+        assert(toy.phase == TOY_COMPLETE && toy_remaining(&toy, finished + 2999) == 1);
+        assert(!toy_step(&toy, &quiet, finished + 3000, &report));
+        assert(toy.phase == TOY_IDLE && !toy.guide_finite && toy.count == 3);
+        assert(!toy_outputs(&toy, finished + 3000).motor);
+        toy_start(&toy, finished + 3020);
+        assert(toy.phase == TOY_CALIBRATE && !toy.guide_finite && toy.count == 0 && toy.guide_preset == TOY_GUIDE_426);
+    }
+}
+
+static void test_stopping_three_round_guide(void)
+{
+    toy_t toy;
+    toy_breath_t report;
+    const bsp_inputs_t quiet = {0};
+    toy_init(&toy, 0);
+    assert(toy_start_three_rounds(&toy, TOY_GUIDE_426, 0));
+    for (uint32_t now = 0; now < 38000; now += 20) {
+        assert(toy_step(&toy, &quiet, now, &report) == (now == 14000 || now == 26000));
+    }
+    assert(toy_stop(&toy, &quiet, 38000, &report));
+    assert(report.count == 3 && report.completed_at == 38000 && toy.phase == TOY_IDLE && !toy.guide_finite);
+    assert(!toy_step(&toy, &quiet, 41000, &report) && toy.count == 3);
+
+    assert(toy_start_three_rounds(&toy, TOY_GUIDE_46, 50000));
+    for (uint32_t now = 50000; now < 82000; now += 20) {
+        assert(toy_step(&toy, &quiet, now, &report) == (now == 62000 || now == 72000));
+    }
+    // A late poll settles the breath at its original timestamp and still gives COMPLETE 3 seconds.
+    assert(toy_step(&toy, &quiet, 82020, &report));
+    assert(report.count == 3 && report.completed_at == 82000 && toy_remaining(&toy, 82020) == 3000);
+    const uint8_t final_feedback = toy.haptic_count;
+    assert(!toy_stop(&toy, &quiet, 82040, &report));
+    assert(toy.phase == TOY_IDLE && !toy.guide_finite && toy.haptic_count == final_feedback);
+    assert(!toy_step(&toy, &quiet, 82200, &report) && !toy_outputs(&toy, 82200).motor);
+}
+
 int main(void)
 {
     test_nose();
@@ -1129,6 +1206,8 @@ int main(void)
     test_breath_count_beyond_legacy_limit();
     test_long_exhale_guide();
     test_box_guide();
+    test_three_round_guides();
+    test_stopping_three_round_guide();
     test_calibrated_pressure();
     test_pressure_without_baseline();
     test_timestamped_calibration();
