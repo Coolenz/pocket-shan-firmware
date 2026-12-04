@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "wire_le.h"
@@ -47,6 +48,8 @@ static portMUX_TYPE archive_lock = portMUX_INITIALIZER_UNLOCKED;
 static StaticQueue_t queue_storage;
 static uint8_t queue_bytes[QUEUE_CAPACITY * sizeof(archive_work_t)];
 static QueueHandle_t work_queue;
+static StaticSemaphore_t write_gate_storage;
+static SemaphoreHandle_t write_gate;
 static nvs_handle_t storage;
 static archive_record_t records[HISTORY_CAPACITY];
 static uint8_t current_nonce[BREATH_ARCHIVE_NONCE_LEN];
@@ -309,7 +312,13 @@ static void archive_worker(void *arg)
     (void)arg;
     archive_work_t work;
     for (;;) {
-        if (xQueueReceive(work_queue, &work, portMAX_DELAY) != pdTRUE) {
+        // A paused worker leaves work in FIFO order and does not hold the gate while idle.
+        if (xQueuePeek(work_queue, &work, portMAX_DELAY) != pdTRUE ||
+            xSemaphoreTake(write_gate, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (xQueueReceive(work_queue, &work, 0) != pdTRUE) {
+            xSemaphoreGive(write_gate);
             continue;
         }
         const esp_err_t result = work.sequence ? append_record(&work) : ESP_OK;
@@ -319,6 +328,7 @@ static void archive_worker(void *arg)
             portEXIT_CRITICAL(&archive_lock);
             ESP_LOGW(TAG, "Breath archive writes paused: %s", esp_err_to_name(result));
             nvs_close(storage);
+            xSemaphoreGive(write_gate);
             vTaskDelete(NULL);
             return;
         }
@@ -328,14 +338,12 @@ static void archive_worker(void *arg)
             barrier_finished = work.barrier;
             portEXIT_CRITICAL(&archive_lock);
         }
+        xSemaphoreGive(write_gate);
     }
 }
 
-esp_err_t breath_archive_init(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
+static esp_err_t initialize_archive(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
 {
-    if (!nonce) {
-        return ESP_ERR_INVALID_ARG;
-    }
     esp_err_t result = nvs_open("breath_archive", NVS_READWRITE, &storage);
     if (result != ESP_OK) {
         return result;
@@ -367,6 +375,37 @@ esp_err_t breath_archive_init(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
     }
     worker_error = ESP_OK;
     return ESP_OK;
+}
+
+esp_err_t breath_archive_init(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
+{
+    if (!nonce) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    SemaphoreHandle_t gate = xSemaphoreCreateMutexStatic(&write_gate_storage);
+    if (!gate) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(gate, 0) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    // Opening a missing read-write NVS namespace can itself change flash.
+    write_gate = gate;
+    const esp_err_t result = initialize_archive(nonce);
+    xSemaphoreGive(gate);
+    return result;
+}
+
+bool breath_archive_reserve_usb_capture(void)
+{
+    return !write_gate || xSemaphoreTake(write_gate, 0) == pdTRUE;
+}
+
+void breath_archive_release_usb_capture(void)
+{
+    if (write_gate) {
+        xSemaphoreGive(write_gate);
+    }
 }
 
 esp_err_t breath_archive_submit(uint32_t sequence, uint64_t completed_at_ms, uint8_t flags, int16_t peak_pa)

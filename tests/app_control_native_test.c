@@ -34,6 +34,8 @@ static unsigned board_breath_reports, board_observations;
 static unsigned board_readings_at_deadline;
 static unsigned archive_starts, archive_submissions, archive_flushes, archive_warning_count;
 static esp_err_t archive_init_result, archive_submit_result, archive_flush_result;
+static bool archive_write_busy, archive_capture_held, audio_store_busy, audio_capture_held;
+static unsigned audio_capture_attempts;
 static uint32_t expected_flush_budget;
 static unsigned shutdown_yields, shutdown_ack_at;
 static bool checking_startup, simulation_available, archive_can_read;
@@ -155,6 +157,20 @@ esp_err_t breath_archive_flush(uint32_t timeout_ms)
     assert(atomic_load(&toy_restart_state) == (shutdown_ack_at ? TOY_RESTART_QUIESCED : TOY_RESTART_REQUESTED));
     ++archive_flushes;
     return archive_flush_result;
+}
+bool breath_archive_reserve_usb_capture(void)
+{
+    assert(!archive_capture_held && !audio_capture_held);
+    if (archive_write_busy) {
+        return false;
+    }
+    archive_capture_held = true;
+    return true;
+}
+void breath_archive_release_usb_capture(void)
+{
+    assert(archive_capture_held && !audio_capture_held);
+    archive_capture_held = false;
 }
 void portENTER_CRITICAL(portMUX_TYPE *lock) { assert(!*lock); *lock = true; }
 void portEXIT_CRITICAL(portMUX_TYPE *lock) { assert(*lock); *lock = false; }
@@ -372,8 +388,21 @@ esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes) { abort(); }
 esp_err_t audio_store_delete(uint32_t id) { abort(); }
 bool audio_store_reserve_update(void) { abort(); }
 void audio_store_release_update(void) { abort(); }
-bool audio_store_reserve_usb_capture(void) { abort(); }
-void audio_store_release_usb_capture(void) { abort(); }
+bool audio_store_reserve_usb_capture(void)
+{
+    assert(archive_capture_held && !audio_capture_held);
+    ++audio_capture_attempts;
+    if (audio_store_busy) {
+        return false;
+    }
+    audio_capture_held = true;
+    return true;
+}
+void audio_store_release_usb_capture(void)
+{
+    assert(archive_capture_held && audio_capture_held);
+    audio_capture_held = false;
+}
 
 esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t command,
                                  connectivity_ble_transfer_t transfer, connectivity_ble_transfer_t replay,
@@ -690,6 +719,24 @@ static void check_stale_stop_leaves_input_unread(void)
     assert(!dispatch(&toy, 14000, &mode) && toy.phase == TOY_EXHALE && toy.count == 0);
 }
 
+static void check_usb_capture_guards(void)
+{
+    archive_write_busy = true;
+    assert(!app_reserve_usb_capture());
+    assert(audio_capture_attempts == 0 && !archive_capture_held && !audio_capture_held);
+    archive_write_busy = false;
+
+    audio_store_busy = true;
+    assert(!app_reserve_usb_capture());
+    assert(audio_capture_attempts == 1 && !archive_capture_held && !audio_capture_held);
+    audio_store_busy = false;
+
+    assert(app_reserve_usb_capture());
+    assert(audio_capture_attempts == 2 && archive_capture_held && audio_capture_held);
+    app_release_usb_capture();
+    assert(!archive_capture_held && !audio_capture_held);
+}
+
 static void check_archive_startup(void)
 {
     checking_startup = true;
@@ -964,6 +1011,7 @@ int main(void)
     check_nose_press_after_click_boundary(true, true);
     check_nose_press_after_click_boundary(false, false);
     check_nose_press_after_click_boundary(false, true);
+    check_usb_capture_guards();
     check_archive_startup();
     check_microphone_startup();
     check_restart_finishes_current_breath();

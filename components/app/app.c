@@ -952,12 +952,20 @@ esp_err_t app_check_startup_microphone(void)
 
 bool app_reserve_usb_capture(void)
 {
-    return audio_store_reserve_usb_capture();
+    if (!breath_archive_reserve_usb_capture()) {
+        return false;
+    }
+    if (!audio_store_reserve_usb_capture()) {
+        breath_archive_release_usb_capture();
+        return false;
+    }
+    return true;
 }
 
 void app_release_usb_capture(void)
 {
     audio_store_release_usb_capture();
+    breath_archive_release_usb_capture();
 }
 
 bool app_reserve_firmware_update(void)

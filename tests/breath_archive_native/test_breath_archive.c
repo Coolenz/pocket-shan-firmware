@@ -8,6 +8,7 @@
 
 #include "breath_archive.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "wire_le.h"
@@ -20,7 +21,10 @@ static jmp_buf pause_worker;
 static TickType_t ticks;
 static bool lock_taken, worker_running, pause_writes, fail_remove;
 static bool committing_anchor, fail_anchor_writes;
-static unsigned set_calls, commit_calls, set_failures, commit_failures, anchor_set_calls, anchor_failures;
+static bool usb_capture_reserved, probe_capture_during_nvs;
+static unsigned capture_rejections;
+static unsigned set_calls, commit_calls, set_failures, commit_failures;
+static unsigned anchor_set_calls, anchor_commit_calls, anchor_failures;
 
 void portENTER_CRITICAL(portMUX_TYPE *lock)
 {
@@ -56,15 +60,53 @@ BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait)
     return pdTRUE;
 }
 
-BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
+BaseType_t xQueuePeek(QueueHandle_t queue, void *item, TickType_t wait)
 {
-    assert(!lock_taken && worker_running && wait == portMAX_DELAY);
+    assert(!lock_taken && worker_running && (wait == 0 || wait == portMAX_DELAY));
     if (!queue->count) {
-        longjmp(pause_worker, 1);
+        if (wait == portMAX_DELAY) {
+            longjmp(pause_worker, 1);
+        }
+        return pdFALSE;
     }
     memcpy(item, queue->bytes + queue->first * queue->item_size, queue->item_size);
+    return pdTRUE;
+}
+
+BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait)
+{
+    if (xQueuePeek(queue, item, wait) != pdTRUE) {
+        return pdFALSE;
+    }
     queue->first = (queue->first + 1) % queue->capacity;
     --queue->count;
+    return pdTRUE;
+}
+
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *storage)
+{
+    *storage = (StaticSemaphore_t){0};
+    return storage;
+}
+
+BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t wait)
+{
+    assert(!lock_taken && (wait == 0 || wait == portMAX_DELAY));
+    if (semaphore->taken) {
+        if (wait == portMAX_DELAY) {
+            assert(worker_running);
+            longjmp(pause_worker, 1);
+        }
+        return pdFALSE;
+    }
+    semaphore->taken = true;
+    return pdTRUE;
+}
+
+BaseType_t xSemaphoreGive(SemaphoreHandle_t semaphore)
+{
+    assert(!lock_taken && semaphore->taken);
+    semaphore->taken = false;
     return pdTRUE;
 }
 
@@ -116,16 +158,27 @@ void vTaskDelay(TickType_t duration)
     drain();
 }
 
+static void check_nvs_write_exclusion(void)
+{
+    assert(!usb_capture_reserved);
+    if (probe_capture_during_nvs) {
+        const TickType_t start = ticks;
+        assert(!breath_archive_reserve_usb_capture() && ticks == start);
+        ++capture_rejections;
+    }
+}
+
 esp_err_t nvs_open(const char *name, nvs_open_mode_t mode, nvs_handle_t *handle)
 {
     assert(!lock_taken && strcmp(name, "breath_archive") == 0 && mode == NVS_READWRITE);
+    check_nvs_write_exclusion();
     *handle = 14;
     return ESP_OK;
 }
 
 esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t *length)
 {
-    assert(handle == 14 && !lock_taken);
+    assert(handle == 14 && !lock_taken && !usb_capture_reserved);
     FILE *file = fopen(key, "rb");
     if (!file) {
         return errno == ENOENT ? ESP_ERR_NVS_NOT_FOUND : ESP_FAIL;
@@ -140,6 +193,7 @@ esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *value, size_t
 esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length)
 {
     assert(handle == 14 && !lock_taken && worker_running);
+    check_nvs_write_exclusion();
     committing_anchor = strcmp(key, "clock_v1") == 0;
     if (committing_anchor) {
         ++anchor_set_calls;
@@ -170,7 +224,9 @@ esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, 
 esp_err_t nvs_commit(nvs_handle_t handle)
 {
     assert(handle == 14 && !lock_taken && worker_running);
+    check_nvs_write_exclusion();
     if (committing_anchor) {
+        ++anchor_commit_calls;
         return ESP_OK;
     }
     ++commit_calls;
@@ -184,6 +240,7 @@ esp_err_t nvs_commit(nvs_handle_t handle)
 void nvs_close(nvs_handle_t handle)
 {
     assert(handle == 14 && !lock_taken);
+    assert(!usb_capture_reserved);
 }
 
 typedef struct {
@@ -263,6 +320,61 @@ static void test_full_queue(void)
     pause_writes = false;
     assert(breath_archive_flush(2) == ESP_OK && set_calls == 16);
     read_page(16, 0, 0, 16, 0);
+}
+
+static void test_usb_capture_defers_archive_writes(void)
+{
+    assert(breath_archive_init(first_boot) == ESP_OK);
+    assert(breath_archive_submit(11, 5000, 0x17, -123) == ESP_OK && breath_archive_flush(50) == ESP_OK);
+    assert(set_calls == 1 && commit_calls == 1);
+
+    const TickType_t before_reserve = ticks;
+    assert(breath_archive_reserve_usb_capture());
+    usb_capture_reserved = true;
+    assert(!breath_archive_reserve_usb_capture() && ticks == before_reserve);
+
+    assert(breath_archive_submit(12, 20000, 0x0b, -32768) == ESP_OK);
+    drain();
+    check_row(read_page(0, 20000, 0, 1, 1), 0, 1, first_boot, 11, 0x17, -123, 0);
+    check_row(read_page(0, 20000, UTC + 10, 1, 1), 0, 1, first_boot, 11, 0x17, -123, UTC - 5);
+    assert(breath_archive_submit(14, 21000, 1, 410) == ESP_OK);
+
+    const TickType_t before_flush = ticks;
+    assert(breath_archive_flush(3) == ESP_ERR_TIMEOUT && ticks - before_flush == 3);
+    check_row(read_page(0, 22000, 0, 1, 1), 0, 1, first_boot, 11, 0x17, -123, UTC - 5);
+    assert(set_calls == 1 && commit_calls == 1 && !anchor_set_calls && !anchor_commit_calls);
+
+    usb_capture_reserved = false;
+    breath_archive_release_usb_capture();
+    // Let the ready worker run, without submitting a new record or flush barrier to wake it.
+    drain();
+    assert(set_calls == 3 && commit_calls == 3 && anchor_set_calls == 1 && anchor_commit_calls == 1);
+    const response_t page = read_page(0, 22000, 0, 3, 3);
+    check_row(page, 0, 1, first_boot, 11, 0x17, -123, UTC - 5);
+    check_row(page, 1, 2, first_boot, 12, 0x0b, -32768, UTC + 10);
+    check_row(page, 2, 3, first_boot, 14, 1, 410, UTC + 11);
+    assert(breath_archive_flush(3) == ESP_OK);
+    assert(set_calls == 3 && commit_calls == 3 && anchor_set_calls == 1 && anchor_commit_calls == 1);
+}
+
+static void test_active_archive_rejects_usb_capture(void)
+{
+    probe_capture_during_nvs = true;
+    assert(breath_archive_init(first_boot) == ESP_OK && capture_rejections == 1);
+
+    set_failures = 1;
+    assert(breath_archive_submit(1, 5000, 1, 100) == ESP_OK);
+    drain();
+    assert(set_calls == 2 && commit_calls == 1 && capture_rejections == 4);
+
+    check_row(read_page(0, 10000, UTC, 1, 1), 0, 1, first_boot, 1, 1, 100, UTC - 5);
+    drain();
+    assert(anchor_set_calls == 1 && anchor_commit_calls == 1 && capture_rejections == 6);
+
+    // Failed acquisition inside NVS must leave the gate available when the write finishes.
+    const TickType_t before_reserve = ticks;
+    assert(breath_archive_reserve_usb_capture() && ticks == before_reserve);
+    breath_archive_release_usb_capture();
 }
 
 static void check_wrapped_ring(void)
@@ -463,6 +575,10 @@ int main(int argc, char **argv)
         test_reopen_timing();
     } else if (strcmp(scenario, "queue") == 0) {
         test_full_queue();
+    } else if (strcmp(scenario, "usb-capture") == 0) {
+        test_usb_capture_defers_archive_writes();
+    } else if (strcmp(scenario, "usb-capture-during-write") == 0) {
+        test_active_archive_rejects_usb_capture();
     } else if (strcmp(scenario, "anchor-cut") == 0 || strcmp(scenario, "anchor-transient") == 0 ||
                strcmp(scenario, "anchor-corrupt-store") == 0) {
         test_anchor_fault(scenario);
