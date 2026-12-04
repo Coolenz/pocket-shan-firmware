@@ -165,6 +165,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   let forcedDisconnects = 0;
   let deletionStatus;
   const directoryReads = [];
+  const directoryCursors = [];
   const metadataReads = [];
   const memoSelections = [];
   const previews = new Map();
@@ -288,6 +289,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
     blockUnavailable = () => false, directoryUnavailable = () => false,
+    directoryMarker, directoryPage = (entries) => entries,
     lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false, clipDigest,
     deviceId = 'S3' } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
@@ -334,13 +336,21 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     };
     transfer.readValue = async () => {
       const code = request.getUint8(0);
-      if (code === 1) {
-        const skip = request.getUint16(1, true);
-        directoryReads.push(skip);
-        if (await directoryUnavailable(skip, directoryReads.length)) throw new Error('Directory temporarily unavailable');
-        const data = new DataView(new ArrayBuffer(8 * files.size));
+      if (code === 1 || code === 8) {
+        const byId = code === 8;
+        assert.equal(request.byteLength, byId ? 5 : 3);
+        const cursor = byId ? request.getUint32(1, true) : request.getUint16(1, true);
+        const requests = byId ? directoryCursors : directoryReads;
+        requests.push(cursor);
+        if (await directoryUnavailable(cursor, requests.length)) throw new Error('Directory temporarily unavailable');
+        const entries = [...files];
+        const selected = byId ? entries.filter(([id]) => id > cursor).sort(([a], [b]) => a - b).slice(0, 64) :
+          entries.slice(cursor, cursor + 64);
+        const page = await directoryPage(selected, cursor, code);
+        if (page instanceof DataView) return page;
+        const data = new DataView(new ArrayBuffer(8 * page.length));
         let offset = 0;
-        for (const [id, file] of files) {
+        for (const [id, file] of page) {
           data.setUint32(offset, id, true);
           data.setUint32(offset + 4, file.length, true);
           offset += 8;
@@ -421,6 +431,12 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     const characteristics = new Map([[5, legacyStatus], [6, transfer], [9, deletion]]);
     if (storageAccess) characteristics.set(0x13, status);
     if (!legacy) characteristics.set(7, stream);
+    if (directoryMarker !== undefined) {
+      const marker = new Control();
+      marker.readValue = typeof directoryMarker === 'function' ? directoryMarker : async () => directoryMarker;
+      marker.startNotifications = async () => assert.fail('The directory capability has no notifications');
+      characteristics.set(0x14, marker);
+    }
     await panel.connect({ async getCharacteristic(id) {
       setupLookups.push(id);
       const failure = lookupError(id);
@@ -430,7 +446,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   return {
-    archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, digestQueries, directoryReads, el, enqueueGatt, files,
+    archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, digestQueries, directoryReads, directoryCursors,
+    el, enqueueGatt, files,
     metadataReads, receipts, receiptCommands, receiptReads,
     markRemoved: (...key) => removalMarkers.add(removalKey(...key)),
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
@@ -875,6 +892,126 @@ test('a delayed directory retry cannot act after the BLE link is disconnected', 
   await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 2), 'new connection did not recover');
 });
 
+test('the cursor directory stays complete when the board enumerates files in a different order on each page', async () => {
+  const panel = makePanel({ autoReceive: false });
+  const ids = Array.from({ length: 130 }, (_, index) => 2 + 3 * index);
+  const content = Buffer.of(1);
+  for (const id of ids) panel.files.set(id, content);
+  await panel.connect({
+    directoryMarker: view(Uint8Array.of(1)),
+    directoryPage(entries) {
+      const reversed = [...panel.files].reverse();
+      panel.files.clear();
+      for (const [id, file] of reversed) panel.files.set(id, file);
+      return entries;
+    },
+  });
+  const clips = panel.el('audio-clips');
+  await until(() => clips.options.length === ids.length, 'cursor pages did not publish the complete directory');
+  assert.deepEqual(clips.options.map(({ value }) => Number(value)), ids.toReversed());
+  assert.deepEqual(panel.directoryCursors, [0, ids[63], ids[127]]);
+  assert.deepEqual(panel.directoryReads, []);
+  assert.deepEqual(panel.statusSubscriptions, [5]);
+});
+
+test('the cursor directory probes beyond a full page unless the last ID is the maximum', async (t) => {
+  for (const lastId of [64, 0xffffffff]) {
+    await t.test(String(lastId), async () => {
+      const panel = makePanel({ autoReceive: false });
+      const content = Buffer.of(1);
+      for (let id = 1; id < 64; id++) panel.files.set(id, content);
+      panel.files.set(lastId, content);
+      await panel.connect({ directoryMarker: view(Uint8Array.of(1)) });
+      const clips = panel.el('audio-clips');
+      await until(() => clips.options.length === 64, 'full cursor page did not publish');
+      assert.equal(clips.value, String(lastId));
+      assert.deepEqual(panel.directoryCursors, lastId === 64 ? [0, 64] : [0]);
+    });
+  }
+});
+
+test('bad cursor pages are never published or silently retried with offsets', async (t) => {
+  const cases = [
+    ['repeated', (page, first) => first, /游标递增/],
+    ['truncated tail', () => [], /状态不一致/],
+    ['malformed frame', () => new DataView(new ArrayBuffer(9)), /长度有误/],
+    ['wrong latest ID', ([entry]) => [[entry[0] + 1, entry[1]]], /状态不一致/],
+    ['invalid file length', ([entry]) => [[entry[0], Buffer.alloc(0)]], /编号或长度有误/],
+  ];
+  for (const [name, invalidPage, expectedError] of cases) {
+    await t.test(name, async () => {
+      const timers = controlledTimers();
+      const panel = makePanel({ timers, autoReceive: false });
+      const content = Buffer.of(1);
+      for (let id = 1; id <= 65; id++) panel.files.set(id, content);
+      let valid = false;
+      let first;
+      await panel.connect({
+        directoryMarker: view(Uint8Array.of(1)),
+        directoryPage(entries, after) {
+          if (!after) first = entries;
+          return valid || !after ? entries : invalidPage(entries, first);
+        },
+      });
+      const clips = panel.el('audio-clips');
+      await until(() => [...timers.pending.values()].includes(500), 'bad catalog did not schedule a retry');
+      assert.match(panel.el('audio-directory-status').textContent, expectedError);
+      assert.equal(clips.value, '');
+      assert.deepEqual(panel.directoryCursors, [0, 64]);
+
+      valid = true;
+      timers.fire(500);
+      await until(() => clips.options.length === 65, 'valid catalog was not published after retry');
+      assert.deepEqual(panel.directoryCursors, [0, 64, 0, 64]);
+      assert.deepEqual(panel.directoryReads, []);
+    });
+  }
+});
+
+test('a catalog status change during a cursor read restarts the directory at zero', async () => {
+  const panel = makePanel({ autoReceive: false });
+  const content = Buffer.of(1);
+  for (let id = 1; id <= 65; id++) panel.files.set(id, content);
+  const pendingPage = deferred();
+  await panel.connect({
+    directoryMarker: view(Uint8Array.of(1)),
+    async directoryPage(entries, after) {
+      if (after === 64) await pendingPage.promise;
+      return entries;
+    },
+  });
+  await until(() => panel.directoryCursors.length === 2, 'the second cursor page was not requested');
+  panel.files.delete(1);
+  panel.files.set(66, content);
+  panel.notify();
+  pendingPage.resolve();
+  const clips = panel.el('audio-clips');
+  await until(() => clips.value === '66', 'refreshed catalog was not published');
+  assert.deepEqual(clips.options.map(({ value }) => Number(value)), Array.from({ length: 65 }, (_, index) => 66 - index));
+  assert.deepEqual(panel.directoryCursors, [0, 64, 0, 65]);
+});
+
+test('an unrecognized cursor marker keeps offset pagination and rejects a repeated legacy ID', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers, autoReceive: false });
+  const content = Buffer.of(1);
+  for (let id = 1; id <= 65; id++) panel.files.set(id, content);
+  let valid = false;
+  await panel.connect({
+    directoryMarker: view(Uint8Array.of(2)),
+    directoryPage: (entries, offset) => valid || !offset ? entries : [[64, content]],
+  });
+  const clips = panel.el('audio-clips');
+  await until(() => [...timers.pending.values()].includes(500), 'invalid legacy catalog did not retry');
+  assert.match(panel.el('audio-directory-status').textContent, /重复编号/);
+  assert.equal(clips.value, '');
+  valid = true;
+  timers.fire(500);
+  await until(() => clips.options.length === 65, 'valid legacy catalog was not published');
+  assert.deepEqual(panel.directoryReads, [0, 64, 0, 64]);
+  assert.deepEqual(panel.directoryCursors, []);
+});
+
 test('an unavailable stream subscription falls back to queued block reads', async () => {
   const panel = makePanel();
   panel.files.set(1, recording(0x11));
@@ -942,7 +1079,7 @@ test('reconnect retries both required audio characteristics and archives the rec
   timers.fire(500);
   await connecting;
   await until(() => panel.receipts.has(7), 'the restored audio link did not acknowledge the recording');
-  assert.deepEqual(panel.setupLookups.slice(initialLookups), [0x13, 5, 5, 6, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [0x13, 5, 5, 6, 6, 7, 9, 0x14]);
   assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
   assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
   assert.equal(panel.el('audio-record').disabled, false);
@@ -975,7 +1112,7 @@ test('optional lookup failures keep block downloads and leave board deletion dis
   await panel.connect({ lookupError: (id) => [7, 9].includes(id)
     ? new DOMException('Optional audio characteristic temporarily unavailable', 'NetworkError') : undefined });
   await until(() => panel.receipts.has(4), 'optional controls prevented a block download');
-  assert.deepEqual(panel.setupLookups, [0x13, 5, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5, 6, 7, 9, 0x14]);
   assert.deepEqual(panel.statusSubscriptions, [5], 'legacy status is the only subscription when 0013 is absent');
   assert.deepEqual(panel.windows, []);
   assert.deepEqual(panel.reads[0], [4, 0]);
@@ -1014,7 +1151,7 @@ test('explicitly missing audio stays hidden and an old lookup cannot outlive its
   assert.deepEqual(panel.setupLookups, [0x13, 5, 0x13]);
   assert.equal(timers.pending.size, 0);
   await panel.connect();
-  assert.deepEqual(panel.setupLookups, [0x13, 5, 0x13, 0x13, 5, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5, 0x13, 0x13, 5, 6, 7, 9, 0x14]);
   assert.equal(panel.el('audio-record').disabled, false);
 });
 
@@ -1026,7 +1163,7 @@ test('atomic audio status is the only provider and lets a read-only clip downloa
   await panel.connect({ clipDigest: clipDigestResponse });
   const download = panel.el('audio-download');
   await until(() => download.disabled === false, 'the read-only directory became available');
-  assert.deepEqual(panel.setupLookups, [0x13, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups, [0x13, 6, 7, 9, 0x14]);
   assert.deepEqual(panel.statusRequests, [0x13]);
   assert.deepEqual(panel.statusSubscriptions, [0x13]);
   assert.match(panel.el('audio-status').textContent, /录音区只读，可下载已有录音/);

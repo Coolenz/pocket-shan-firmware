@@ -31,6 +31,8 @@ STATUS_USB_CAPTURE = 0x80
 STATE_RECORDING = 0x20
 WINDOW_BYTES = 4096
 WINDOW_HEADER_BYTES = 4
+DIRECTORY_ENTRY = struct.Struct("<II")
+DIRECTORY_MAX_BYTES = 512
 FINGERPRINT_HEADER = struct.Struct("<BII")
 FINGERPRINT_BYTES = FINGERPRINT_HEADER.size + 32
 NOSE_START_TIMEOUT = 20
@@ -173,18 +175,18 @@ async def wait_for_clip(read_status, latest_id, previous_error, seconds):
     raise RecordingCheckError("等待设备录音和保存超时")
 
 
-async def find_clip_size(exchange, count, clip_id):
+async def find_legacy_clip_size(exchange, count, clip_id):
     skip = 0
     while skip < count:
         listing = await exchange(struct.pack("<BH", 1, skip))
-        if not listing or len(listing) > 512 or len(listing) % 8:
+        if not listing or len(listing) > DIRECTORY_MAX_BYTES or len(listing) % DIRECTORY_ENTRY.size:
             raise RecordingCheckError("录音目录长度异常")
-        for entry, size in struct.iter_unpack("<II", listing):
+        for entry, size in DIRECTORY_ENTRY.iter_unpack(listing):
             if entry == clip_id:
                 if not 0 < size <= MAX_CLIP_BYTES:
                     raise RecordingCheckError("录音文件长度异常")
                 return size
-        skip += len(listing) // 8
+        skip += len(listing) // DIRECTORY_ENTRY.size
     raise RecordingCheckError(f"录音目录找不到刚保存的编号 {clip_id}")
 
 
@@ -459,6 +461,7 @@ class RecordingTransfer:
         self.client = client
         self.status = service.get_characteristic(f"{uuid_stem}0005")
         self.transfer = service.get_characteristic(f"{uuid_stem}0006")
+        self.directory_version = service.get_characteristic(f"{uuid_stem}0014")
         if self.status is None or self.transfer is None:
             raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
         self.windows = None
@@ -477,6 +480,38 @@ class RecordingTransfer:
     async def exchange(self, request):
         await gatt(self.client.write_gatt_char(self.transfer, request, response=True), "请求录音数据")
         return await gatt(self.client.read_gatt_char(self.transfer, use_cached=False), "读取录音数据")
+
+    async def read_clip_size(self, count, clip_id):
+        if not 0 < clip_id <= 0xFFFFFFFF:
+            raise RecordingCheckError("待查录音编号超出范围")
+        if self.directory_version is None:
+            return await find_legacy_clip_size(self.exchange, count, clip_id)
+        try:
+            version = await gatt(self.client.read_gatt_char(self.directory_version, use_cached=False),
+                                 "读取录音目录能力 0014")
+        except Exception as error:
+            raise RecordingCheckError(f"读取录音目录能力 0014 失败。{error}") from error
+        if version != b"\x01":
+            raise RecordingCheckError("录音目录能力 0014 版本或长度无效（预期 v1）")
+
+        after_id = clip_id - 1
+        try:
+            listing = await self.exchange(struct.pack("<BI", 8, after_id))
+        except Exception as error:
+            raise RecordingCheckError(f"按编号读取录音目录失败（录音 {clip_id}）。{error}") from error
+        if len(listing) > DIRECTORY_MAX_BYTES or len(listing) % DIRECTORY_ENTRY.size:
+            raise RecordingCheckError("按编号读取的录音目录长度异常")
+        entries = tuple(DIRECTORY_ENTRY.iter_unpack(listing))
+        previous_id = after_id
+        for entry_id, size in entries:
+            if entry_id <= previous_id:
+                raise RecordingCheckError("录音目录编号超出游标范围或未严格递增")
+            if not 0 < size <= MAX_CLIP_BYTES:
+                raise RecordingCheckError("录音目录文件长度异常")
+            previous_id = entry_id
+        if not entries or entries[0][0] != clip_id:
+            raise RecordingCheckError(f"录音目录找不到录音编号 {clip_id}")
+        return entries[0][1]
 
     async def read_block(self, clip_id, size, offset):
         block = await self.exchange(struct.pack("<BII", 2, clip_id, offset))
@@ -527,7 +562,7 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
         flags, count, _, _ = await source.read_status()
         if not flags & STATUS_AVAILABLE or flags & STATUS_BUSY:
             raise RecordingCheckError("重连后录音区未就绪或仍在录音和保存")
-        listed_size = await find_clip_size(source.exchange, count, clip_id)
+        listed_size = await source.read_clip_size(count, clip_id)
         if listed_size != size or await source.read_metadata(clip_id, flags) != metadata:
             raise RecordingCheckError(f"重连后录音 {clip_id} 的大小或元数据有变化")
         verified_identity = "和已接收内容"
@@ -586,7 +621,7 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
             await gatt(client.write_gatt_char(command_or_diagnostics, struct.pack("<BBH", 1, 9, seconds), response=True),
                        "开始录音")
             count, clip_id, flags = await wait_for_clip(source.read_status, latest_id, error, seconds)
-        size = await find_clip_size(source.exchange, count, clip_id)
+        size = await source.read_clip_size(count, clip_id)
         metadata = await source.read_metadata(clip_id, flags)
         samples, rate = struct.unpack_from("<II", metadata)
         if rate != SAMPLE_RATE or (not nose_mode and samples != seconds * SAMPLE_RATE):

@@ -371,6 +371,14 @@ audio_store_status_t audio_store_status(void)
                                   .capture_sequence = board_capture_sequence };
 }
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
+esp_err_t audio_store_list_after(uint32_t after_id, audio_store_clip_t *clips, size_t max, size_t *count)
+{
+    assert(after_id == UINT32_C(0x12345678));
+    assert(max <= CONNECTIVITY_BLE_TRANSFER_MAX / 8);
+    *count = max ? 1 : 0;
+    if (*count) clips[0] = (audio_store_clip_t){ .id = UINT32_C(0x12345679), .bytes = 0x1357 };
+    return ESP_OK;
+}
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count) { abort(); }
 esp_err_t audio_store_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
 {
@@ -1009,6 +1017,17 @@ static void check_audio_metadata_transfer(void)
     assert(count == sizeof(expected) && memcmp(reply, expected, count) == 0 && metadata_color_reads == 2);
 }
 
+static void check_audio_catalog_transfer(void)
+{
+    const uint8_t request[] = {8, 0x78, 0x56, 0x34, 0x12};
+    uint8_t reply[CONNECTIVITY_BLE_TRANSFER_MAX + 8];
+    size_t count = SIZE_MAX;
+    assert(transfer_audio(request, sizeof(request), reply, sizeof(reply), &count) == ESP_OK);
+    assert(count == 8 && memcmp(reply, (uint8_t[]){0x79, 0x56, 0x34, 0x12, 0x57, 0x13, 0, 0}, count) == 0);
+    assert(transfer_audio(request, sizeof(request), reply, 7, &count) == ESP_OK && count == 0);
+    assert(transfer_audio(request, sizeof(request) - 1, reply, sizeof(reply), &count) == ESP_ERR_INVALID_ARG);
+}
+
 static void check_audio_fingerprint_transfer(void)
 {
     const uint8_t request[] = {7, 0x02, 0x01, 0, 0};
@@ -1125,6 +1144,7 @@ int main(void)
     check_microphone_startup();
     check_restart_finishes_current_breath();
     check_audio_metadata_transfer();
+    check_audio_catalog_transfer();
     check_audio_fingerprint_transfer();
     puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
     puts("Feed control passed: tagged results, busy and expired waits, and nose recording priority");

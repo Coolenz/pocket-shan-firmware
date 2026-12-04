@@ -590,6 +590,74 @@ static void test_digital_airflow_at_exhale_edges(void)
     }
 }
 
+static void test_digital_airflow_counts_once_until_release(void)
+{
+    const uint32_t start = UINT32_MAX - 13000;
+    toy_t toy;
+    toy_breath_t report;
+    toy_init(&toy, start);
+    toy_start(&toy, start);
+
+    for (uint32_t elapsed = 20; elapsed <= 38000; elapsed += 20) {
+        if (elapsed >= 25000 && elapsed < 25160) {
+            continue;
+        }
+        const bool unavailable = elapsed >= 14800 && elapsed < 15000;
+        const bool active = (elapsed >= 7800 && elapsed < 28000) || elapsed >= 31960;
+        const bsp_inputs_t input = {.airflow_active = active && !unavailable, .airflow_unavailable = unavailable};
+        const bool reported = toy_step(&toy, &input, start + elapsed, &report);
+        assert(reported == (elapsed == 14000 || elapsed == 26000 || elapsed == 38000));
+        if (reported) {
+            assert(report.count == (elapsed - 2000) / 12000);
+            assert(report.completed_at == start + elapsed && !report.peak_valid);
+            // An unavailable reading and a skipped poll are not releases; the third interval has a real release.
+            assert(report.valid == (elapsed != 26000));
+        }
+    }
+}
+
+static void test_digital_airflow_active_at_guide_start(void)
+{
+    toy_t toy;
+    toy_breath_t report;
+    toy_init(&toy, 0);
+    const bsp_inputs_t quiet = {0};
+    assert(!toy_step(&toy, &quiet, 0, &report));
+    toy_start(&toy, 20);
+
+    for (uint32_t elapsed = 0; elapsed <= 38000; elapsed += 20) {
+        const bool unavailable = elapsed >= 15000 && elapsed < 15200;
+        const bool active = elapsed < 28000 || elapsed >= 31960;
+        const bsp_inputs_t input = {.airflow_active = active && !unavailable, .airflow_unavailable = unavailable};
+        const bool reported = toy_step(&toy, &input, 20 + elapsed, &report);
+        assert(reported == (elapsed == 14000 || elapsed == 26000 || elapsed == 38000));
+        if (reported) {
+            assert(report.valid == (elapsed == 38000));
+        }
+    }
+}
+
+static void test_digital_airflow_requires_observed_duration(void)
+{
+    toy_t toy;
+    toy_breath_t report;
+    toy_init(&toy, 0);
+    toy_start(&toy, 0);
+
+    for (uint32_t now = 20; now <= 26000; now += 20) {
+        if (now >= 13700 && now < 13800) {
+            continue;
+        }
+        const bsp_inputs_t input = {.airflow_active = now >= 13500};
+        const bool reported = toy_step(&toy, &input, now, &report);
+        assert(reported == (now == 14000 || now == 26000));
+        if (reported) {
+            // The missing samples prevent the first qualification. The next window observes a full interval.
+            assert(report.valid == (now == 26000));
+        }
+    }
+}
+
 static void test_microphone_breathing(void)
 {
     toy_t toy;
@@ -743,7 +811,7 @@ static void test_breath_source_changes(void)
             .pressure_available = now <= 2000 || pressure,
             .pressure_pa = pressure ? 105 : 70,
             .pressure_sample_ms = now,
-            .airflow_unavailable = !digital && !pressure,
+            .airflow_unavailable = now > 2000 && !digital && !pressure,
             .airflow_active = digital || pressure,
             .mic_airflow_enabled = true,
             .mic_airflow_available = true,
@@ -1214,6 +1282,9 @@ int main(void)
     test_timestamped_exhale();
     test_first_exhale_pressure_sample();
     test_digital_airflow_at_exhale_edges();
+    test_digital_airflow_counts_once_until_release();
+    test_digital_airflow_active_at_guide_start();
+    test_digital_airflow_requires_observed_duration();
     test_microphone_breathing();
     test_microphone_freshness();
     test_microphone_duration_at_window_end();

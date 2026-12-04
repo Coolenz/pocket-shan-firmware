@@ -47,6 +47,7 @@ bool host_assert_read_only;
 bool host_fail_receipt_open;
 bool host_fail_receipt_rename;
 bool host_fail_catalog_list;
+const char *const *host_catalog_order;
 static const char *mutation_probe_path;
 static unsigned mutation_probes;
 static uint32_t persisted_deleted_id;
@@ -1149,6 +1150,46 @@ static void check_catalog_transfer_error(void)
     assert(audio_store_list(0, clips, 2, &count) == ESP_OK && count == 2);
 }
 
+static void check_catalog_cursor(void)
+{
+    const char *const first_order[] = {"00000004.opus", "00000002.opus", "00000003.opus", "00000001.opus",
+                                       "00000002.meta", "ffffffff.opus", "capture.tmp", NULL};
+    const char *const changed_order[] = {"ffffffff.opus", "00000004.opus", "00000003.opus", "00000002.opus",
+                                         "00000001.opus", NULL};
+    audio_store_clip_t clips[2];
+    size_t count = SIZE_MAX;
+
+    host_catalog_order = first_order;
+    assert(audio_store_list(0, clips, 2, &count) == ESP_OK && count == 2 && clips[0].id == 4 && clips[1].id == 2);
+    host_catalog_order = changed_order;
+    assert(audio_store_list(2, clips, 2, &count) == ESP_OK && count == 2 && clips[0].id == 3 && clips[1].id == 2);
+
+    host_catalog_order = first_order;
+    assert(audio_store_list_after(0, clips, 2, &count) == ESP_OK && count == 2 && clips[0].id == 1 && clips[1].id == 2);
+    assert(clips[0].bytes == 3 && clips[1].bytes == 4);
+    host_catalog_order = changed_order;
+    assert(audio_store_list_after(clips[1].id, clips, 2, &count) == ESP_OK && count == 2 && clips[0].id == 3 && clips[1].id == 4);
+    host_catalog_order = first_order;
+    assert(audio_store_list_after(clips[1].id, clips, 2, &count) == ESP_OK && count == 1 && clips[0].id == UINT32_MAX);
+    assert(audio_store_list_after(UINT32_MAX, clips, 2, &count) == ESP_OK && count == 0);
+    assert(audio_store_list_after(0, NULL, 0, &count) == ESP_OK && count == 0);
+
+    host_fail_catalog_list = true;
+    host_catalog_order = first_order;
+    assert(audio_store_list_after(0, clips, 1, &count) == ESP_FAIL && count == 0);
+    host_catalog_order = NULL;
+}
+
+static void check_catalog_during_capture(void)
+{
+    assert(audio_store_record(1, 0) == ESP_OK && pending_task);
+    audio_store_clip_t clip;
+    size_t count = SIZE_MAX;
+    assert(audio_store_list_after(0, &clip, 1, &count) == ESP_ERR_INVALID_STATE && count == 0);
+    finish_task();
+    assert(audio_store_list_after(0, &clip, 1, &count) == ESP_OK && count == 1 && clip.id == 1);
+}
+
 static void check_capture_prefix(void)
 {
     timeout_frame = NEARLY_FULL_FRAMES + 1;
@@ -1506,6 +1547,10 @@ int main(int argc, char **argv)
         check_no_staging_files();
     } else if (strcmp(argv[1], "catalog-transfer-error") == 0) {
         check_catalog_transfer_error();
+    } else if (strcmp(argv[1], "catalog-cursor") == 0) {
+        check_catalog_cursor();
+    } else if (strcmp(argv[1], "catalog-during-capture") == 0) {
+        check_catalog_during_capture();
     } else if (strcmp(argv[1], "metadata-io") == 0) {
         check_metadata_io_retry();
     } else if (strcmp(argv[1], "metadata-truncated") == 0) {

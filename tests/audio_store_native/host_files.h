@@ -22,6 +22,7 @@ extern bool host_assert_read_only;
 extern bool host_fail_receipt_open;
 extern bool host_fail_receipt_rename;
 extern bool host_fail_catalog_list;
+extern const char *const *host_catalog_order;
 void host_probe_clip_mutation(const char *path);
 
 // Mount the real audio store inside the test process's temporary working directory.
@@ -38,7 +39,17 @@ static inline int host_fail_at(const char *point)
 
 static inline struct dirent *host_readdir(DIR *dir)
 {
-    struct dirent *entry = readdir(dir);
+    static struct dirent forced_entry;
+    struct dirent *entry;
+    if (host_catalog_order) {
+        if (!*host_catalog_order) {
+            return NULL;
+        }
+        snprintf(forced_entry.d_name, sizeof(forced_entry.d_name), "%s", *host_catalog_order++);
+        entry = &forced_entry;
+    } else {
+        entry = readdir(dir);
+    }
     if (entry && strcmp(entry->d_name, "00000002.opus") == 0 &&
         (host_fail_catalog_list || host_fail_at("catalog-eio") ||
          (host_fail_at("catalog-eio-once") && !host_actions[HOST_CATALOG_READ_ERRORS]))) {

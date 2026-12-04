@@ -55,11 +55,15 @@ class Toy:
         self.sample_count = 48_000
         self.block_size = 73
         self.fingerprint_reply = struct.pack("<BII", 1, 42, len(content)) + sha256(content).digest()
+        self.directory_marker = None
+        self.directory_reads = 0
+        self.cursor_reply = struct.pack("<II", 42, len(content))
         self.statuses = iter(((0x71, 1, 41, 0), (0x73, 1, 41, 0), (0x71, 2, 42, 0)))
 
     def get_characteristic(self, uuid):
         assert uuid.startswith(UUID_STEM)
-        return int(uuid[-4:], 16)
+        characteristic = int(uuid[-4:], 16)
+        return None if characteristic == 0x14 and self.directory_marker is None else characteristic
 
     async def write_gatt_char(self, characteristic, packet, *, response):
         assert response
@@ -72,11 +76,21 @@ class Toy:
         if characteristic == 5:
             flags, count, latest_id, error = next(self.statuses)
             return struct.pack("<BBHIII", 1, flags, count, 50_000, latest_id, error)
+        if characteristic == 0x14:
+            self.directory_reads += 1
+            if isinstance(self.directory_marker, Exception):
+                raise self.directory_marker
+            return self.directory_marker
         assert characteristic == 6
         _, request = self.writes[-1]
         if request[0] == 1:
             skip, = struct.unpack_from("<H", request, 1)
             return struct.pack("<II", 41 + skip, len(self.content))
+        if request[0] == 8:
+            assert request == struct.pack("<BI", 8, 41)
+            if isinstance(self.cursor_reply, Exception):
+                raise self.cursor_reply
+            return self.cursor_reply
         assert struct.unpack_from("<I", request, 1)[0] == 42
         if request[0] == 6:
             return struct.pack("<IIB3B", self.sample_count, 48_000, 2, 1, 2, 3)
@@ -174,7 +188,7 @@ class NoseToy(WindowToy):
             del self.telemetry[characteristic]
 
     async def write_gatt_char(self, characteristic, packet, *, response):
-        assert characteristic in (6, 7) and packet[0] in (1, 2, 3, 6, 7), "no control, receipt, or delete writes"
+        assert characteristic in (6, 7) and packet[0] in (1, 2, 3, 6, 7, 8), "no control, receipt, or delete writes"
         await super().write_gatt_char(characteristic, packet, response=response)
 
     async def read_gatt_char(self, characteristic, *, use_cached):
@@ -301,6 +315,56 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
             (6, struct.pack("<BI", 6, 42)),
             (6, struct.pack("<BII", 2, 42, 0)), (6, struct.pack("<BII", 2, 42, 73)),
         ])
+
+    async def test_cursor_directory_uses_one_exact_lookup_on_each_link(self):
+        content = recording()
+        first, second = WindowToy(content), WindowToy(content)
+        first.directory_marker = second.directory_marker = bytearray(b"\x01")
+        actions = []
+        await self.capture(first, reconnect=recording_reconnect(first, second, self.output, actions))
+        for toy in (first, second):
+            self.assertEqual(toy.directory_reads, 1)
+            queries = [packet for channel, packet in toy.writes if channel == 6 and packet[0] in (1, 8)]
+            self.assertEqual(queries, [struct.pack("<BI", 8, 41)])
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertEqual(self.output.read_bytes(), content)
+
+    async def test_invalid_cursor_pages_fail_before_metadata_without_legacy_fallback(self):
+        content = recording()
+        valid = struct.pack("<II", 42, len(content))
+        for reply, message in (
+            (b"", "找不到录音编号 42"),
+            (struct.pack("<II", 43, len(content)), "找不到录音编号 42"),
+            (valid[:-1], "目录长度异常"),
+            (bytes(520), "目录长度异常"),
+            (struct.pack("<II", 41, len(content)) + valid, "超出游标范围"),
+            (valid + valid, "未严格递增"),
+            (valid + struct.pack("<IIII", 44, 1, 43, 1), "未严格递增"),
+            (valid + struct.pack("<II", 43, 0), "文件长度异常"),
+            (valid + struct.pack("<II", 43, 0xFFFFFFFF), "文件长度异常"),
+            (OSError("Protocol Error 0x13"), "按编号读取录音目录失败.*Protocol Error"),
+        ):
+            with self.subTest(message=message, reply=repr(reply)[:80]):
+                toy = Toy(content)
+                toy.directory_marker = b"\x01"
+                toy.cursor_reply = reply
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.capture(toy)
+                self.assertEqual([packet for channel, packet in toy.writes if channel == 6],
+                                 [struct.pack("<BI", 8, 41)])
+                self.assertFalse(self.output.exists())
+
+    async def test_present_but_unreadable_or_unknown_directory_marker_does_not_fall_back(self):
+        for marker, message in ((b"", "0014 版本或长度无效"), (b"\x02", "0014 版本或长度无效"),
+                                (OSError("read failed"), "0014 失败.*read failed")):
+            with self.subTest(marker=marker):
+                toy = Toy(recording())
+                toy.directory_marker = marker
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.capture(toy)
+                self.assertEqual(toy.directory_reads, 1)
+                self.assertFalse(any(channel == 6 for channel, _ in toy.writes))
+                self.assertFalse(self.output.exists())
 
     async def test_required_fingerprint_is_checked_in_both_transfer_modes_before_download(self):
         query = (6, struct.pack("<BI", 7, 42))

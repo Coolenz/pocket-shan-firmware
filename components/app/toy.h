@@ -45,6 +45,7 @@ typedef struct {
     uint32_t flow_at, flow_sample_ms, flow_mic_start_sequence;
     toy_flow_source_t flow_source;
     bool flow_active, breath_valid;
+    bool digital_airflow_armed;  // Requires an observed inactive level before the next digital qualification.
     uint32_t mic_airflow_sequence, mic_airflow_epoch, mic_airflow_at, mic_airflow_calibration_sum;
     uint16_t mic_airflow_calibration_count, mic_airflow_threshold;
     bool mic_airflow_seen, mic_airflow_calibrated, mic_airflow_active;

@@ -29,6 +29,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const windowBytes = 4096;
   const checkpointInterval = 32 * 1024;
   const audioRetryDelays = [500, 1500];
+  const directoryEntryBytes = 8;
+  const directoryPageBytes = 512;
   const maxClipBytes = 6 * 1024 * 1024;
   const maxRecordingSeconds = 60;
   const recordingBytesPerSecond = 4400; // Board-side recording budget for audio status version 1.
@@ -680,22 +682,40 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   async function listFiles(current, count, latestId) {
     const files = [];
-    while (files.length < count) {
-      const skip = files.length;
-      const page = await exchange(current, Uint8Array.of(1, skip & 255, skip >> 8));
-      if (!page.byteLength || page.byteLength % 8) throw new Error('录音列表长度有误');
-      for (let offset = 0; offset < page.byteLength; offset += 8) {
+    const byId = current.cursorDirectory;
+    const listedIds = byId ? undefined : new Set();
+    const listingCurrent = () => !current.reloadDirectory && current.count === count && current.latestId === latestId &&
+      current.ready && !current.recording && !current.stopping;
+    let after = 0;
+    while (byId || files.length < count) {
+      const request = byId ? clipRequest(8, { id: after }) : Uint8Array.of(1, files.length & 255, files.length >> 8);
+      const page = await exchange(current, request, undefined, listingCurrent);
+      check(current);
+      if (!listingCurrent()) return;
+      if (!(page instanceof DataView) || page.byteLength > directoryPageBytes || page.byteLength % directoryEntryBytes ||
+          (!byId && !page.byteLength) || files.length + page.byteLength / directoryEntryBytes > 0xffff) {
+        throw new Error('录音列表长度有误');
+      }
+      for (let offset = 0; offset < page.byteLength; offset += directoryEntryBytes) {
         const id = page.getUint32(offset, true);
         const bytes = page.getUint32(offset + 4, true);
         if (!id || !bytes || bytes > maxClipBytes) throw new Error('录音编号或长度有误');
+        if (byId && id <= after) throw new Error('录音列表编号未按游标递增');
+        if (listedIds?.has(id)) throw new Error('录音列表包含重复编号');
+        listedIds?.add(id);
         files.push({ id, bytes });
+        after = id;
       }
+      if (byId && (page.byteLength < directoryPageBytes || after === 0xffffffff)) break;
     }
     check(current);
-    if (current.reloadDirectory || current.count !== count || current.latestId !== latestId ||
-        !current.ready || current.recording || current.stopping) return;
+    if (!listingCurrent()) return;
+    files.sort((a, b) => b.id - a.id);
+    if (files.length !== count || (files[0]?.id ?? 0) !== latestId) {
+      throw new Error('录音列表与当前设备状态不一致');
+    }
     const firstListing = !current.files;
-    current.files = files.sort((a, b) => b.id - a.id);
+    current.files = files;
     for (const [id, paused] of current.pausedTransfers) {
       if (!files.some((file) => file.id === id && file.bytes === paused.file.bytes)) current.pausedTransfers.delete(id);
     }
@@ -1899,8 +1919,15 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         if (!isCurrentSetup(attempt)) return;
         const deleteReports = await enqueueGatt(() => lookup(9), link).catch(() => undefined);
         if (!isCurrentSetup(attempt)) return;
+        const cursorDirectory = await retrySetup(attempt, async () => {
+          const marker = await lookup(0x14);
+          if (!marker || !isCurrentSetup(attempt)) return false;
+          const value = await marker.readValue();
+          return value instanceof DataView && value.byteLength === 1 && value.getUint8(0) === 1;
+        }).catch(() => false);
+        if (!isCurrentSetup(attempt)) return;
         current = { session: currentSession, link, status, extendedStatus: Boolean(extendedStatus), transfer, stream,
-          recordingHint: attempt.recordingHint,
+          cursorDirectory, recordingHint: attempt.recordingHint,
           transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), checkedDeferredReceipts: new Set(),
           copies: new Map(), copySession: Symbol() };
         connection = current;

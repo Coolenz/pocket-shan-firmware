@@ -228,6 +228,17 @@ class AudioStoreNativeTests(unittest.TestCase):
             self.assertTrue((audio / "00000003.opus").is_file())
             self.assertEqual({path: path.read_bytes() for path in retained}, retained)
 
+            directory = output / "catalog-cursor"
+            audio = directory / "audio"
+            audio.mkdir(parents=True)
+            for clip_id, size in ((1, 3), (2, 4), (3, 5), (4, 6), (0xFFFFFFFF, 7)):
+                (audio / f"{clip_id:08x}.opus").write_bytes(bytes(size))
+            run(directory, "catalog-cursor")
+
+            directory = output / "catalog-during-capture"
+            (directory / "audio").mkdir(parents=True)
+            run(directory, "catalog-during-capture")
+
             directory = seeded_store("catalog-unavailable", "record")
             run(directory, "catalog-stage", fault="fail-marker-write")
             audio = directory / "audio"

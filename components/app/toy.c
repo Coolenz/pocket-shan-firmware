@@ -158,6 +158,7 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, bool finite, uint
     toy->count = 0;
     toy->pressure_valid = false;
     toy->peak_valid = false;
+    toy->digital_airflow_armed = false;
     toy->calibration_count = 0;
     toy->calibration_sum = 0;
     toy->mic_airflow_calibration_count = 0;
@@ -367,7 +368,7 @@ static void sample_exhale(toy_t *toy, const bsp_inputs_t *input, uint32_t now, b
         sample_ms = input->pressure_sample_ms;
     } else if (!input->airflow_unavailable) {
         toy->flow_source = TOY_FLOW_DIGITAL;
-        blowing = input->airflow_active;
+        blowing = toy->digital_airflow_armed && input->airflow_active;
     } else if (phase_mic) {
         toy->flow_source = TOY_FLOW_MIC;
         sample_ms = toy->mic_airflow_at;
@@ -393,6 +394,9 @@ static void sample_exhale(toy_t *toy, const bsp_inputs_t *input, uint32_t now, b
                (toy->flow_source != TOY_FLOW_MIC ||
                 toy->mic_airflow_sequence - toy->flow_mic_start_sequence >= FLOW_VALID_MS / MIC_AIRFLOW_WINDOW_MS)) {
         toy->breath_valid = true;
+        if (toy->flow_source == TOY_FLOW_DIGITAL) {
+            toy->digital_airflow_armed = false;
+        }
     }
     toy->flow_sample_ms = sample_ms;
 }
@@ -529,6 +533,10 @@ bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     advance_haptics(toy, now);
     play_pending_mood_haptic(toy, now);
     const bool new_mic_window = observe_mic_airflow(toy, input, now);
+    // Observe releases in every phase. An unavailable input provides no evidence of a release.
+    if (!input->airflow_unavailable && !input->airflow_active) {
+        toy->digital_airflow_armed = true;
+    }
     if (toy->feed_waiting && !toy_feed_wait_active(toy, now)) {
         toy->feed_waiting = false;
     }

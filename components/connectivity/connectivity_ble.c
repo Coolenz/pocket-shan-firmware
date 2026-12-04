@@ -87,7 +87,7 @@ static struct {
     int result;
 } stream_notification;
 
-// a0f11ea0-4c10-47b9-93b3-5f44ad010000, then 0001 through 0013.
+// a0f11ea0-4c10-47b9-93b3-5f44ad010000, then 0001 through 0014.
 #define TOY_UUID(number) BLE_UUID128_DECLARE(number, 0x00, 0x01, 0xad, 0x44, 0x5f, 0xb3, 0x93, \
                                             0xb9, 0x47, 0x10, 0x4c, 0xa0, 0x1e, 0xf1, 0xa0)
 
@@ -150,6 +150,13 @@ static int audio_transfer(uint16_t connection, uint16_t attribute, struct ble_ga
     }
     transfer_owner = connection;
     return 0;
+}
+
+static int read_audio_catalog_version(uint16_t connection, uint16_t attribute,
+                                      struct ble_gatt_access_ctxt *context, void *arg)
+{
+    static const uint8_t version = 1;
+    return os_mbuf_append(context->om, &version, sizeof(version)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static int history_query_access(uint16_t connection, uint16_t attribute, struct ble_gatt_access_ctxt *context, void *arg)
@@ -342,6 +349,8 @@ static const struct ble_gatt_svc_def services[] = {
             { .uuid = TOY_UUID(0x13), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
               .access_cb = read_packet, .arg = (void *)(uintptr_t)CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED,
               .val_handle = &value_handles[CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED] },
+            { .uuid = TOY_UUID(0x14), .flags = BLE_GATT_CHR_F_READ,
+              .access_cb = read_audio_catalog_version },
             {0},
         },
     },

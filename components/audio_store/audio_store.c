@@ -1226,9 +1226,13 @@ static uint32_t clip_id_high_water(void)
 
 static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t emotion, const uint8_t rgb[3])
 {
+    // A catalog scan holds this lock. Reserve capture before releasing it, so a scan cannot
+    // race the subsequent staging writes and SPIFFS garbage collection.
+    xSemaphoreTake(clip_files_lock, portMAX_DELAY);
     xSemaphoreTake(lock, portMAX_DELAY);
     if (status.usb_capture) {
         xSemaphoreGive(lock);
+        xSemaphoreGive(clip_files_lock);
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t result = ESP_OK;
@@ -1259,6 +1263,7 @@ static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t e
         status.last_error = result;
     }
     xSemaphoreGive(lock);
+    xSemaphoreGive(clip_files_lock);
     if (result != ESP_OK) {
         return result;
     }
@@ -1376,6 +1381,18 @@ audio_store_status_t audio_store_status(void)
     return current;
 }
 
+static esp_err_t clip_list_size(audio_store_clip_t *clip)
+{
+    char path[32];
+    struct stat info;
+    clip_path(path, clip->id);
+    if (stat(path, &info) != 0) {
+        return ESP_FAIL;
+    }
+    clip->bytes = info.st_size;
+    return ESP_OK;
+}
+
 static esp_err_t list_clips(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count)
 {
     if (!audio_store_status().ready) {
@@ -1400,14 +1417,12 @@ static esp_err_t list_clips(unsigned skip, audio_store_clip_t *clips, size_t max
             --skip;
             continue;
         }
-        char path[32];
-        struct stat info;
-        clip_path(path, id);
-        if (stat(path, &info) != 0) {
+        clips[listed].id = id;
+        if (clip_list_size(&clips[listed]) != ESP_OK) {
             closedir(dir);
             return ESP_FAIL;
         }
-        clips[listed++] = (audio_store_clip_t){ .id = id, .bytes = info.st_size };
+        ++listed;
     }
     const esp_err_t result = finish_catalog_scan(dir, listed < max);
     if (result == ESP_OK) {
@@ -1420,6 +1435,65 @@ esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max,
 {
     xSemaphoreTake(clip_files_lock, portMAX_DELAY);
     const esp_err_t result = list_clips(skip, clips, max, count);
+    xSemaphoreGive(clip_files_lock);
+    return result;
+}
+
+static esp_err_t list_clips_after(uint32_t after_id, audio_store_clip_t *clips, size_t max, size_t *count)
+{
+    *count = 0;
+    const audio_store_status_t current = audio_store_status();
+    if (!current.ready || current.recording) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (max == 0 || after_id == UINT32_MAX) {
+        return ESP_OK;
+    }
+    DIR *dir = opendir(STORE_PATH);
+    if (!dir) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // SPIFFS enumerates by physical page. Keep only the smallest IDs that fit this reply.
+    size_t listed = 0;
+    for (struct dirent *entry = read_catalog_entry(dir); entry; entry = read_catalog_entry(dir)) {
+        const uint32_t id = file_id(entry->d_name, ".opus");
+        if (id <= after_id || (listed == max && id >= clips[listed - 1].id)) {
+            continue;
+        }
+        size_t index = listed;
+        while (index > 0 && clips[index - 1].id > id) {
+            --index;
+        }
+        if (index > 0 && clips[index - 1].id == id) {
+            continue;
+        }
+        if (listed < max) {
+            ++listed;
+        }
+        memmove(clips + index + 1, clips + index, (listed - index - 1) * sizeof(*clips));
+        clips[index] = (audio_store_clip_t){ .id = id };
+    }
+    const esp_err_t result = finish_catalog_scan(dir, true);
+    if (result != ESP_OK) {
+        return result;
+    }
+    for (size_t i = 0; i < listed; ++i) {
+        if (clip_list_size(&clips[i]) != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+    *count = listed;
+    return ESP_OK;
+}
+
+esp_err_t audio_store_list_after(uint32_t after_id, audio_store_clip_t *clips, size_t max, size_t *count)
+{
+    if (!count || (max != 0 && !clips)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    xSemaphoreTake(clip_files_lock, portMAX_DELAY);
+    const esp_err_t result = list_clips_after(after_id, clips, max, count);
     xSemaphoreGive(clip_files_lock);
     return result;
 }

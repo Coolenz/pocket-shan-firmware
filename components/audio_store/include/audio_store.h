@@ -56,6 +56,8 @@ bool audio_store_reserve_update(void);
 void audio_store_release_update(void);
 audio_store_status_t audio_store_status(void);
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count);
+// List up to max clips in ascending ID order, strictly after after_id. Use zero for the first page.
+esp_err_t audio_store_list_after(uint32_t after_id, audio_store_clip_t *clips, size_t max, size_t *count);
 // Returns ESP_ERR_NOT_FOUND for clips without matching metadata; storage I/O failures return ESP_FAIL.
 // With include_color, missing or invalid RGB still yields valid base metadata with has_color clear.
 esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata);

@@ -37,7 +37,7 @@ enum {
     CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
     CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL, CMD_START_FINITE_GUIDE,
     TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
-    TRANSFER_METADATA_COLOR, TRANSFER_FINGERPRINT,
+    TRANSFER_METADATA_COLOR, TRANSFER_FINGERPRINT, TRANSFER_LIST_AFTER,
     AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
     AUDIO_FINGERPRINT_HEADER_LEN = 9, AUDIO_FINGERPRINT_LEN = AUDIO_FINGERPRINT_HEADER_LEN + AUDIO_STORE_SHA256_BYTES,
     MODE_IDLE = 0, MODE_GUIDE, MODE_FEED, MODE_RECORD,
@@ -258,12 +258,16 @@ static esp_err_t transfer_audio(const uint8_t *packet, size_t length, uint8_t *d
         }
         return result;
     }
-    if (length != 3 || packet[0] != TRANSFER_LIST) {
+    const bool list_after = length == 5 && packet[0] == TRANSFER_LIST_AFTER;
+    if (!list_after && (length != 3 || packet[0] != TRANSFER_LIST)) {
         return ESP_ERR_INVALID_ARG;
     }
     audio_store_clip_t clips[CONNECTIVITY_BLE_TRANSFER_MAX / 8];
+    const size_t max_clips = sizeof(clips) / sizeof(clips[0]);
+    const size_t limit = capacity / 8 < max_clips ? capacity / 8 : max_clips;
     size_t clip_count;
-    const esp_err_t result = audio_store_list(read_u16(packet + 1), clips, capacity / 8, &clip_count);
+    const esp_err_t result = list_after ? audio_store_list_after(read_u32(packet + 1), clips, limit, &clip_count)
+                                      : audio_store_list(read_u16(packet + 1), clips, limit, &clip_count);
     if (result != ESP_OK) {
         return result;
     }
