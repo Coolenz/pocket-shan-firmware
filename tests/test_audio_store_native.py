@@ -66,18 +66,31 @@ class AudioStoreNativeTests(unittest.TestCase):
                     (directory / "audio").mkdir(parents=True)
                     run(directory, scenario)
 
-            def stage(case, phase):
-                directory = seeded_store(case)
-                run(directory, "stage", fault=phase, crashed=phase != "fail-color")
+            def stage(case, phase, *, seed="seed"):
+                directory = seeded_store(case, seed)
+                run(directory, "stage", fault=phase, crashed=phase not in {"fail-color", "fail-marker-write"})
                 return directory
 
-            def seeded_store(case):
+            def seeded_store(case, seed="seed"):
                 directory = output / case
                 (directory / "audio").mkdir(parents=True)
-                run(directory, "seed")
+                run(directory, seed)
                 return directory
 
-            for phase in ("after-intent", "after-metadata", "after-color", "after-audio"):
+            def use_legacy_staging(directory):
+                audio = directory / "audio"
+                (audio / "capture.tmp").rename(audio / "recording.tmp")
+                (audio / "capture.intent").unlink()
+
+            def check_preserved(directory, scenario, *, fault=""):
+                audio = directory / "audio"
+                capture = audio / "capture.tmp"
+                intent = audio / "capture.intent"
+                before = (capture.read_bytes(), intent.read_bytes())
+                run(directory, scenario, fault=fault)
+                self.assertEqual((capture.read_bytes(), intent.read_bytes()), before)
+
+            for phase in ("before-intent", "after-intent", "after-metadata", "after-color", "after-audio"):
                 with self.subTest(phase=phase):
                     directory = stage(phase, phase)
                     run(directory, "recovered")
@@ -88,16 +101,27 @@ class AudioStoreNativeTests(unittest.TestCase):
             run(directory, "recovered")
 
             directory = stage("failed-color-write", "fail-color")
-            run(directory, "unavailable", fault="fail-color")
+            check_preserved(directory, "read-only", fault="fail-color")
+            run(directory, "recovered")
+
+            directory = stage("failed-final-marker-write", "fail-marker-write")
+            self.assertFalse((directory / "audio" / "commit.tmp").exists())
+            check_preserved(directory, "read-only", fault="fail-marker-write")
             run(directory, "recovered")
 
             for fault in ("fail-metadata-once", "fail-color-once", "fail-audio-once",
-                          "error-after-audio", "fail-marker-once"):
+                          "error-after-audio", "fail-marker-once", "fail-marker-write-once",
+                          "marker-close-error-after-write", "fail-capture-intent-once"):
                 with self.subTest(fault=fault):
                     run(seeded_store(fault), "retry", fault=fault)
 
             directory = stage("retry-during-boot", "after-intent")
             run(directory, "recovered", fault="fail-color-once")
+
+            run(seeded_store("failed-initial-intent"), "no-capture", fault="fail-capture-intent")
+            for point in ("before-capture", "during-capture"):
+                with self.subTest(point=point):
+                    run(stage(f"incomplete-{point}", point), "discarded")
 
             directory = seeded_store("persistent-marker-fault")
             run(directory, "retry", fault="fail-marker")
@@ -109,15 +133,21 @@ class AudioStoreNativeTests(unittest.TestCase):
             run(directory, "retry", fault="audio-both-names")
             audio = directory / "audio"
             self.assertTrue((audio / "commit.tmp").is_file())
-            self.assertEqual((audio / "recording.tmp").read_bytes(), (audio / "00000002.opus").read_bytes())
-            run(directory, "unavailable")
+            self.assertEqual((audio / "capture.tmp").read_bytes(), (audio / "00000002.opus").read_bytes())
+            check_preserved(directory, "read-only-collision")
 
-            directory = stage("no-marker", "before-intent")
+            directory = stage("legacy-marker", "after-intent")
+            use_legacy_staging(directory)
+            run(directory, "recovered")
+
+            directory = stage("legacy-no-marker", "before-intent")
+            use_legacy_staging(directory)
             run(directory, "discarded")
 
             for file_name in ("commit.tmp", "recording.tmp"):
                 with self.subTest(corrupted_file=file_name):
                     directory = stage(f"corrupt-{file_name}", "after-color")
+                    use_legacy_staging(directory)
                     damaged = directory / "audio" / file_name
                     data = bytearray(damaged.read_bytes())
                     data[-1] ^= 0x80
@@ -125,11 +155,12 @@ class AudioStoreNativeTests(unittest.TestCase):
                     run(directory, "discarded")
 
             directory = stage("truncated-staging", "after-color")
-            damaged = directory / "audio" / "recording.tmp"
+            damaged = directory / "audio" / "capture.tmp"
             damaged.write_bytes(damaged.read_bytes()[:-1])
             run(directory, "discarded")
 
             directory = stage("obsolete-marker", "after-intent")
+            use_legacy_staging(directory)
             audio = directory / "audio"
             for extension in ("opus", "meta"):
                 shutil.copyfile(audio / f"00000001.{extension}", audio / f"00000002.{extension}")
@@ -139,12 +170,44 @@ class AudioStoreNativeTests(unittest.TestCase):
                                  (audio / f"00000002.{extension}").read_bytes())
 
             directory = stage("both-names-visible", "after-color")
+            use_legacy_staging(directory)
             audio = directory / "audio"
             staged = (audio / "recording.tmp").read_bytes()
             (audio / "00000002.opus").write_bytes(staged)
-            run(directory, "unavailable")
+            run(directory, "legacy-read-only")
             self.assertEqual((audio / "recording.tmp").read_bytes(), staged)
             self.assertEqual((audio / "00000002.opus").read_bytes(), staged)
+
+            for fault in ("tombstoned", "sequence-unavailable"):
+                with self.subTest(fault=fault):
+                    directory = stage(fault, "before-intent")
+                    check_preserved(directory, "read-only", fault=fault)
+                    audio = directory / "audio"
+                    self.assertFalse((audio / "00000002.opus").exists())
+
+            for clip_id, scenario in [(2, "read-only-collision"), (3, "read-only-newer")]:
+                with self.subTest(clip_id=clip_id):
+                    directory = stage(f"newer-catalog-{clip_id}", "after-intent", seed="seed-acknowledged")
+                    audio = directory / "audio"
+                    occupied = audio / f"{clip_id:08x}.opus"
+                    original = (audio / "00000001.opus").read_bytes()
+                    occupied.write_bytes(original)
+                    check_preserved(directory, scenario)
+                    self.assertEqual(occupied.read_bytes(), original)
+
+            directory = stage("corrupt-earlier-page", "before-intent")
+            audio = directory / "audio" / "capture.tmp"
+            data = bytearray(audio.read_bytes())
+            data[37] ^= 0x40
+            audio.write_bytes(data)
+            run(directory, "discarded")
+
+            directory = stage("invalid-capture-identity", "before-intent")
+            intent = directory / "audio" / "capture.intent"
+            data = bytearray(intent.read_bytes())
+            data[3] ^= 0x20
+            intent.write_bytes(data)
+            check_preserved(directory, "read-only")
 
 
 if __name__ == "__main__":

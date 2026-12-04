@@ -187,10 +187,20 @@ esp_err_t esp_spiffs_info(const char *label, size_t *total, size_t *used)
 esp_err_t nvs_open(const char *space, nvs_open_mode_t mode, nvs_handle_t *handle)
 {
     assert(strcmp(space, "audio_store") == 0 && mode == NVS_READONLY);
+    if (host_fail_at("sequence-unavailable")) return ESP_FAIL;
+    if (host_fail_at("tombstoned")) {
+        *handle = 1;
+        return ESP_OK;
+    }
     return ESP_ERR_NVS_NOT_FOUND;
 }
 
-esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value) { return ESP_FAIL; }
+esp_err_t nvs_get_u32(nvs_handle_t handle, const char *key, uint32_t *value)
+{
+    assert(handle == 1 && strcmp(key, "deleted_id") == 0 && host_fail_at("tombstoned"));
+    *value = 2;
+    return ESP_OK;
+}
 esp_err_t nvs_set_u32(nvs_handle_t handle, const char *key, uint32_t value) { return ESP_FAIL; }
 esp_err_t nvs_commit(nvs_handle_t handle) { return ESP_FAIL; }
 void nvs_close(nvs_handle_t handle) { }
@@ -696,6 +706,8 @@ static void check_no_staging_files(void)
     struct stat info;
     assert(stat("/audio/commit.tmp", &info) != 0);
     assert(stat("/audio/recording.tmp", &info) != 0);
+    assert(stat("/audio/capture.tmp", &info) != 0);
+    assert(stat("/audio/capture.intent", &info) != 0);
     assert(stat("/audio/metadata.tmp", &info) != 0);
     assert(stat("/audio/color.tmp", &info) != 0);
 }
@@ -767,6 +779,24 @@ static void stage_colored_clip(void)
     finish_task();
 }
 
+static void check_read_only(unsigned count, uint32_t latest)
+{
+    const audio_store_status_t status = audio_store_status();
+    assert(status.last_error != ESP_OK);
+    check_idle(count, latest, status.last_error);
+    const uint32_t bytes = check_recording(1, 3, 1000 / FRAME_MS);
+    bool synced;
+    assert(audio_store_sync_state(1, &synced) == ESP_OK);
+    if (synced) {
+        assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
+    } else {
+        assert(audio_store_acknowledge(1, bytes) == ESP_ERR_INVALID_STATE);
+    }
+    assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+    assert(audio_store_reserve_update());
+    audio_store_release_update();
+}
+
 static void check_commit_retry(void)
 {
     stage_colored_clip();
@@ -787,6 +817,8 @@ static void check_commit_retry(void)
     assert(host_actions[HOST_COLOR_RENAME] == (retry_color ? 2 : 1));
     assert(host_actions[HOST_AUDIO_RENAME] == (retry_audio ? 2 : 1));
     assert(host_actions[HOST_MARKER_UNLINK] == (cleanup_failed || host_fail_at("fail-marker-once") ? 2 : 1));
+    assert(host_actions[HOST_INTENT_OPEN] == (host_fail_at("fail-capture-intent-once") ? 2 : 1));
+    assert(host_actions[HOST_MARKER_OPEN] == (host_fail_at("fail-marker-write-once") ? 2 : 1));
     if (cleanup_failed) {
         assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
     } else {
@@ -797,17 +829,30 @@ static void check_commit_retry(void)
 
 static void check_commit_recovery(const char *scenario)
 {
-    if (strcmp(scenario, "seed") == 0) {
+    if (strcmp(scenario, "seed") == 0 || strcmp(scenario, "seed-acknowledged") == 0) {
         assert(audio_store_record(1, 3) == ESP_OK);
         finish_task();
         check_idle(1, 1, ESP_OK);
+        if (strcmp(scenario, "seed-acknowledged") == 0) {
+            assert(audio_store_acknowledge(1, check_recording(1, 3, 1000 / FRAME_MS)) == ESP_OK);
+        }
     } else if (strcmp(scenario, "stage") == 0) {
         stage_colored_clip();
         // Crash injections exit before here. A returned I/O error keeps the pending recording for a later boot.
-        assert(host_fail_at("fail-color"));
+        assert(host_fail_at("fail-color") || host_fail_at("fail-marker-write"));
+        check_read_only(1, 1);
+        assert(host_actions[HOST_AUDIO_RENAME] == 0);
+        if (host_fail_at("fail-marker-write")) {
+            assert(host_actions[HOST_MARKER_OPEN] == 2 && host_actions[HOST_COLOR_RENAME] == 0);
+        } else {
+            assert(host_actions[HOST_MARKER_OPEN] == 1 && host_actions[HOST_COLOR_RENAME] == 2);
+        }
+    } else if (strcmp(scenario, "no-capture") == 0) {
+        stage_colored_clip();
         check_idle(1, 1, ESP_MUXER_ERR_WRITE_DATA);
-        assert(host_actions[HOST_COLOR_RENAME] == 2 && host_actions[HOST_AUDIO_RENAME] == 0);
-        assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+        assert(host_actions[HOST_INTENT_OPEN] == 2 && host_actions[HOST_MARKER_OPEN] == 0);
+        assert(!capture_frames && !capture_open);
+        check_no_staging_files();
     } else if (strcmp(scenario, "retry") == 0) {
         check_commit_retry();
     } else if (strcmp(scenario, "recovered") == 0) {
@@ -832,13 +877,17 @@ static void check_commit_recovery(const char *scenario)
         check_color(2, NULL);
         check_no_staging_files();
         check_next_recording(3);
-    } else {
-        assert(strcmp(scenario, "unavailable") == 0);
-        const audio_store_status_t current = audio_store_status();
-        assert(!current.ready && current.last_error != ESP_OK && !current.count && !current.latest_id);
-        assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+    } else if (strcmp(scenario, "read-only") == 0 || strcmp(scenario, "read-only-collision") == 0 ||
+               strcmp(scenario, "read-only-newer") == 0) {
+        const unsigned count = strcmp(scenario, "read-only") == 0 ? 1 : 2;
+        check_read_only(count, strcmp(scenario, "read-only-newer") == 0 ? 3 : count);
         struct stat info;
-        assert(stat("/audio/commit.tmp", &info) == 0 && stat("/audio/recording.tmp", &info) == 0);
+        assert(stat("/audio/capture.tmp", &info) == 0 && stat("/audio/capture.intent", &info) == 0);
+    } else {
+        assert(strcmp(scenario, "legacy-read-only") == 0);
+        check_read_only(2, 2);
+        struct stat info;
+        assert(stat("/audio/recording.tmp", &info) == 0 && stat("/audio/commit.tmp", &info) == 0);
     }
 }
 

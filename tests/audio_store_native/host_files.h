@@ -12,7 +12,8 @@
 #include <unistd.h>
 
 enum {
-    HOST_METADATA_RENAME, HOST_COLOR_RENAME, HOST_AUDIO_RENAME, HOST_MARKER_UNLINK, HOST_ACTION_COUNT,
+    HOST_METADATA_RENAME, HOST_COLOR_RENAME, HOST_AUDIO_RENAME, HOST_MARKER_UNLINK,
+    HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_ACTION_COUNT,
 };
 extern unsigned host_actions[HOST_ACTION_COUNT];
 extern bool host_fail_receipt_rename;
@@ -38,15 +39,63 @@ static inline void host_crash_at(const char *point)
     }
 }
 
+static FILE *host_final_marker_file;
+
 static inline FILE *host_fopen(const char *path, const char *mode)
 {
-    if (*mode == 'w' && strcmp(path, "/audio/commit.tmp") == 0) {
+    const bool writing_marker = *mode == 'w' && strcmp(path, "/audio/commit.tmp") == 0;
+    if (writing_marker) {
         host_crash_at("before-intent");
+        ++host_actions[HOST_MARKER_OPEN];
+        if (host_fail_at("fail-marker-write") ||
+            (host_actions[HOST_MARKER_OPEN] == 1 && host_fail_at("fail-marker-write-once"))) {
+            errno = EIO;
+            return NULL;
+        }
+    }
+    if (*mode == 'w' && strcmp(path, "/audio/capture.intent") == 0) {
+        ++host_actions[HOST_INTENT_OPEN];
+        if (host_fail_at("fail-capture-intent") ||
+            (host_actions[HOST_INTENT_OPEN] == 1 && host_fail_at("fail-capture-intent-once"))) {
+            errno = EIO;
+            return NULL;
+        }
+    }
+    if (*mode == 'w' && strcmp(path, "/audio/capture.tmp") == 0) {
+        host_crash_at("before-capture");
     }
     if (*mode == 'w' && strcmp(path, "/audio/metadata.tmp") == 0) {
         host_crash_at("after-intent");
     }
-    return fopen(host_path(path), mode);
+    FILE *file = fopen(host_path(path), mode);
+    if (writing_marker) {
+        host_final_marker_file = file;
+    }
+    return file;
+}
+
+static inline int host_fclose(FILE *file)
+{
+    const bool final_marker = file == host_final_marker_file;
+    if (final_marker) {
+        host_final_marker_file = NULL;
+    }
+    const int result = fclose(file);
+    if (result == 0 && final_marker && host_fail_at("marker-close-error-after-write")) {
+        errno = EIO;
+        return EOF;
+    }
+    return result;
+}
+
+static inline size_t host_fwrite(const void *bytes, size_t size, size_t count, FILE *file)
+{
+    const uint8_t *page = bytes;
+    if (host_fail_at("during-capture") && size == 1 && count >= 27 && memcmp(page, "OggS", 4) == 0 && (page[5] & 4)) {
+        assert(fflush(file) == 0);
+        host_crash_at("during-capture");
+    }
+    return fwrite(bytes, size, count, file);
 }
 
 static inline int host_rename(const char *source, const char *target)
@@ -60,7 +109,7 @@ static inline int host_rename(const char *source, const char *target)
     }
     const bool is_metadata = strcmp(source, "/audio/metadata.tmp") == 0;
     const bool is_color = strcmp(source, "/audio/color.tmp") == 0;
-    const bool is_audio = strcmp(source, "/audio/recording.tmp") == 0;
+    const bool is_audio = strcmp(source, "/audio/recording.tmp") == 0 || strcmp(source, "/audio/capture.tmp") == 0;
     if (is_metadata) {
         ++host_actions[HOST_METADATA_RENAME];
     } else if (is_color) {
@@ -125,6 +174,8 @@ static inline int host_unlink(const char *path)
 }
 
 #define fopen(path, mode) host_fopen(path, mode)
+#define fclose(file) host_fclose(file)
+#define fwrite(bytes, size, count, file) host_fwrite(bytes, size, count, file)
 #define opendir(path) opendir(host_path(path))
 #define stat(path, info) stat(host_path(path), info)
 #define unlink(path) host_unlink(path)
