@@ -5,6 +5,7 @@ import asyncio
 import re
 import struct
 import sys
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +25,7 @@ DEVICE_NAME = "Zhihu-S3"
 UUID_STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
 SERVICE_UUID = UUID_STEM + "0000"
 BLE_TIMEOUT = 8
+BLE_RECONNECT_ATTEMPTS = 3
 USB_TIMEOUT = 3
 PRESSURE_UNAVAILABLE = -32768
 U16_UNAVAILABLE = 0xFFFF
@@ -314,9 +316,50 @@ async def read_telemetry(client, characteristics):
     return values
 
 
+@asynccontextmanager
+async def reconnect_recording(original, address, scanner, create_client, bleak_error):
+    if original.is_connected:
+        try:
+            await asyncio.wait_for(original.disconnect(), BLE_TIMEOUT)
+        except (TimeoutError, asyncio.TimeoutError) as error:
+            raise CheckError("断开原录音连接超时") from error
+    if original.is_connected:
+        raise CheckError("原录音连接仍未断开")
+
+    last_error = None
+    for _ in range(BLE_RECONNECT_ATTEMPTS):
+        client = None
+        try:
+            try:
+                device = await asyncio.wait_for(
+                    scanner.find_device_by_address(address, timeout=BLE_TIMEOUT), BLE_TIMEOUT + 2,
+                )
+                if device is None or device.address.casefold() != address.casefold():
+                    raise CheckError("未发现原设备的广播")
+                client = create_client(device)
+                await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
+                service = client.services.get_service(SERVICE_UUID)
+                if service is None:
+                    raise CheckError("重连的设备未提供 S3 联调 GATT 服务")
+            except (bleak_error, OSError, TimeoutError, asyncio.TimeoutError, CheckError) as error:
+                last_error = error
+                continue
+
+            print(f"BLE  已重新连接 {DEVICE_NAME}（{address}）", flush=True)
+            yield client, service
+            return
+        finally:
+            if client is not None and client.is_connected:
+                await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
+
+    reason = str(last_error) or type(last_error).__name__
+    raise CheckError(f"尝试 {BLE_RECONNECT_ATTEMPTS} 次后仍无法重连原录音设备（{address}）。{reason}") from last_error
+
+
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
                     nose_guide_test=False, address=None, record_test=None, output=None,
-                    input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block"):
+                    input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
+                    reconnect_test=False):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -340,7 +383,10 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
         if board is None:
             name = f"{DEVICE_NAME}（{address}）" if address else DEVICE_NAME
             raise CheckError(f"未发现 {name} 广播。若网页已连接，请先断开该连接。")
-        client = BleakClient(board, timeout=BLE_TIMEOUT, winrt={"use_cached_services": False})
+        def create_client(device):
+            return BleakClient(device, timeout=BLE_TIMEOUT, winrt={"use_cached_services": False})
+
+        client = create_client(board)
         try:
             await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
             service = client.services.get_service(SERVICE_UUID)
@@ -361,9 +407,12 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                     raise CheckError(str(error)) from error
                 return
             if record_test or nose_record_test:
+                def reconnect():
+                    return reconnect_recording(client, board.address, BleakScanner, create_client, BleakError)
+
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
-                                           transfer_mode=transfer_mode,
+                                           transfer_mode=transfer_mode, reconnect=reconnect if reconnect_test else None,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
                     raise CheckError(str(error)) from error
@@ -469,6 +518,8 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--transfer", choices=("block", "window"),
                         help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
+    parser.add_argument("--reconnect-test", action="store_true",
+                        help="录音下载期间断开 BLE，重连同一设备并验收续传")
     guide_run = parser.add_mutually_exclusive_group()
     guide_run.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
                            help="持续引导每种节拍验收的完整呼吸轮数，默认 1")
@@ -500,6 +551,8 @@ def main(argv=None):
         parser.error("--ffmpeg 需要 --record-test 或 --nose-record-test")
     if args.transfer is not None and not audio_check:
         parser.error("--transfer 需要 --record-test 或 --nose-record-test")
+    if args.reconnect_test and not audio_check:
+        parser.error("--reconnect-test 需要 --record-test 或 --nose-record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
     try:
@@ -524,7 +577,7 @@ def main(argv=None):
                                   address=args.address, record_test=args.record_test, output=args.output,
                                   input_test=args.input_test, standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
-                                  transfer_mode=args.transfer or "block"))
+                                  transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True

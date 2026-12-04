@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import redirect_stderr
+from contextlib import asynccontextmanager, redirect_stderr
 import io
 from pathlib import Path
 import struct
@@ -38,8 +38,8 @@ def recording(*, end_flags=4, end_samples=48_000, pre_skip=0):
             page(1, 0, b"OpusTags" + bytes(8)) + page(2, end_flags, b"\xf8\xff\xfe", end_samples))
 
 
-def windowed_recording(frames=50):
-    vendor = b"x" * 8500
+def windowed_recording(frames=50, *, vendor_byte=b"x"):
+    vendor = vendor_byte * 8500
     tags = b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + bytes(4)
     segments, last = divmod(len(tags), 255)
     return (opus_head() + page(1, 0, tags, lacing=[255] * segments + [last]) +
@@ -52,6 +52,7 @@ class Toy:
         self.writes = []
         self.phase = 0
         self.sample_count = 48_000
+        self.block_size = 73
         self.statuses = iter(((0x71, 1, 41, 0), (0x73, 1, 41, 0), (0x71, 2, 42, 0)))
 
     def get_characteristic(self, uuid):
@@ -79,7 +80,7 @@ class Toy:
             return struct.pack("<IIB3B", self.sample_count, 48_000, 2, 1, 2, 3)
         assert request[0] == 2
         offset, = struct.unpack_from("<I", request, 5)
-        return self.content[offset:offset + 73]
+        return self.content[offset:offset + self.block_size]
 
 
 class WindowToy(Toy):
@@ -99,7 +100,7 @@ class WindowToy(Toy):
         return characteristic
 
     async def start_notify(self, characteristic, callback):
-        assert characteristic == 7 and not self.writes
+        assert characteristic == 7
         self.actions.append("subscribe")
         self.callback = callback
         if self.fault == "subscribe":
@@ -221,14 +222,40 @@ class NoseToy(WindowToy):
                 self.emit(4, self.hardware_packet(4 if self.nose_fault == "extra stop press" else 3))
 
 
+def transfer_offsets(toy, channel):
+    return [struct.unpack_from("<I", packet, 5)[0] for characteristic, packet in toy.writes
+            if characteristic == channel and packet[0] == 2]
+
+
+def recording_reconnect(first, second, output, actions):
+    second.statuses = iter(((0x71, 2, 42, 0),))
+
+    @asynccontextmanager
+    async def connect_again():
+        assert not output.exists(), "a checkpoint cannot publish a partial recording"
+        assert first.is_connected, "the reconnect context owns the link transition"
+        if "subscribe" in first.actions:
+            assert first.actions == ["subscribe", "unsubscribe"], "release the old window before disconnecting"
+        actions.append("disconnect")
+        first.is_connected = False
+        actions.append("connect")
+        try:
+            yield second, second
+        finally:
+            second.is_connected = False
+            actions.append("close")
+
+    return connect_again
+
+
 class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "new" / "capture.opus"
 
-    async def capture(self, toy, ffmpeg=None, *, transfer_mode="block"):
+    async def capture(self, toy, ffmpeg=None, *, transfer_mode="block", reconnect=None):
         messages = []
         await verify_recording(toy, toy, UUID_STEM, 1, self.output, ffmpeg=ffmpeg,
-                               transfer_mode=transfer_mode, report=messages.append)
+                               transfer_mode=transfer_mode, report=messages.append, reconnect=reconnect)
         return messages
 
     def assert_only_window_data(self, toy):
@@ -246,6 +273,71 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
             (6, struct.pack("<BI", 6, 42)),
             (6, struct.pack("<BII", 2, 42, 0)), (6, struct.pack("<BII", 2, 42, 73)),
         ])
+
+    async def test_reconnect_block_mode_checks_prefix_and_reads_suffix_on_the_new_link(self):
+        content = recording()
+        first, second = WindowToy(content), WindowToy(content)
+        actions = []
+        await self.capture(first, reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertEqual(transfer_offsets(first, 6), [0])
+        self.assertEqual(transfer_offsets(second, 6), [0, first.block_size])
+        self.assertEqual(first.actions + second.actions, [])
+        self.assertTrue(all(channel == 6 and packet[0] in (1, 2, 3, 6) for channel, packet in second.writes))
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertEqual(self.output.read_bytes(), content)
+
+    async def test_reconnect_window_mode_verifies_all_checkpoint_bytes_then_continues_at_4096(self):
+        content = windowed_recording()
+        first, second = WindowToy(content), WindowToy(content)
+        actions = []
+        await self.capture(first, transfer_mode="window",
+                           reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertEqual(transfer_offsets(first, 7), [0])
+        self.assert_only_window_data(first)
+        self.assertEqual(transfer_offsets(second, 6), list(range(0, 4096, second.block_size)))
+        self.assertEqual(transfer_offsets(second, 7), [4096, 8192])
+        self.assertEqual(second.actions, ["subscribe", "unsubscribe"])
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertEqual(self.output.read_bytes(), content)
+
+    async def test_reconnect_rejects_same_clip_id_size_and_duration_when_its_prefix_changed(self):
+        first = WindowToy(windowed_recording())
+        second = WindowToy(windowed_recording(vendor_byte=b"y"))
+        self.assertEqual(len(first.content), len(second.content))
+        verify_ogg(second.content, second.sample_count)
+        actions = []
+        with self.assertRaisesRegex(RecordingCheckError, "录音 42 的已接收内容有变化"):
+            await self.capture(first, transfer_mode="window",
+                               reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertEqual(transfer_offsets(first, 7), [0])
+        self.assertEqual(transfer_offsets(second, 6), list(range(0, 4096, second.block_size)))
+        self.assertEqual(transfer_offsets(second, 7), [])
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertFalse(self.output.exists())
+
+    async def test_reconnect_rechecks_full_ogg_crc_before_export(self):
+        content = windowed_recording()
+        content[-1] ^= 1
+        first, second = WindowToy(content), WindowToy(content)
+        actions = []
+        with self.assertRaisesRegex(RecordingCheckError, "CRC"):
+            await self.capture(first, transfer_mode="window",
+                               reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertEqual(transfer_offsets(second, 7), [4096, 8192])
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertFalse(self.output.exists())
+
+    async def test_reconnect_rejects_a_clip_that_fits_in_one_transfer_unit(self):
+        for mode, channel in (("block", 6), ("window", 7)):
+            with self.subTest(mode=mode):
+                first = WindowToy(recording())
+                first.block_size = 512
+                reconnect = Mock()
+                with self.assertRaisesRegex(RecordingCheckError, "已在首次读取中收齐"):
+                    await self.capture(first, transfer_mode=mode, reconnect=reconnect)
+                reconnect.assert_not_called()
+                self.assertEqual(transfer_offsets(first, channel), [0])
+                self.assertFalse(self.output.exists())
 
     async def test_crc_and_incomplete_end_page_never_publish_output(self):
         damaged = recording()
@@ -444,11 +536,11 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "capture.opus"
 
-    async def verify(self, toy, *, mode="block", ffmpeg=None):
+    async def verify(self, toy, *, mode="block", ffmpeg=None, reconnect=None):
         with patch.multiple("tools.check_s3_audio", NOSE_START_TIMEOUT=0.25, NOSE_REPORT_DELAY=0.2,
                             NOSE_MIN_RECORDING_TIME=0.06, NOSE_STOP_TIMEOUT=0.25):
             await verify_recording(toy, toy, UUID_STEM, None, self.output, ffmpeg=ffmpeg,
-                                   transfer_mode=mode, report=toy.report)
+                                   transfer_mode=mode, report=toy.report, reconnect=reconnect)
 
     async def test_physical_early_stop_downloads_in_either_mode_without_control_writes(self):
         for mode in ("block", "window"):
@@ -459,6 +551,20 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(toy.unsubscribed, [5, 4, 2] + ([7] if mode == "window" else []))
                 self.assertEqual(self.output.read_bytes(), toy.content)
                 self.output.unlink()
+
+    async def test_physical_nose_recording_reconnects_only_for_transfer(self):
+        content = windowed_recording()
+        first, second = NoseToy(content), WindowToy(content)
+        actions = []
+        await self.verify(first, mode="window", reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertIn("双击开始、单击提前停录", "\n".join(first.messages))
+        self.assertEqual(first.unsubscribed, [5, 4, 2, 7])
+        self.assertFalse(first.telemetry)
+        self.assertEqual(transfer_offsets(first, 7), [0])
+        self.assertEqual(transfer_offsets(second, 7), [4096, 8192])
+        self.assertTrue(all(channel in (6, 7) for channel, _ in second.writes))
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertEqual(self.output.read_bytes(), content)
 
     async def test_nose_recording_rejects_missing_physical_or_recording_evidence(self):
         for fault, message in (("mock", "需要实物外设"), ("no nose", "必须均已初始化"),
@@ -505,7 +611,8 @@ class DecoderUnitTests(unittest.TestCase):
     def test_cli_exposes_nose_mode_and_its_recording_options(self):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"
-            args = ["--nose-record-test", "--output", str(output), "--transfer", "window", "--ffmpeg", "ffmpeg.exe"]
+            args = ["--nose-record-test", "--output", str(output), "--transfer", "window", "--reconnect-test",
+                    "--ffmpeg", "ffmpeg.exe"]
             with patch("tools.check_s3.find_ffmpeg", return_value=Path("ffmpeg.exe")) as decoder, \
                  patch("tools.check_s3.check_ble") as ble:
                 self.assertEqual(main(args), 0)
@@ -514,6 +621,7 @@ class DecoderUnitTests(unittest.TestCase):
                 self.assertTrue(ble.await_args.kwargs["nose_record_test"])
                 self.assertIsNone(ble.await_args.kwargs["record_test"])
                 self.assertEqual(ble.await_args.kwargs["transfer_mode"], "window")
+                self.assertTrue(ble.await_args.kwargs["reconnect_test"])
             with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
                 for invalid in (["--nose-record-test"], args + ["--record-test", "1"], args + ["--monitor", "1"]):
                     with self.subTest(invalid=invalid), self.assertRaises(SystemExit) as error:
@@ -525,18 +633,98 @@ class DecoderUnitTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"
             arguments = ["--record-test", "1", "--output", str(output)]
-            for flags, mode in (([], "block"), (["--transfer", "block"], "block"),
-                                (["--transfer", "window"], "window")):
-                with self.subTest(mode=mode), patch("tools.check_s3.find_ffmpeg", return_value=None), \
+            for flags, mode, reconnect in (([], "block", False), (["--transfer", "block"], "block", False),
+                                           (["--transfer", "window"], "window", False),
+                                           (["--reconnect-test"], "block", True)):
+                with self.subTest(mode=mode, reconnect=reconnect), patch("tools.check_s3.find_ffmpeg", return_value=None), \
                      patch("tools.check_s3.check_ble") as ble:
                     self.assertEqual(main(arguments + flags), 0)
                     ble.assert_awaited_once()
                     self.assertEqual(ble.await_args.kwargs["transfer_mode"], mode)
+                    self.assertIs(ble.await_args.kwargs["reconnect_test"], reconnect)
         with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
             with self.assertRaises(SystemExit) as failure:
                 main(["--transfer", "window"])
             self.assertEqual(failure.exception.code, 2)
             ble.assert_not_called()
+
+    def test_reconnect_requires_an_audio_check(self):
+        with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
+            for flags in ([], ["--guide-test", "default"], ["--input-test"]):
+                with self.subTest(flags=flags), self.assertRaises(SystemExit) as failure:
+                    main(["--reconnect-test", *flags])
+                self.assertEqual(failure.exception.code, 2)
+            ble.assert_not_called()
+
+    def test_reconnect_opens_a_new_link_for_only_the_original_address(self):
+        for rediscover in (False, True):
+            with self.subTest(rediscover=rediscover):
+                events = []
+                initial_board = SimpleNamespace(name=DEVICE_NAME, address="AB:CD")
+                returned_board = SimpleNamespace(name=None, address="ab:cd")
+                other_board = SimpleNamespace(name=DEVICE_NAME, address="11:22")
+                advert = SimpleNamespace(local_name=DEVICE_NAME)
+
+                def make_link(label):
+                    service = object()
+                    client = SimpleNamespace(is_connected=False, services=SimpleNamespace(get_service=lambda _: service))
+
+                    async def connect():
+                        events.append(f"{label} connected")
+                        client.is_connected = True
+
+                    async def disconnect():
+                        self.assertTrue(client.is_connected)
+                        events.append(f"{label} disconnected")
+                        client.is_connected = False
+
+                    client.connect = AsyncMock(side_effect=connect)
+                    client.disconnect = AsyncMock(side_effect=disconnect)
+                    return client, service
+
+                first, first_service = make_link("first")
+                replacement, replacement_service = make_link("new")
+                scan_results = iter((None, other_board, returned_board if rediscover else None))
+
+                async def find_device(address, *, timeout):
+                    self.assertEqual(address, "AB:CD")
+                    self.assertFalse(first.is_connected)
+                    events.append("targeted scan")
+                    return next(scan_results)
+
+                async def verify_recording(client, service, *_args, reconnect, **_kwargs):
+                    self.assertIs(client, first)
+                    self.assertIs(service, first_service)
+                    self.assertEqual(events, ["first connected"])
+                    async with reconnect() as (new_client, new_service):
+                        self.assertIs(new_client, replacement)
+                        self.assertIs(new_service, replacement_service)
+                        self.assertTrue(new_client.is_connected)
+                        events.append("resume transfer")
+
+                bleak = ModuleType("bleak")
+                bleak.BleakClient = Mock(side_effect=(first, replacement))
+                bleak.BleakScanner = SimpleNamespace(
+                    discover=AsyncMock(return_value={initial_board.address: (initial_board, advert)}),
+                    find_device_by_address=find_device,
+                )
+                bleak_errors = ModuleType("bleak.exc")
+                bleak_errors.BleakError = type("BleakError", (Exception,), {})
+                with (patch.dict(sys.modules, {"bleak": bleak, "bleak.exc": bleak_errors}),
+                      patch("tools.check_s3.verify_recording", side_effect=verify_recording),
+                      patch("sys.stdout", io.StringIO())):
+                    if rediscover:
+                        asyncio.run(check_ble(0, record_test=1, reconnect_test=True))
+                    else:
+                        with self.assertRaisesRegex(CheckError, "尝试 3 次后仍无法重连原录音设备"):
+                            asyncio.run(check_ble(0, record_test=1, reconnect_test=True))
+
+                expected_events = ["first connected", "first disconnected"] + ["targeted scan"] * 3
+                if rediscover:
+                    expected_events += ["new connected", "resume transfer", "new disconnected"]
+                self.assertEqual(events, expected_events)
+                clients = [call.args[0] for call in bleak.BleakClient.call_args_list]
+                self.assertEqual(clients, [initial_board, returned_board] if rediscover else [initial_board])
 
     def test_ffmpeg_override_is_validated_before_bluetooth(self):
         with TemporaryDirectory() as temporary:
