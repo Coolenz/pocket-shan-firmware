@@ -19,13 +19,18 @@ with patch.object(sys, "path", [str(TOOLS), *sys.path]):
 
 
 PORT = "mock-serial"
+INFO_REQUEST = b"\nUOTA INFO\n"
+RECORD_REQUEST = b"\nUOTA RECORD\n"
+INFO_REPLY = b"UOTA INFO 1 ota_0 2097152 " + b"a" * 64 + b"\n"
+MISSING_SLOT = b"UOTA ERROR ESP_ERR_NOT_FOUND\n"
 AUDIO_HEADER = b"UOTA AUDIO 48000 480000 3\n"
 AUDIO_END = b"\x00\x00UOTA AUDIO END\n"
 
 
 class RecordingSerial:
-    def __init__(self, response):
+    def __init__(self, response, *, info_reply=INFO_REPLY):
         self.response = response
+        self.info_reply = info_reply
         self.pending = BytesIO()
         self.writes = []
         self.now = 0.0
@@ -41,7 +46,11 @@ class RecordingSerial:
 
     def write(self, data):
         self.writes.append(data)
-        self.pending = BytesIO(self.response)
+        if data == INFO_REQUEST:
+            self.pending = BytesIO(self.info_reply)
+        else:
+            assert data == RECORD_REQUEST
+            self.pending = BytesIO(self.response)
         return len(data)
 
     def monotonic(self):
@@ -58,6 +67,54 @@ class RecordingSerial:
         if not chunk:
             self.now += 0.25
         return chunk
+
+
+class RecoveringSerial(RecordingSerial):
+    def __init__(self, response, *, busy_until=0.0, drop_first_probe=False, late_reply=b"", info_reply=INFO_REPLY):
+        super().__init__(response, info_reply=info_reply)
+        self.busy_until = busy_until
+        self.drop_first_probe = drop_first_probe
+        self.late_reply = late_reply
+        self.command_times = []
+        self.queued = []
+        self.capture_times = []
+
+    def write(self, data):
+        assert data in (INFO_REQUEST, RECORD_REQUEST)
+        self.command_times.append(self.now)
+        self.writes.append(data)
+        if not (self.drop_first_probe and len(self.writes) == 1 and data == INFO_REQUEST):
+            self.queued.append(data)
+        self.dispatch()
+        return len(data)
+
+    def dispatch(self):
+        if self.now < self.busy_until or not self.queued:
+            return
+        parts = [self.pending.read()]
+        for command in self.queued:
+            if command == INFO_REQUEST:
+                parts.append(b"\x00\x83\x00" + self.info_reply)
+            else:
+                self.capture_times.append(self.now)
+                parts.extend((self.late_reply, self.response))
+        self.pending = BytesIO(b"".join(parts))
+        self.queued.clear()
+
+    def read(self, size):
+        self.dispatch()
+        if self.now < self.busy_until:
+            self.now += 0.25
+            # Old PCM may resemble a partial protocol line. It must not arm a new capture.
+            return (b"\x00\xf0\x00UOTA INFO 1 partial\n" * 20)[:size]
+        return super().read(min(size, 43))
+
+    def read_until(self, *, size):
+        self.dispatch()
+        if self.now < self.busy_until:
+            self.now += 0.25
+            return b"\x00" * size
+        return super().read_until(size=size)
 
 
 def pcm_frames(pcm, width, samples_per_block):
@@ -90,7 +147,7 @@ class UsbRecordTest(unittest.TestCase):
         ):
             usb_record.main()
         open_port.assert_called_once_with(PORT)
-        self.assertEqual(connection.writes, [b"\nUOTA RECORD\n"])
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
 
     def test_writes_exact_48_khz_24_bit_wav(self):
         levels = list(range(-12, 13)) + list(range(11, -12, -1))
@@ -127,7 +184,7 @@ class UsbRecordTest(unittest.TestCase):
             result = usb_record.record_wav("COM9")
         pin.assert_called_once_with("COM9")
         open_selected.assert_called_once_with(locator)
-        self.assertEqual(connection.writes, [b"\nUOTA RECORD\n"])
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
         with wave.open(BytesIO(result), "rb") as audio:
             self.assertEqual(audio.getparams()[:5], (1, 3, 48000, 480000, "NONE"))
             self.assertEqual(audio.readframes(480000), pcm)
@@ -140,6 +197,57 @@ class UsbRecordTest(unittest.TestCase):
             with self.assertRaisesRegex(usb_ota.OtaError, "USB 设备序列号"):
                 usb_record.record_wav("COM9")
         open_selected.assert_not_called()
+
+    def capture(self, connection):
+        with patch.object(usb_record, "time", connection), patch.object(usb_ota, "time", connection):
+            return usb_record.capture(connection)
+
+    def test_retries_while_previous_capture_is_streaming_without_queuing_a_new_capture(self):
+        pcm = b"\x12\x00\x80" * 480_000
+        connection = RecoveringSerial(AUDIO_HEADER + pcm_frames(pcm, 3, 960) + AUDIO_END, busy_until=8)
+        self.assertEqual(self.capture(connection), (48_000, 3, pcm))
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
+        self.assertEqual(connection.command_times, [0, 8])
+        self.assertEqual(connection.capture_times, [8])
+        self.assertFalse(connection.queued)
+
+    def test_capture_retries_a_swallowed_probe_and_ignores_delayed_diagnostics(self):
+        pcm = b"\x00\x80" * 80_000
+        response = b"UOTA AUDIO 8000 80000\n" + pcm_frames(pcm, 2, 960) + AUDIO_END
+        connection = RecoveringSerial(response, drop_first_probe=True, late_reply=INFO_REPLY + MISSING_SLOT)
+        self.assertEqual(self.capture(connection), (8000, 2, pcm))
+        self.assertEqual(connection.writes, [INFO_REQUEST, INFO_REQUEST, RECORD_REQUEST])
+        self.assertEqual(connection.command_times, [0, 12, 12])
+        self.assertEqual(connection.capture_times, [12])
+
+    def test_recording_remains_available_without_an_ota_backup_slot(self):
+        pcm = b"\xaa\xbb\xcc" * 480_000
+        connection = RecordingSerial(AUDIO_HEADER + pcm_frames(pcm, 3, 960) + AUDIO_END, info_reply=MISSING_SLOT)
+        self.assertEqual(self.capture(connection), (48_000, 3, pcm))
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
+
+    def test_no_record_command_is_queued_when_the_device_never_becomes_ready(self):
+        connection = RecoveringSerial(b"", busy_until=25)
+        with self.assertRaisesRegex(TimeoutError, "USB 串口未就绪"):
+            self.capture(connection)
+        self.assertEqual(connection.now, 16)
+        self.assertEqual(connection.writes, [INFO_REQUEST, INFO_REQUEST])
+        connection.now = 25
+        connection.dispatch()
+        self.assertFalse(connection.capture_times)
+
+    def test_recovery_boot_is_reported_before_sending_the_record_command(self):
+        connection = RecordingSerial(b"", info_reply=INFO_REPLY.rstrip() + b" RECOVERY_APP\n")
+        with self.assertRaisesRegex(usb_ota.OtaError, "当前不支持 USB 原声录音"):
+            self.capture(connection)
+        self.assertEqual(connection.writes, [INFO_REQUEST])
+
+    def test_a_late_probe_reply_without_an_audio_header_never_retries_recording(self):
+        connection = RecoveringSerial(b"", late_reply=INFO_REPLY)
+        with self.assertRaises(TimeoutError):
+            self.capture(connection)
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
+        self.assertEqual(connection.capture_times, [0])
 
     def test_does_not_save_incomplete_recording(self):
         responses = {

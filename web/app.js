@@ -243,6 +243,30 @@ function recordObservation(current, write) {
   });
 }
 
+async function retryBreathSetup(link, active, operation) {
+  const signal = link.controller.signal;
+  for (const delay of [0, 200, 500, 1000]) {
+    if (!active()) return;
+    if (delay) {
+      await new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          resolve();
+        };
+        const timer = setTimeout(finish, delay);
+        signal.addEventListener('abort', finish, { once: true });
+      });
+      if (!active()) return;
+    }
+    try {
+      return await operation();
+    } catch (error) {
+      if (error.name === 'NotFoundError') return;
+    }
+  }
+}
+
 async function observeBreaths(current, primary, link) {
   const deviceId = current.device.id;
   const active = () => session === current && linkActive(link) && current.device.gatt.connected && !mockAvailable;
@@ -263,10 +287,11 @@ async function observeBreaths(current, primary, link) {
     }
   };
   const reader = observationHistory.createBreathObservationReader(record);
-  const get = (number) => enqueueGatt(() => optionalCharacteristic(primary, number), link).catch(() => undefined);
+  const get = (number) => retryBreathSetup(link, active,
+    () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
 
   const live = await get('a');
-  if (live && active()) await observeGatt(link, live, reader.notify).catch(() => {});
+  if (live && active()) await retryBreathSetup(link, active, () => observeGatt(link, live, reader.notify));
   if (!active()) return;
 
   const replay = await get('b');
