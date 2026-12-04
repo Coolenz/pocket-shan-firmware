@@ -1,6 +1,7 @@
 """Record and verify a new board Opus file, optionally across a BLE reconnection."""
 
 import asyncio
+from hashlib import sha256
 import io
 from pathlib import Path
 from secrets import randbits
@@ -30,6 +31,8 @@ STATUS_USB_CAPTURE = 0x80
 STATE_RECORDING = 0x20
 WINDOW_BYTES = 4096
 WINDOW_HEADER_BYTES = 4
+FINGERPRINT_HEADER = struct.Struct("<BII")
+FINGERPRINT_BYTES = FINGERPRINT_HEADER.size + 32
 NOSE_START_TIMEOUT = 20
 NOSE_MIN_RECORDING_TIME = 2
 NOSE_STOP_TIMEOUT = 10
@@ -446,6 +449,23 @@ class RecordingTransfer:
             raise RecordingCheckError("缺少有效录音时长信息")
         return bytes(metadata)
 
+    async def read_fingerprint(self, clip_id, size):
+        try:
+            data = await self.exchange(struct.pack("<BI", 7, clip_id))
+        except Exception as error:
+            # Older firmware may reject the GATT request instead of returning an empty result.
+            raise RecordingCheckError(f"读取录音 {clip_id} 的 SHA-256 指纹失败，旧版固件可能不支持该查询。{error}") from error
+        if not data:
+            raise RecordingCheckError(f"设备未提供录音 {clip_id} 的 SHA-256 指纹。旧版固件可能不支持，或该段指纹未保存。")
+        if len(data) != FINGERPRINT_BYTES:
+            raise RecordingCheckError(f"录音 {clip_id} 的 SHA-256 指纹响应长度异常（预期 {FINGERPRINT_BYTES} 字节）")
+        version, returned_id, returned_size = FINGERPRINT_HEADER.unpack_from(data)
+        if version != 1:
+            raise RecordingCheckError(f"录音 {clip_id} 的 SHA-256 指纹版本无效（预期 v1）")
+        if returned_id != clip_id or returned_size != size:
+            raise RecordingCheckError(f"录音 {clip_id} 的 SHA-256 指纹对应的编号或大小与目录不符")
+        return bytes(data[FINGERPRINT_HEADER.size:])
+
 
 async def read_audio(read_chunk, clip_id, size, *, offset=0, until=None):
     end = size if until is None else until
@@ -458,7 +478,7 @@ async def read_audio(read_chunk, clip_id, size, *, offset=0, until=None):
     return content
 
 
-async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, metadata, content, *, report):
+async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, metadata, content, *, fingerprint, report):
     offset = len(content)
     report(f"已接收 {offset:,} 字节，断开蓝牙后重连同一设备。")
     async with reconnect() as (client, service):
@@ -469,10 +489,14 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
         listed_size = await find_clip_size(source.exchange, count, clip_id)
         if listed_size != size or await source.read_metadata(clip_id, flags) != metadata:
             raise RecordingCheckError(f"重连后录音 {clip_id} 的大小或元数据有变化")
-        # The board returns no digest. Compare the entire retained prefix before appending.
-        if await read_audio(source.read_block, clip_id, size, until=offset) != content:
+        verified_identity = "和已接收内容"
+        if fingerprint is not None:
+            if await source.read_fingerprint(clip_id, size) != fingerprint:
+                raise RecordingCheckError(f"重连后录音 {clip_id} 的 SHA-256 指纹有变化")
+            verified_identity = "和 SHA-256 指纹"
+        elif await read_audio(source.read_block, clip_id, size, until=offset) != content:
             raise RecordingCheckError(f"重连后录音 {clip_id} 的已接收内容有变化")
-        report(f"已核对录音 {clip_id} 的目录、元数据和已接收内容，从字节偏移 {offset:,} 继续下载。")
+        report(f"已核对录音 {clip_id} 的目录、元数据{verified_identity}，从字节偏移 {offset:,} 继续下载。")
         try:
             if source.windows is not None:
                 await source.windows.subscribe()
@@ -483,7 +507,7 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
 
 
 async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, transfer_mode="block",
-                           report=print, reconnect=None):
+                           report=print, reconnect=None, require_fingerprint=False):
     if transfer_mode not in ("block", "window"):
         raise RecordingCheckError("未知的录音验收传输方式")
     state = service.get_characteristic(f"{uuid_stem}0002")
@@ -531,6 +555,7 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
                 raise RecordingCheckError(f"录音时长 {duration:.2f} 秒与单击提前停录的观测不符")
             report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
 
+        fingerprint = await source.read_fingerprint(clip_id, size) if require_fingerprint else None
         method = "0007 窗口通知" if source.windows is not None else "0006 分块读取"
         report(f"通过 BLE {method}下载录音 {clip_id}，共 {size:,} 字节。")
         if reconnect is None:
@@ -543,7 +568,10 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
         if source.windows is not None:
             await source.windows.close()
     if reconnect is not None:
-        await resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, metadata, content, report=report)
+        await resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, metadata, content,
+                               fingerprint=fingerprint, report=report)
+    if fingerprint is not None and sha256(content).digest() != fingerprint:
+        raise RecordingCheckError(f"下载录音 {clip_id} 的完整文件与设备返回的 SHA-256 指纹不符")
     verify_ogg(content, samples)
     if ffmpeg is not None:
         await asyncio.to_thread(verify_decoded_audio, ffmpeg, content, samples)
@@ -555,6 +583,8 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
     except OSError:
         output.unlink(missing_ok=True)
         raise
+    if fingerprint is not None:
+        report(f"已核对录音 {clip_id} 的完整文件 SHA-256 指纹。")
     if ffmpeg is not None:
         report(f"已核对 Ogg CRC、结束页并经 FFmpeg 解码确认 {samples:,} 个实际样本。")
     else:

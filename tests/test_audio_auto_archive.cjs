@@ -133,7 +133,8 @@ function checkpointFixture({ failAppend = false, beforeRemove } = {}) {
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
-  beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2 } = {}) {
+  beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2,
+  hashRecording } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -182,7 +183,10 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
 
   const context = createContext({
     ArrayBuffer, Blob, DataView, Uint8Array, setTimeout: timers?.set ?? setTimeout,
-    clearTimeout: timers?.clear ?? clearTimeout, el, crypto: webcrypto,
+    clearTimeout: timers?.clear ?? clearTimeout, el,
+    crypto: hashRecording
+      ? { randomUUID: webcrypto.randomUUID.bind(webcrypto), subtle: { digest: hashRecording } }
+      : webcrypto,
     characteristic: (id) => id,
     packet: (...fields) => Uint8Array.of(1, ...fields),
     async send(packet) {
@@ -1131,7 +1135,7 @@ test('a matching board digest skips audio I/O and only manual download restores 
   panel.files.set(7, original);
   await panel.connect({ clipDigest: clipDigestResponse });
   await until(() => panel.receipts.has(7), 'a following clip still downloads and receives an ACK');
-  assert.deepEqual(panel.digestQueries, [8], 'another ID with the same content has no marker');
+  assert.deepEqual(panel.digestQueries, [8, 7], 'the removed ID checks its marker and the other ID checks download integrity');
   assert.deepEqual(panel.archiveAttempts.map(({ id }) => id), [7]);
   assert.deepEqual(panel.windows.map(([id]) => id), [7, 7, 7]);
   assert.deepEqual(panel.reads, []);
@@ -1145,7 +1149,7 @@ test('a matching board digest skips audio I/O and only manual download restores 
   const download = panel.el('audio-download');
   await until(() => !download.disabled, 'the removed recording is still available for manual download');
   await download.emit('click');
-  assert.deepEqual(panel.digestQueries, [8], 'manual download does not query a digest');
+  assert.deepEqual(panel.digestQueries, [8, 7, 8], 'manual recovery queries a new expected digest for its download');
   assert.equal(panel.isMarkedRemoved('S3', 8, digest), false);
   assert.equal(panel.receipts.has(8), true);
   assert.ok(panel.windows.some(([id, offset]) => id === 8 && offset === 0));
@@ -1183,6 +1187,136 @@ test('missing, malformed, different, or unsupported board digests fall back to t
       assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), replacement);
       assert.equal(panel.isMarkedRemoved('S3', 8, removed.toString('hex')), true);
     });
+  }
+});
+
+test('valid Ogg audio with a different board digest is never offered, stored or acknowledged', async (t) => {
+  for (const automatic of [true, false]) {
+    await t.test(automatic ? 'automatic download' : 'manual download', async () => {
+      const checkpoints = checkpointFixture();
+      const archived = [];
+      const panel = makePanel({ checkpoints, autoReceive: automatic, onArchived: (clip) => archived.push(clip.id) });
+      const original = recording(0x4b);
+      const claimed = recording(0x4c);
+      const key = { deviceId: 'S3', id: 8, bytes: original.length };
+      panel.files.set(8, original);
+      await panel.connect({ clipDigest(id) {
+        assert.deepEqual(panel.windows, []);
+        assert.deepEqual(panel.reads, []);
+        return clipDigestResponse(id, claimed);
+      } });
+      const download = panel.el('audio-download');
+      if (!automatic) {
+        await until(() => !download.disabled, 'manual download is available');
+        await download.emit('click');
+      }
+      await until(() => !download.disabled && /SHA-256 摘要不一致/.test(panel.el('audio-transfer-status').textContent),
+        'the exact digest mismatch is reported');
+      assert.deepEqual(panel.digestQueries, [8]);
+      assert.deepEqual(panel.windows, [[8, 0], [8, 4096], [8, 8192]], 'a fresh download does not retry');
+      assert.equal(await checkpoints.get(key), undefined);
+      assert.equal(panel.el('audio-preview').hidden, true);
+      assert.equal(panel.el('audio-save').hidden, true);
+      assert.equal(panel.preview(), undefined);
+      assert.deepEqual(panel.archiveAttempts, []);
+      assert.deepEqual(panel.writes, []);
+      assert.deepEqual(panel.memoSelections, []);
+      assert.deepEqual(archived, []);
+    });
+  }
+});
+
+test('a digest mismatch on a valid resumed recording starts at zero once', async (t) => {
+  function withDifferentMiddlePage(marker) {
+    const head = Buffer.alloc(19);
+    head.write('OpusHead');
+    return Buffer.concat([
+      oggPage(head, 0, 2),
+      oggPage(Buffer.from('OpusTags'), 1, 0),
+      oggPage(Buffer.alloc(1000, 0x40), 2, 0),
+      oggPage(Buffer.alloc(1800, marker), 3, 0),
+      oggPage(Buffer.alloc(8000, 0x41), 4, 4),
+    ]);
+  }
+  const original = withDifferentMiddlePage(0x4d);
+  const replacement = withDifferentMiddlePage(0x4e);
+  assert.deepEqual(original.subarray(0, 512), replacement.subarray(0, 512));
+  assert.deepEqual(original.subarray(3584, 4096), replacement.subarray(3584, 4096));
+  assert.deepEqual(Buffer.concat([original.subarray(0, 4096), replacement.subarray(4096)]), original,
+    'the old leading window and the device tail assemble a valid but different Ogg file');
+  const key = { deviceId: 'S3', id: 8, bytes: original.length };
+  for (const corrected of [true, false]) {
+    await t.test(corrected ? 'full retry verifies' : 'full retry still fails', async () => {
+      const checkpoints = checkpointFixture();
+      await checkpoints.append(key, 'old-page', 0, original.subarray(0, 4096));
+      const panel = makePanel({ checkpoints });
+      panel.files.set(8, corrected ? replacement : original);
+      await panel.connect({ clipDigest: (id) => clipDigestResponse(id, replacement) });
+      if (corrected) {
+        await until(() => panel.receipts.has(8), 'the correct full reread is saved');
+        assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), replacement);
+        assert.equal(panel.archive[0].digest, createHash('sha256').update(replacement).digest('hex'));
+      } else {
+        await until(() => /SHA-256 摘要不一致/.test(panel.el('audio-transfer-status').textContent),
+          'the repeated digest mismatch is reported');
+        assert.equal(panel.preview(), undefined);
+        assert.deepEqual(panel.archiveAttempts, []);
+        assert.deepEqual(panel.writes, []);
+      }
+      assert.deepEqual(panel.digestQueries, [8], 'one expected digest covers both attempts');
+      assert.deepEqual(panel.windows, [[8, 4096], [8, 8192], [8, 0], [8, 4096], [8, 8192]]);
+      assert.equal(await checkpoints.get(key), undefined);
+      assert.equal(checkpoints.removals[0], 'old-page');
+      assert.equal(checkpoints.removals.length, 2, 'both the old checkpoint and the retry progress are reclaimed');
+    });
+  }
+});
+
+test('a legacy board that rejects the digest query still downloads verified Ogg audio', async () => {
+  const panel = makePanel();
+  const original = recording(0x4f);
+  panel.files.set(8, original);
+  await panel.connect({ legacy: true });
+  await until(() => panel.receipts.has(8), 'the legacy fallback verifies and saves the complete audio');
+  assert.deepEqual(panel.digestQueries, [8]);
+  assert.ok(panel.reads.length);
+  assert.equal(panel.reads[0][1], 0);
+  assert.equal(panel.archive[0].digest, createHash('sha256').update(original).digest('hex'));
+  assert.deepEqual(Buffer.from(await panel.preview().arrayBuffer()), original);
+});
+
+test('a digest calculation from a disconnected recording cannot publish over the newer link', async () => {
+  const waiting = deferred();
+  const finishOld = deferred();
+  let digests = 0;
+  const panel = makePanel({ async hashRecording(name, bytes) {
+    if (++digests === 1) {
+      waiting.resolve();
+      await finishOld.promise;
+      assert.equal(name, 'SHA-256');
+      return createHash('sha256').update(bytes).digest();
+    }
+    return webcrypto.subtle.digest(name, bytes);
+  } });
+  panel.files.set(8, recording(0x50));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  await waiting.promise;
+  assert.equal(panel.preview(), undefined);
+  try {
+    panel.disconnect();
+    panel.files.delete(8);
+    panel.files.set(9, recording(0x51));
+    await panel.connect({ clipDigest: clipDigestResponse });
+    await until(() => panel.receipts.has(9), 'the newer download can finish while the old digest is blocked');
+    const preview = panel.preview();
+    finishOld.resolve();
+    await wait(0);
+    assert.equal(panel.preview(), preview);
+    assert.equal(panel.hasStatusListener(), true);
+    assert.deepEqual(panel.archiveAttempts.map(({ id }) => id), [9]);
+    assert.deepEqual(panel.writes, [['ARCHIVE START', 9], ['ARCHIVE COMMIT', 9], ['ACK', 9]]);
+  } finally {
+    finishOld.resolve();
   }
 });
 
@@ -1230,7 +1364,7 @@ test('a resumed automatic download rechecks the board digest before requesting m
   await panel.connect({ clipDigest: clipDigestResponse });
   await until(() => /可手动下载恢复/.test(panel.el('audio-transfer-status').textContent),
     'the reopened link skips the recording by its board digest');
-  assert.deepEqual(panel.digestQueries, [8]);
+  assert.deepEqual(panel.digestQueries, [8, 8]);
   assert.deepEqual(panel.windows, firstLinkWindows);
   assert.deepEqual(panel.reads, []);
   assert.deepEqual(panel.writes, []);

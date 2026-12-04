@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager, redirect_stderr
+from hashlib import sha256
 import io
 from pathlib import Path
 import struct
@@ -53,6 +54,7 @@ class Toy:
         self.phase = 0
         self.sample_count = 48_000
         self.block_size = 73
+        self.fingerprint_reply = struct.pack("<BII", 1, 42, len(content)) + sha256(content).digest()
         self.statuses = iter(((0x71, 1, 41, 0), (0x73, 1, 41, 0), (0x71, 2, 42, 0)))
 
     def get_characteristic(self, uuid):
@@ -78,6 +80,9 @@ class Toy:
         assert struct.unpack_from("<I", request, 1)[0] == 42
         if request[0] == 6:
             return struct.pack("<IIB3B", self.sample_count, 48_000, 2, 1, 2, 3)
+        if request[0] == 7:
+            assert request == struct.pack("<BI", 7, 42)
+            return self.fingerprint_reply
         assert request[0] == 2
         offset, = struct.unpack_from("<I", request, 5)
         return self.content[offset:offset + self.block_size]
@@ -168,7 +173,7 @@ class NoseToy(WindowToy):
             del self.telemetry[characteristic]
 
     async def write_gatt_char(self, characteristic, packet, *, response):
-        assert characteristic in (6, 7) and packet[0] in (1, 2, 3, 6), "no control, receipt, or delete writes"
+        assert characteristic in (6, 7) and packet[0] in (1, 2, 3, 6, 7), "no control, receipt, or delete writes"
         await super().write_gatt_char(characteristic, packet, response=response)
 
     async def read_gatt_char(self, characteristic, *, use_cached):
@@ -252,10 +257,11 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "new" / "capture.opus"
 
-    async def capture(self, toy, ffmpeg=None, *, transfer_mode="block", reconnect=None):
+    async def capture(self, toy, ffmpeg=None, *, transfer_mode="block", reconnect=None, require_fingerprint=False):
         messages = []
         await verify_recording(toy, toy, UUID_STEM, 1, self.output, ffmpeg=ffmpeg,
-                               transfer_mode=transfer_mode, report=messages.append, reconnect=reconnect)
+                               transfer_mode=transfer_mode, report=messages.append, reconnect=reconnect,
+                               require_fingerprint=require_fingerprint)
         return messages
 
     def assert_only_window_data(self, toy):
@@ -273,6 +279,66 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
             (6, struct.pack("<BI", 6, 42)),
             (6, struct.pack("<BII", 2, 42, 0)), (6, struct.pack("<BII", 2, 42, 73)),
         ])
+
+    async def test_required_fingerprint_is_checked_in_both_transfer_modes_before_download(self):
+        query = (6, struct.pack("<BI", 7, 42))
+        for mode, channel in (("block", 6), ("window", 7)):
+            with self.subTest(mode=mode):
+                toy = WindowToy(recording())
+                messages = await self.capture(toy, transfer_mode=mode, require_fingerprint=True)
+                first_read = next(i for i, (ch, packet) in enumerate(toy.writes) if ch == channel and packet[0] == 2)
+                self.assertLess(toy.writes.index(query), first_read)
+                self.assertEqual(toy.writes.count(query), 1)
+                self.assertIn("已核对录音 42 的完整文件 SHA-256 指纹。", messages)
+                self.assertEqual(self.output.read_bytes(), toy.content)
+                self.output.unlink()
+
+    async def test_required_fingerprint_rejects_missing_or_malformed_frames_before_audio_reads(self):
+        content = recording()
+        good = struct.pack("<BII", 1, 42, len(content)) + sha256(content).digest()
+        wrong_id = struct.pack("<BII", 1, 43, len(content)) + good[9:]
+        wrong_size = struct.pack("<BII", 1, 42, len(content) + 1) + good[9:]
+        for packet, message in ((b"", "旧版固件"), (good[:-1], "预期 41 字节"), (good + b"\x00", "预期 41 字节"),
+                                (b"\x02" + good[1:], "指纹版本无效"), (wrong_id, "编号或大小与目录不符"),
+                                (wrong_size, "编号或大小与目录不符")):
+            with self.subTest(message=message, reply=packet[:9]):
+                toy = WindowToy(content)
+                toy.fingerprint_reply = packet
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.capture(toy, transfer_mode="window", require_fingerprint=True)
+                self.assertEqual(transfer_offsets(toy, 6), [])
+                self.assertEqual(transfer_offsets(toy, 7), [])
+                self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+                self.assertFalse(self.output.exists())
+
+    async def test_legacy_gatt_rejection_identifies_that_the_fingerprint_cannot_be_verified(self):
+        toy = Toy(recording())
+        write = toy.write_gatt_char
+
+        async def reject_fingerprint(characteristic, packet, *, response):
+            await write(characteristic, packet, response=response)
+            if characteristic == 6 and packet[0] == 7:
+                raise OSError("Protocol Error 0x13")
+
+        with patch.object(toy, "write_gatt_char", side_effect=reject_fingerprint):
+            with self.assertRaisesRegex(RecordingCheckError, "SHA-256 指纹失败，旧版固件.*Protocol Error 0x13"):
+                await self.capture(toy, require_fingerprint=True)
+        self.assertEqual(transfer_offsets(toy, 6), [])
+        self.assertFalse(self.output.exists())
+
+    async def test_valid_ogg_with_a_different_full_digest_never_decodes_or_exports(self):
+        known = windowed_recording(vendor_byte=b"y")
+        toy = WindowToy(windowed_recording())
+        self.assertEqual(len(known), len(toy.content))
+        verify_ogg(toy.content, toy.sample_count)
+        toy.fingerprint_reply = toy.fingerprint_reply[:9] + sha256(known).digest()
+        with (patch("tools.check_s3_audio.verify_ogg", wraps=verify_ogg) as container_check,
+              patch("tools.check_s3_audio.verify_decoded_audio") as decoder):
+            with self.assertRaisesRegex(RecordingCheckError, "完整文件与设备返回的 SHA-256 指纹不符"):
+                await self.capture(toy, ffmpeg="unused", transfer_mode="window", require_fingerprint=True)
+        container_check.assert_not_called()
+        decoder.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     async def test_reconnect_block_mode_checks_prefix_and_reads_suffix_on_the_new_link(self):
         content = recording()
@@ -299,6 +365,64 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.actions, ["subscribe", "unsubscribe"])
         self.assertEqual(actions, ["disconnect", "connect", "close"])
         self.assertEqual(self.output.read_bytes(), content)
+
+    async def test_required_fingerprint_reconnect_checks_both_links_without_rereading_prefix(self):
+        for mode, channel, content in (("block", 6, recording()), ("window", 7, windowed_recording())):
+            with self.subTest(mode=mode):
+                first, second = WindowToy(content), WindowToy(content)
+                actions = []
+                messages = await self.capture(first, transfer_mode=mode, require_fingerprint=True,
+                                              reconnect=recording_reconnect(first, second, self.output, actions))
+                query = (6, struct.pack("<BI", 7, 42))
+                self.assertEqual(first.writes.count(query), 1)
+                self.assertEqual(second.writes.count(query), 1)
+                offset = first.block_size if mode == "block" else 4096
+                first_read = next(i for i, (ch, packet) in enumerate(second.writes) if ch == channel and packet[0] == 2)
+                self.assertLess(second.writes.index(query), first_read)
+                self.assertEqual(transfer_offsets(first, channel), [0])
+                self.assertEqual(transfer_offsets(second, channel), [offset] if mode == "block" else [4096, 8192])
+                if mode == "window":
+                    self.assert_only_window_data(second)
+                self.assertEqual(actions, ["disconnect", "connect", "close"])
+                self.assertTrue(any("元数据和 SHA-256 指纹" in message for message in messages))
+                self.assertEqual(self.output.read_bytes(), content)
+                self.output.unlink()
+
+    async def test_missing_or_changed_fingerprint_after_reconnect_blocks_tail_requests(self):
+        for unavailable in (False, True):
+            with self.subTest(unavailable=unavailable):
+                first = WindowToy(windowed_recording())
+                second = WindowToy(windowed_recording(vendor_byte=b"y"))
+                self.assertEqual(len(first.content), len(second.content))
+                if unavailable:
+                    second.fingerprint_reply = b""
+                actions = []
+                message = "设备未提供.*SHA-256" if unavailable else "重连后录音 42 的 SHA-256 指纹有变化"
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.capture(first, transfer_mode="window", require_fingerprint=True,
+                                       reconnect=recording_reconnect(first, second, self.output, actions))
+                self.assertIn((6, struct.pack("<BI", 7, 42)), second.writes)
+                self.assertEqual(transfer_offsets(second, 6), [])
+                self.assertEqual(transfer_offsets(second, 7), [])
+                self.assertEqual(second.actions, [])
+                self.assertEqual(actions, ["disconnect", "connect", "close"])
+                self.assertFalse(self.output.exists())
+
+    async def test_matching_fingerprints_on_each_link_do_not_replace_the_final_sha256_check(self):
+        content = windowed_recording()
+        other_tail = page(2, 4, b"\xf8\xff\xfe" * 49 + b"\xf8\xff\xfd", 48_000, [3] * 50)
+        altered = content[:content.rindex(b"OggS")] + other_tail
+        self.assertEqual(len(content), len(altered))
+        verify_ogg(altered, 48_000)
+        first, second = WindowToy(content), WindowToy(altered)
+        second.fingerprint_reply = first.fingerprint_reply
+        actions = []
+        with self.assertRaisesRegex(RecordingCheckError, "完整文件与设备返回的 SHA-256 指纹不符"):
+            await self.capture(first, transfer_mode="window", require_fingerprint=True,
+                               reconnect=recording_reconnect(first, second, self.output, actions))
+        self.assertEqual(transfer_offsets(second, 7), [4096, 8192])
+        self.assertEqual(actions, ["disconnect", "connect", "close"])
+        self.assertFalse(self.output.exists())
 
     async def test_reconnect_rejects_same_clip_id_size_and_duration_when_its_prefix_changed(self):
         first = WindowToy(windowed_recording())
@@ -536,11 +660,12 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "capture.opus"
 
-    async def verify(self, toy, *, mode="block", ffmpeg=None, reconnect=None):
+    async def verify(self, toy, *, mode="block", ffmpeg=None, reconnect=None, require_fingerprint=False):
         with patch.multiple("tools.check_s3_audio", NOSE_START_TIMEOUT=0.25, NOSE_REPORT_DELAY=0.2,
                             NOSE_MIN_RECORDING_TIME=0.06, NOSE_STOP_TIMEOUT=0.25):
             await verify_recording(toy, toy, UUID_STEM, None, self.output, ffmpeg=ffmpeg,
-                                   transfer_mode=mode, report=toy.report, reconnect=reconnect)
+                                   transfer_mode=mode, report=toy.report, reconnect=reconnect,
+                                   require_fingerprint=require_fingerprint)
 
     async def test_physical_early_stop_downloads_in_either_mode_without_control_writes(self):
         for mode in ("block", "window"):
@@ -556,12 +681,17 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         content = windowed_recording()
         first, second = NoseToy(content), WindowToy(content)
         actions = []
-        await self.verify(first, mode="window", reconnect=recording_reconnect(first, second, self.output, actions))
+        await self.verify(first, mode="window", require_fingerprint=True,
+                          reconnect=recording_reconnect(first, second, self.output, actions))
         self.assertIn("双击开始、单击提前停录", "\n".join(first.messages))
         self.assertEqual(first.unsubscribed, [5, 4, 2, 7])
         self.assertFalse(first.telemetry)
         self.assertEqual(transfer_offsets(first, 7), [0])
         self.assertEqual(transfer_offsets(second, 7), [4096, 8192])
+        self.assertEqual(transfer_offsets(second, 6), [])
+        fingerprint_query = (6, struct.pack("<BI", 7, 42))
+        self.assertIn(fingerprint_query, first.writes)
+        self.assertIn(fingerprint_query, second.writes)
         self.assertTrue(all(channel in (6, 7) for channel, _ in second.writes))
         self.assertEqual(actions, ["disconnect", "connect", "close"])
         self.assertEqual(self.output.read_bytes(), content)
@@ -602,7 +732,8 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
             await self.verify(NoseToy(recording()), mode="window", ffmpeg=ffmpeg)
         self.assertFalse(self.output.exists())
         toy = NoseToy(windowed_recording())
-        await self.verify(toy, mode="window", ffmpeg=ffmpeg)
+        await self.verify(toy, mode="window", ffmpeg=ffmpeg, require_fingerprint=True)
+        self.assertIn("SHA-256 指纹", "\n".join(toy.messages))
         self.assertIn("经 FFmpeg 解码确认 48,000 个实际样本", "\n".join(toy.messages))
         self.assertEqual(self.output.read_bytes(), toy.content)
 
@@ -612,7 +743,7 @@ class DecoderUnitTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"
             args = ["--nose-record-test", "--output", str(output), "--transfer", "window", "--reconnect-test",
-                    "--ffmpeg", "ffmpeg.exe"]
+                    "--ffmpeg", "ffmpeg.exe", "--require-fingerprint"]
             with patch("tools.check_s3.find_ffmpeg", return_value=Path("ffmpeg.exe")) as decoder, \
                  patch("tools.check_s3.check_ble") as ble:
                 self.assertEqual(main(args), 0)
@@ -622,6 +753,7 @@ class DecoderUnitTests(unittest.TestCase):
                 self.assertIsNone(ble.await_args.kwargs["record_test"])
                 self.assertEqual(ble.await_args.kwargs["transfer_mode"], "window")
                 self.assertTrue(ble.await_args.kwargs["reconnect_test"])
+                self.assertTrue(ble.await_args.kwargs["require_fingerprint"])
             with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
                 for invalid in (["--nose-record-test"], args + ["--record-test", "1"], args + ["--monitor", "1"]):
                     with self.subTest(invalid=invalid), self.assertRaises(SystemExit) as error:
@@ -633,27 +765,31 @@ class DecoderUnitTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"
             arguments = ["--record-test", "1", "--output", str(output)]
-            for flags, mode, reconnect in (([], "block", False), (["--transfer", "block"], "block", False),
-                                           (["--transfer", "window"], "window", False),
-                                           (["--reconnect-test"], "block", True)):
+            for flags, mode, reconnect, fingerprint in (([], "block", False, False),
+                                                        (["--transfer", "block"], "block", False, False),
+                                                        (["--transfer", "window"], "window", False, False),
+                                                        (["--reconnect-test"], "block", True, False),
+                                                        (["--require-fingerprint"], "block", False, True)):
                 with self.subTest(mode=mode, reconnect=reconnect), patch("tools.check_s3.find_ffmpeg", return_value=None), \
                      patch("tools.check_s3.check_ble") as ble:
                     self.assertEqual(main(arguments + flags), 0)
                     ble.assert_awaited_once()
                     self.assertEqual(ble.await_args.kwargs["transfer_mode"], mode)
                     self.assertIs(ble.await_args.kwargs["reconnect_test"], reconnect)
+                    self.assertIs(ble.await_args.kwargs["require_fingerprint"], fingerprint)
         with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
             with self.assertRaises(SystemExit) as failure:
                 main(["--transfer", "window"])
             self.assertEqual(failure.exception.code, 2)
             ble.assert_not_called()
 
-    def test_reconnect_requires_an_audio_check(self):
+    def test_reconnect_and_required_fingerprint_each_require_an_audio_check(self):
         with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
-            for flags in ([], ["--guide-test", "default"], ["--input-test"]):
-                with self.subTest(flags=flags), self.assertRaises(SystemExit) as failure:
-                    main(["--reconnect-test", *flags])
-                self.assertEqual(failure.exception.code, 2)
+            for option in ("--reconnect-test", "--require-fingerprint"):
+                for flags in ([], ["--guide-test", "default"], ["--input-test"]):
+                    with self.subTest(option=option, flags=flags), self.assertRaises(SystemExit) as failure:
+                        main([option, *flags])
+                    self.assertEqual(failure.exception.code, 2)
             ble.assert_not_called()
 
     def test_reconnect_opens_a_new_link_for_only_the_original_address(self):

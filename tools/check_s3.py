@@ -359,7 +359,7 @@ async def reconnect_recording(original, address, scanner, create_client, bleak_e
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
                     nose_guide_test=False, address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
-                    reconnect_test=False):
+                    reconnect_test=False, require_fingerprint=False):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -413,6 +413,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
                                            transfer_mode=transfer_mode, reconnect=reconnect if reconnect_test else None,
+                                           require_fingerprint=require_fingerprint,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
                     raise CheckError(str(error)) from error
@@ -520,6 +521,8 @@ def main(argv=None):
                         help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
     parser.add_argument("--reconnect-test", action="store_true",
                         help="录音下载期间断开 BLE，重连同一设备并验收续传")
+    parser.add_argument("--require-fingerprint", action="store_true",
+                        help="验收设备返回的录音 SHA-256，并与完整下载文件核对")
     guide_run = parser.add_mutually_exclusive_group()
     guide_run.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
                            help="持续引导每种节拍验收的完整呼吸轮数，默认 1")
@@ -553,6 +556,8 @@ def main(argv=None):
         parser.error("--transfer 需要 --record-test 或 --nose-record-test")
     if args.reconnect_test and not audio_check:
         parser.error("--reconnect-test 需要 --record-test 或 --nose-record-test")
+    if args.require_fingerprint and not audio_check:
+        parser.error("--require-fingerprint 需要 --record-test 或 --nose-record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
     try:
@@ -577,7 +582,8 @@ def main(argv=None):
                                   address=args.address, record_test=args.record_test, output=args.output,
                                   input_test=args.input_test, standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
-                                  transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test))
+                                  transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test,
+                                  require_fingerprint=args.require_fingerprint))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True

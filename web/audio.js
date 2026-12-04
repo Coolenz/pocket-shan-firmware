@@ -345,6 +345,11 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   }
 
+  function checkDownload(current, active, attempt) {
+    check(current);
+    if (downloadState !== active || active.attempt !== attempt) throw new Error('当前录音下载已切换');
+  }
+
   function isCurrentSetup(attempt) {
     return setup === attempt && isSession(attempt.session, attempt.link);
   }
@@ -511,6 +516,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         return digestHex(new Uint8Array(data.buffer, data.byteOffset + 9, 32));
       }
     } catch { /* Older firmware may reject the request. Verify the complete recording instead. */ }
+    return null;
   }
 
   async function receiveMetadata(current, file) {
@@ -1101,8 +1107,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   async function restartFromZero(current, active) {
     const key = active.checkpoint?.key;
+    const attempt = active.attempt;
     await discardCheckpoint(active);
-    check(current);
+    checkDownload(current, active, attempt);
     if (key) active.checkpoint = newCheckpoint(key);
     active.received = 0;
     active.downloadLink = current.copySession;
@@ -1178,6 +1185,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.transferred.add(file.id);
     controls();
     let shouldDownload = false;
+    let expectedDigest;
     try {
       const deviceId = current.session.device.id;
       let removedDigests = [];
@@ -1186,10 +1194,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       } catch { /* The full download still checks the removal marker before saving. */ }
       check(current);
       if (removedDigests.length) {
-        const digest = await readClipDigest(current, file);
+        expectedDigest = await readClipDigest(current, file);
         check(current);
-        if (removedDigests.includes(digest)) {
-          clearLocalCopy(current, file, digest);
+        if (removedDigests.includes(expectedDigest)) {
+          clearLocalCopy(current, file, expectedDigest);
           if (matchesFile(current, file) && downloadState.automatic) {
             const active = downloadState;
             clearTransfer();
@@ -1239,7 +1247,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         current.working = false;
         if (shouldDownload) {
           clips.value = String(file.id);
-          void downloadFile(current, file, true);
+          void downloadFile(current, file, true, expectedDigest);
         } else {
           controls();
           maybeTransfer(current);
@@ -1268,9 +1276,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     if (active.attempt !== attempt) return;
     active.awaitingMetadata = false;
     if (file.metadataReady) Object.assign(active.file, { emotion: file.emotion, emotionColor: file.emotionColor });
+    const digest = active.digest;
     let entry;
     try {
-      const digest = digestHex(new Uint8Array(await crypto.subtle.digest('SHA-256', await active.blob.arrayBuffer())));
       entry = { deviceId: active.deviceId, id: file.id, bytes: file.bytes,
         name: active.name, blob: active.blob, emotion: active.file.emotion, emotionColor: active.file.emotionColor,
         savedAt: Date.now(), digest };
@@ -1278,7 +1286,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       if (saved === null) {
         // A new download can reuse this object or reopen the same durable checkpoint after reconnecting.
         if (active.attempt !== attempt || (connection && connection !== current && matchesFile(current, file))) return;
-        if (active.downloadLink !== current.copySession && isConnection(current) && downloadState === active) {
+        if (!active.expectedDigest && active.downloadLink !== current.copySession &&
+            isConnection(current) && downloadState === active) {
           return verifyRemovalMarker;
         }
         clearLocalCopy(current, file, digest);
@@ -1335,41 +1344,45 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   async function receiveAndArchive(current, file, active) {
-    const resumed = active.received > 0;
+    let resumed = active.received > 0;
+    const attempt = active.attempt;
     if (!resumed) active.downloadLink = current.copySession;
     transferStatus(resumed ? '已核对上次进度，正在继续下载…' : '正在通过蓝牙下载…');
-    await receiveRecordingBytes(current, file, active);
-    try {
-      validateOgg(active.content);
-    } catch (error) {
-      if (!resumed) {
-        await discardCheckpoint(active);
-        active.received = 0;
-        throw error;
-      }
-      await restartFromZero(current, active);
-      transferStatus('续传录音校验失败，正在从头下载…');
+    for (;;) {
       await receiveRecordingBytes(current, file, active);
+      checkDownload(current, active, attempt);
       try {
         validateOgg(active.content);
-      } catch (retryError) {
-        await discardCheckpoint(active);
-        active.received = 0;
-        throw retryError;
+        const digest = digestHex(new Uint8Array(await crypto.subtle.digest('SHA-256', active.content)));
+        checkDownload(current, active, attempt);
+        if (active.expectedDigest && digest !== active.expectedDigest) throw new Error('录音内容与设备 SHA-256 摘要不一致');
+        active.digest = digest;
+        break;
+      } catch (error) {
+        checkDownload(current, active, attempt);
+        if (!resumed) {
+          active.received = 0;
+          await discardCheckpoint(active);
+          throw error;
+        }
+        await restartFromZero(current, active);
+        resumed = false;
+        transferStatus('续传录音校验失败，正在从头下载…');
       }
     }
     await saveCheckpoint(active, true);
-    check(current);
+    checkDownload(current, active, attempt);
     active.source = current.copySession;
     previewRecording(active, active.content);
     transferStatus('录音已收齐，正在保存到本机录音库…');
     return archiveRecording(current, file, active);
   }
 
-  async function downloadFile(current, file, automatic) {
+  async function downloadFile(current, file, automatic, expectedDigest) {
     current.working = true;
     current.transferred.add(file.id);
     let active;
+    let attempt;
     try {
       selectPausedTransfer(current, file);
       if (!automatic && matchesFile(current, file)) downloadState.automatic = false;
@@ -1391,14 +1404,17 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         downloadState = { deviceId: current.session.device.id, file, received: 0, content: new Uint8Array(file.bytes), automatic };
       }
       active = downloadState;
-      active.attempt = Symbol();
+      attempt = active.attempt = Symbol();
       current.downloading = active;
       controls();
       if (keepProgress) await active.checkpoint?.pending;
       else await restoreCheckpoint(active);
-      check(current);
+      checkDownload(current, active, attempt);
       await refreshMetadata(current, file);
-      check(current);
+      checkDownload(current, active, attempt);
+      if (expectedDigest === undefined) expectedDigest = await readClipDigest(current, file);
+      checkDownload(current, active, attempt);
+      active.expectedDigest = expectedDigest;
       progress.max = file.bytes;
       progress.value = active.received;
       progress.hidden = false;
@@ -1418,7 +1434,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         await receiveAndArchive(current, file, active);
       }
     } catch (error) {
-      if (active && active.received < file.bytes) await saveCheckpoint(active, true);
+      if (active && active.attempt === attempt && active.received < file.bytes) await saveCheckpoint(active, true);
       if (connection === current) {
         if (canResume(current, file)) {
           pauseTransfer(current, downloadState);
