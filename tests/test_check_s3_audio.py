@@ -38,12 +38,12 @@ def recording(*, end_flags=4, end_samples=48_000, pre_skip=0):
             page(1, 0, b"OpusTags" + bytes(8)) + page(2, end_flags, b"\xf8\xff\xfe", end_samples))
 
 
-def windowed_recording():
+def windowed_recording(frames=50):
     vendor = b"x" * 8500
     tags = b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + bytes(4)
     segments, last = divmod(len(tags), 255)
     return (opus_head() + page(1, 0, tags, lacing=[255] * segments + [last]) +
-            page(2, 4, b"\xf8\xff\xfe" * 50, 48_000, [3] * 50))
+            page(2, 4, b"\xf8\xff\xfe" * frames, 960 * frames, [3] * frames))
 
 
 class Toy:
@@ -277,6 +277,29 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(toy.writes[-1], (6, struct.pack("<BI", 6, 42)))
         self.assertFalse(self.output.exists())
 
+    async def test_short_recording_with_capture_error_reports_the_new_saved_clip(self):
+        toy = WindowToy(windowed_recording(frames=9))
+        toy.sample_count = 9 * 960
+        toy.statuses = iter(((0x71, 1, 41, 0x107), (0x73, 1, 41, 0), (0x71, 2, 42, 0x107)))
+        verify_ogg(toy.content, toy.sample_count)
+        with self.assertRaisesRegex(RecordingCheckError, "0x107.*录音编号 42.*上位机导出"):
+            await self.capture(toy, transfer_mode="window")
+        self.assertEqual(toy.writes, [(1, b"\x01\x09\x01\x00")])
+        self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+        self.assertFalse(self.output.exists())
+
+    async def test_complete_decodable_recording_still_fails_on_terminal_device_error(self):
+        ffmpeg = await asyncio.to_thread(find_ffmpeg)
+        if ffmpeg is None:
+            self.skipTest("FFmpeg needs to be on PATH for an actual decode")
+        toy = Toy(windowed_recording())
+        toy.statuses = iter(((0x71, 1, 41, 0), (0x73, 1, 41, 0), (0x71, 2, 42, 0x108)))
+        await asyncio.to_thread(verify_decoded_audio, ffmpeg, toy.content, 48_000)
+        with self.assertRaisesRegex(RecordingCheckError, "0x108.*录音编号 42.*上位机导出"):
+            await self.capture(toy, ffmpeg)
+        self.assertEqual(toy.writes, [(1, b"\x01\x09\x01\x00")])
+        self.assertFalse(self.output.exists())
+
     async def test_ffmpeg_rejects_short_or_undecodable_streams_that_claim_one_second(self):
         ffmpeg = await asyncio.to_thread(find_ffmpeg)
         if ffmpeg is None:
@@ -442,7 +465,7 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
                                ("USB busy", "原声录音占用"), ("guide", "进入了引导"),
                                ("missing presses", "未观察到双击"), ("web start", "未观察到双击"),
                                ("premature", "在提示停录前"), ("extra stop press", "只按一次"),
-                               ("web stop", "未观察到.*停录"), ("capture fault", "报告错误")):
+                               ("web stop", "未观察到.*停录"), ("capture fault", "0x107.*录音编号 42")):
             with self.subTest(fault=fault):
                 toy = NoseToy(recording(), fault)
                 with self.assertRaisesRegex(RecordingCheckError, message):

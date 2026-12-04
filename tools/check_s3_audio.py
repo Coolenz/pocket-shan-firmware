@@ -144,6 +144,10 @@ def audio_status(data):
     return flags, count, latest_id, error
 
 
+def saved_recording_error(clip_id, error):
+    return RecordingCheckError(f"设备报告录音错误 0x{error:x}。板上已保留录音编号 {clip_id}，可通过上位机导出。")
+
+
 async def wait_for_clip(read_status, latest_id, previous_error, seconds):
     loop = asyncio.get_running_loop()
     started_at = loop.time()
@@ -155,6 +159,8 @@ async def wait_for_clip(read_status, latest_id, previous_error, seconds):
         if flags & STATUS_BUSY:
             captured = True
         elif new_id > latest_id:
+            if error:
+                raise saved_recording_error(new_id, error)
             return count, new_id, flags
         elif captured or (error and error != previous_error) or loop.time() - started_at >= 4:
             detail = f"（错误 0x{error:x}）" if error else ""
@@ -313,6 +319,8 @@ class NoseRecorder:
             if self.presses > 3 or (self.press_at is not None and self.press_at < stop_prompt_at):
                 raise RecordingCheckError("停止录音应在提示后只按一次鼻键")
             if error:
+                if clip_id > self.clip_id and not flags & STATUS_BUSY:
+                    raise saved_recording_error(clip_id, error)
                 raise RecordingCheckError(f"板载录音报告错误 0x{error:x}")
             if self.saved_at is not None and self.press_at is None:
                 if self.loop.time() - self.saved_at > NOSE_REPORT_DELAY:
