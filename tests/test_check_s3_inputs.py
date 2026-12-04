@@ -43,8 +43,9 @@ class FakeService:
 class FakeLink:
     is_connected = True
 
-    def __init__(self, fault=None):
+    def __init__(self, fault=None, idle_levels=inputs.AIRFLOW_RAW):
         self.fault = fault
+        self.idle_levels = idle_levels
         self.callbacks = {}
         self.stopped = []
         self.reports = []
@@ -63,7 +64,8 @@ class FakeLink:
         if characteristic == inputs.STATE:
             return state(flags=inputs.MOCK_PROFILE if self.fault == 'mock' else 0)
         if characteristic == inputs.HARDWARE:
-            return hardware(flags=0x05 if self.fault == 'missing_gpio' else inputs.READY_INPUTS)
+            ready = 0x05 if self.fault == 'missing_gpio' else inputs.READY_INPUTS
+            return hardware(flags=ready | self.idle_levels)
         if characteristic == inputs.BREATH:
             return breath(4, 1, 0xffff)
         assert characteristic == inputs.PERIPHERALS
@@ -86,13 +88,16 @@ class FakeLink:
             self.emit(inputs.STATE, state(inputs.EXHALE, 1))
         elif message.startswith('现在朝气流传感器'):
             if self.fault != 'no_gpio_activity':
-                self.emit(inputs.HARDWARE, hardware(inputs.READY_INPUTS | inputs.AIRFLOW_ACTIVE,
+                raw = self.idle_levels ^ inputs.AIRFLOW_RAW
+                self.emit(inputs.HARDWARE, hardware(inputs.READY_INPUTS | inputs.AIRFLOW_ACTIVE | raw,
                                                    samples=20, nonzero=START_NONZERO, presses=0, edges=0))
             self.emit(inputs.BREATH, breath(2, int(self.fault != 'invalid_breath'), 1,
                                            peak=55 if self.fault == 'pressure' else inputs.PRESSURE_UNAVAILABLE))
         elif message.startswith('再按一次鼻键'):
-            self.emit(inputs.HARDWARE, hardware(samples=0x80, nonzero=START_NONZERO if self.fault == 'silent_mic' else 0x55,
-                                               presses=1, edges=1))
+            idle = self.idle_levels ^ inputs.NOSE_RAW if self.fault == 'unstable_idle' else self.idle_levels
+            nonzero = START_NONZERO if self.fault == 'silent_mic' else 0x55
+            self.emit(inputs.HARDWARE, hardware(inputs.READY_INPUTS | idle, samples=0x80,
+                                               nonzero=nonzero, presses=1, edges=1))
             self.emit(inputs.STATE, state(count=2))
 
 
@@ -109,6 +114,17 @@ class InputCheckTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(client.reports[-1].startswith('接线验收通过'))
                 self.assertIn('144 个样本，其中 93 个非零', client.reports[-1])
                 self.assertEqual(client.stopped, [inputs.BREATH, inputs.HARDWARE, inputs.STATE])
+
+    async def test_reports_raw_idle_levels_only_when_start_and_end_match(self):
+        for levels, expected in ((inputs.AIRFLOW_RAW, 'GPIO13=0，GPIO9=1'),
+                                 (inputs.NOSE_RAW, 'GPIO13=1，GPIO9=0')):
+            with self.subTest(levels=levels):
+                client = FakeLink(idle_levels=levels)
+                await self.verify(client)
+                self.assertIn(expected, client.reports[-2])
+        unstable = FakeLink('unstable_idle')
+        await self.verify(unstable)
+        self.assertIn('起止静止电平不一致', unstable.reports[-2])
 
     async def test_rejects_unverified_hardware_and_busy_steps(self):
         cases = (

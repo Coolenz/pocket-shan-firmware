@@ -15,7 +15,10 @@ READY_INPUTS = 0x0d
 MOCK_PROFILE = 0x04
 BUSY_FLAGS = 0x38
 NOSE_DOWN = 0x80
+NOSE_RAW = 0x40
 AIRFLOW_ACTIVE = 0x20
+AIRFLOW_RAW = 0x10
+RAW_INPUT_LEVELS = NOSE_RAW | AIRFLOW_RAW
 
 
 class InputCheckError(Exception):
@@ -220,6 +223,13 @@ async def verify_inputs(client, service, uuid_stem, *, report):
         nonzero = change(observer.hardware.nonzero, baseline.nonzero, 32)
         if not 0 < nonzero <= samples:
             raise InputCheckError("未观察到 INMP441 非零采样增长，请核对 SD、WS、SCK 和 L/R 接线")
+        idle_levels = baseline.flags & RAW_INPUT_LEVELS
+        if idle_levels == (observer.hardware.flags & RAW_INPUT_LEVELS):
+            nose = int(bool(idle_levels & NOSE_RAW))
+            airflow = int(bool(idle_levels & AIRFLOW_RAW))
+            report(f"起止静止电平一致。GPIO13={nose}，GPIO9={airflow}。")
+        else:
+            report("起止静止电平不一致，请保持鼻键松开和气流静止后重测极性。")
         report(f"接线验收通过。GPIO13 启停 2 次，GPIO9 静止无效且吹气有效，"
                f"INMP441 新增 {samples:,} 个样本，其中 {nonzero:,} 个非零，区间峰值 {observer.peak}。")
     except (InputCheckError, asyncio.CancelledError):
