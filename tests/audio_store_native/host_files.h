@@ -13,10 +13,11 @@
 
 enum {
     HOST_METADATA_RENAME, HOST_COLOR_RENAME, HOST_AUDIO_RENAME, HOST_MARKER_UNLINK,
-    HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_ACTION_COUNT,
+    HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_CATALOG_READ_ERRORS, HOST_ACTION_COUNT,
 };
 extern unsigned host_actions[HOST_ACTION_COUNT];
 extern bool host_fail_receipt_rename;
+extern bool host_fail_catalog_list;
 void host_probe_clip_mutation(const char *path);
 
 // Mount the real audio store inside the test process's temporary working directory.
@@ -29,6 +30,19 @@ static inline int host_fail_at(const char *point)
 {
     const char *configured = getenv("TOY_TEST_AUDIO_FAULT");
     return configured && strcmp(configured, point) == 0;
+}
+
+static inline struct dirent *host_readdir(DIR *dir)
+{
+    struct dirent *entry = readdir(dir);
+    if (entry && strcmp(entry->d_name, "00000002.opus") == 0 &&
+        (host_fail_catalog_list || host_fail_at("catalog-eio") ||
+         (host_fail_at("catalog-eio-once") && !host_actions[HOST_CATALOG_READ_ERRORS]))) {
+        ++host_actions[HOST_CATALOG_READ_ERRORS];
+        errno = EIO;
+        return NULL;
+    }
+    return entry;
 }
 
 static inline void host_crash_at(const char *point)
@@ -240,6 +254,7 @@ static inline int host_unlink(const char *path)
 #define fseek(file, offset, origin) host_fseek(file, offset, origin)
 #define fwrite(bytes, size, count, file) host_fwrite(bytes, size, count, file)
 #define opendir(path) opendir(host_path(path))
+#define readdir(dir) host_readdir(dir)
 #define stat(path, info) stat(host_path(path), info)
 #define unlink(path) host_unlink(path)
 #define rename(source, target) host_rename(source, target)

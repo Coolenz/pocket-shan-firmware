@@ -41,6 +41,7 @@ static esp_err_t capture_begin_error, capture_end_error;
 static esp_audio_err_t encoder_open_error;
 unsigned host_actions[HOST_ACTION_COUNT];
 bool host_fail_receipt_rename;
+bool host_fail_catalog_list;
 static const char *mutation_probe_path;
 static unsigned mutation_probes;
 
@@ -755,6 +756,48 @@ static void check_next_recording(uint32_t id)
     check_no_staging_files();
 }
 
+static void check_catalog_clips(void)
+{
+    check_recording(1, 3, LONG_FRAMES);
+    check_recording(2, 1, SHORT_FRAMES);
+    check_receipt(1, true);
+    check_receipt(2, false);
+    check_color(2, recording_color);
+}
+
+static void check_catalog_scan_retried(void)
+{
+    assert(host_actions[HOST_CATALOG_READ_ERRORS] == 1 && mount_calls == 1 && format_calls == 0);
+    check_idle(2, 2, ESP_OK);
+    check_catalog_clips();
+    check_next_recording(3);
+}
+
+static void check_catalog_unavailable(void)
+{
+    assert(host_actions[HOST_CATALOG_READ_ERRORS] == 2 && mount_calls == 1 && format_calls == 0);
+    const audio_store_status_t unavailable = audio_store_status();
+    assert(!unavailable.ready && unavailable.count == 0 && unavailable.latest_id == 0 && unavailable.last_error == ESP_FAIL);
+    assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+    audio_store_clip_t clips[2];
+    size_t count;
+    assert(audio_store_list(0, clips, 2, &count) == ESP_ERR_INVALID_STATE);
+    assert(audio_store_reserve_update());
+    audio_store_release_update();
+}
+
+static void check_catalog_transfer_error(void)
+{
+    check_idle(2, 2, ESP_OK);
+    audio_store_clip_t clips[2];
+    size_t count;
+    host_fail_catalog_list = true;
+    assert(audio_store_list(0, clips, 0, &count) == ESP_OK && !count && !host_actions[HOST_CATALOG_READ_ERRORS]);
+    assert(audio_store_list(0, clips, 2, &count) == ESP_FAIL && !count && host_actions[HOST_CATALOG_READ_ERRORS] == 1);
+    host_fail_catalog_list = false;
+    assert(audio_store_list(0, clips, 2, &count) == ESP_OK && count == 2);
+}
+
 static void check_capture_prefix(void)
 {
     timeout_frame = NEARLY_FULL_FRAMES + 1;
@@ -997,6 +1040,23 @@ int main(int argc, char **argv)
         check_capture_prefix();
     } else if (strcmp(argv[1], "capture-fault-at-stop") == 0) {
         check_capture_fault_at_stop();
+    } else if (strcmp(argv[1], "catalog-scan-retried") == 0) {
+        check_catalog_scan_retried();
+    } else if (strcmp(argv[1], "catalog-stage") == 0) {
+        check_idle(2, 2, ESP_OK);
+        frames_before_stop = SHORT_FRAMES;
+        assert(audio_store_record_with_color(1, 3, recording_color) == ESP_OK);
+        finish_task();
+        check_idle(2, 2, ESP_MUXER_ERR_WRITE_DATA);
+    } else if (strcmp(argv[1], "catalog-unavailable") == 0) {
+        check_catalog_unavailable();
+    } else if (strcmp(argv[1], "catalog-recovered") == 0) {
+        check_idle(3, 3, ESP_OK);
+        check_catalog_clips();
+        check_color(3, recording_color);
+        check_no_staging_files();
+    } else if (strcmp(argv[1], "catalog-transfer-error") == 0) {
+        check_catalog_transfer_error();
     } else if (strcmp(argv[1], "metadata-io") == 0) {
         check_metadata_io_retry();
     } else if (strcmp(argv[1], "metadata-truncated") == 0) {

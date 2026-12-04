@@ -104,6 +104,30 @@ class AudioStoreNativeTests(unittest.TestCase):
                 run(directory, scenario, fault=fault)
                 self.assertEqual((capture.read_bytes(), intent.read_bytes()), before)
 
+            directory = seeded_store("catalog-retry", "record")
+            audio = directory / "audio"
+            retained = {path: path.read_bytes() for path in audio.iterdir()
+                        if path.name.startswith(("00000001.", "00000002."))}
+            run(directory, "catalog-transfer-error")
+            run(directory, "catalog-scan-retried", fault="catalog-eio-once")
+            self.assertTrue((audio / "00000003.opus").is_file())
+            self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+
+            directory = seeded_store("catalog-unavailable", "record")
+            run(directory, "catalog-stage", fault="fail-marker-write")
+            audio = directory / "audio"
+            orphan = audio / "00000004.rgb"
+            orphan.write_bytes(b"unused sidecar")
+            snapshot = {path.name: path.read_bytes() for path in audio.iterdir()}
+            run(directory, "catalog-unavailable", fault="catalog-eio")
+            self.assertEqual({path.name: path.read_bytes() for path in audio.iterdir()}, snapshot)
+            run(directory, "catalog-recovered")
+            self.assertFalse(orphan.exists())
+            self.assertEqual((audio / "00000003.opus").read_bytes(), snapshot["capture.tmp"])
+            for name, data in snapshot.items():
+                if name.startswith(("00000001.", "00000002.")):
+                    self.assertEqual((audio / name).read_bytes(), data)
+
             directory = seeded_store("metadata-io")
             run(directory, "retry")
             for fault in ("rgb-open-io", "rgb-read-io", "rgb-close-io", "footer-seek-io"):

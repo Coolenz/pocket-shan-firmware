@@ -88,6 +88,11 @@ typedef struct {
     ogg_tail_t tail;
 } staged_clip_t;
 
+typedef struct {
+    uint16_t count;
+    uint32_t latest_id;
+} clip_catalog_t;
+
 static recording_request_t request;
 
 static esp_err_t recover_staged_clip(void);
@@ -95,6 +100,7 @@ static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result)
 static void discard_recording_temps(void);
 static esp_err_t remove_recovery_file(const char *path);
 static esp_err_t newest_other_clip(uint32_t skip, uint32_t *latest);
+static void remove_clip_sidecar(const char *path);
 
 static void clip_path(char path[32], uint32_t id)
 {
@@ -125,6 +131,69 @@ static uint32_t file_id(const char *name, const char *suffix)
         return 0;
     }
     return strtoul(name, NULL, 16);
+}
+
+static struct dirent *read_catalog_entry(DIR *dir)
+{
+    // SPIFFS reports both EOF and an enumeration failure as NULL; only failure sets errno.
+    errno = 0;
+    return readdir(dir);
+}
+
+static esp_err_t finish_catalog_scan(DIR *dir, bool reached_end)
+{
+    const bool failed = reached_end && errno != 0;
+    return closedir(dir) != 0 || failed ? ESP_FAIL : ESP_OK;
+}
+
+static void remove_orphan_sidecar(const char *name)
+{
+    if (*name == '/') {
+        ++name;
+    }
+    uint32_t id = file_id(name, ".sync");
+    if (!id) {
+        id = file_id(name, ".meta");
+    }
+    if (!id) {
+        id = file_id(name, ".rgb");
+    }
+    if (id) {
+        char path[32];
+        struct stat info;
+        clip_path(path, id);
+        if (stat(path, &info) != 0 && errno == ENOENT) {
+            snprintf(path, sizeof(path), STORE_PATH "/%.13s", name);
+            remove_clip_sidecar(path);
+        }
+    }
+}
+
+static esp_err_t scan_recording_catalog(uint32_t skip, bool clean_orphans, clip_catalog_t *catalog)
+{
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        DIR *dir = opendir(STORE_PATH);
+        if (!dir) {
+            continue;
+        }
+        clip_catalog_t scanned = {0};
+        for (struct dirent *entry = read_catalog_entry(dir); entry; entry = read_catalog_entry(dir)) {
+            const uint32_t id = file_id(entry->d_name, ".opus");
+            if (id && id != skip) {
+                ++scanned.count;
+                if (id > scanned.latest_id) {
+                    scanned.latest_id = id;
+                }
+            } else if (!id && clean_orphans) {
+                remove_orphan_sidecar(entry->d_name);
+            }
+        }
+        if (finish_catalog_scan(dir, true) == ESP_OK) {
+            *catalog = scanned;
+            return ESP_OK;
+        }
+    }
+    return ESP_FAIL;
 }
 
 static esp_err_t load_deleted_id(uint32_t *value)
@@ -227,6 +296,13 @@ static esp_err_t mount_store(void)
         return ESP_FAIL;
     }
 
+    clip_catalog_t catalog;
+    // Establish that the directory is readable before changing any staged or catalog files.
+    result = scan_recording_catalog(0, false, &catalog);
+    if (result != ESP_OK) {
+        return result;
+    }
+
     uint32_t persisted_deleted_id;
     const esp_err_t sequence_result = load_deleted_id(&persisted_deleted_id);
     if (sequence_result != ESP_OK) {
@@ -246,50 +322,17 @@ static esp_err_t mount_store(void)
     } else {
         unlink(TEMP_SYNC_PATH);
     }
-    DIR *dir = opendir(STORE_PATH);
-    if (!dir) {
-        return ESP_FAIL;
+    result = scan_recording_catalog(0, !read_only, &catalog);
+    if (result != ESP_OK) {
+        return result;
     }
-    uint16_t count = 0;
-    uint32_t latest_id = 0;
-    for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
-        const uint32_t id = file_id(entry->d_name, ".opus");
-        if (id != 0) {
-            if (id > latest_id) {
-                latest_id = id;
-            }
-            ++count;
-        } else if (!read_only) {
-            const char *name = entry->d_name;
-            if (*name == '/') {
-                ++name;
-            }
-            uint32_t orphan_id = file_id(name, ".sync");
-            if (!orphan_id) {
-                orphan_id = file_id(name, ".meta");
-            }
-            if (!orphan_id) {
-                orphan_id = file_id(name, ".rgb");
-            }
-            if (orphan_id != 0) {
-                char path[32];
-                struct stat info;
-                clip_path(path, orphan_id);
-                if (stat(path, &info) != 0 && errno == ENOENT) {
-                    snprintf(path, sizeof(path), STORE_PATH "/%.13s", name);
-                    unlink(path);
-                }
-            }
-        }
-    }
-    closedir(dir);
     const uint32_t available = free_bytes();
     xSemaphoreTake(lock, portMAX_DELAY);
     deleted_id = persisted_deleted_id;
     sequence_error = sequence_result;
     recovery_pending = read_only;
     status = (audio_store_status_t){
-        .ready = true, .count = count, .latest_id = latest_id, .free_bytes = available,
+        .ready = true, .count = catalog.count, .latest_id = catalog.latest_id, .free_bytes = available,
         .last_error = read_only ? recovery_result : sequence_result,
     };
     xSemaphoreGive(lock);
@@ -1161,7 +1204,12 @@ static esp_err_t list_clips(unsigned skip, audio_store_clip_t *clips, size_t max
         return ESP_ERR_INVALID_STATE;
     }
     *count = 0;
-    for (struct dirent *entry = readdir(dir); entry && *count < max; entry = readdir(dir)) {
+    size_t listed = 0;
+    while (listed < max) {
+        struct dirent *entry = read_catalog_entry(dir);
+        if (!entry) {
+            break;
+        }
         const uint32_t id = file_id(entry->d_name, ".opus");
         if (id == 0) {
             continue;
@@ -1177,10 +1225,13 @@ static esp_err_t list_clips(unsigned skip, audio_store_clip_t *clips, size_t max
             closedir(dir);
             return ESP_FAIL;
         }
-        clips[(*count)++] = (audio_store_clip_t){ .id = id, .bytes = info.st_size };
+        clips[listed++] = (audio_store_clip_t){ .id = id, .bytes = info.st_size };
     }
-    closedir(dir);
-    return ESP_OK;
+    const esp_err_t result = finish_catalog_scan(dir, listed < max);
+    if (result == ESP_OK) {
+        *count = listed;
+    }
+    return result;
 }
 
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count)
@@ -1464,20 +1515,11 @@ esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes)
 
 static esp_err_t newest_other_clip(uint32_t skip, uint32_t *latest)
 {
-    DIR *dir = opendir(STORE_PATH);
-    if (!dir) {
-        return ESP_FAIL;
+    clip_catalog_t catalog;
+    const esp_err_t result = scan_recording_catalog(skip, false, &catalog);
+    if (result == ESP_OK) {
+        *latest = catalog.latest_id;
     }
-    *latest = 0;
-    errno = 0;
-    for (struct dirent *entry = readdir(dir); entry; entry = readdir(dir)) {
-        const uint32_t id = file_id(entry->d_name, ".opus");
-        if (id != skip && id > *latest) {
-            *latest = id;
-        }
-    }
-    const esp_err_t result = errno == 0 ? ESP_OK : ESP_FAIL;
-    closedir(dir);
     return result;
 }
 
