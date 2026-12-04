@@ -1,60 +1,116 @@
 #include "app.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
+#include "audio_store.h"
+#include "breath_archive.h"
+#include "breath_history.h"
+#include "bsp_audio.h"
 #include "bsp_sim.h"
+#include "canteen.h"
+#include "clip_delete.h"
 #include "connectivity_ble.h"
+#include "esp_log.h"
+#include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nose.h"
 #include "toy.h"
+#include "wire_le.h"
+
+_Static_assert((unsigned)TOY_GUIDE_COUNT == BREATH_WIRE_PRESET_COUNT,
+               "Update the breath wire presets with the guide presets");
 
 enum {
-    WIRE_VERSION = 1, WIRE_STATE_LEN = 17, WIRE_BREATH_LEN = 9, WIRE_DIAGNOSTICS_LEN = 16,
-    CMD_SYNC = 1, CMD_START, CMD_STOP, CMD_REMIND, CMD_FEED, CMD_NOSE, CMD_BLOW, CMD_SQUEEZE,
-    MODE_IDLE = 0, MODE_GUIDE, MODE_FEED,
+    WIRE_VERSION = 1, WIRE_STATE_LEN = 17, WIRE_STATE_EXTENDED_LEN = 20,
+    WIRE_BREATH_LEN = 9, WIRE_DIAGNOSTICS_LEN = 16, WIRE_AUDIO_STATUS_LEN = 16,
+    WIRE_MIC_FAULTS_LEN = 15, WIRE_AIRFLOW_DIAGNOSTICS_LEN = 10,
+    WIRE_BREATH_OBSERVATION_LEN = 16, WIRE_EMOTION_PROFILE_LEN = 10, WIRE_EMOTION_COMMAND_LEN = 11,
+    CMD_SYNC = 1, CMD_START, CMD_STOP, CMD_REMIND, CMD_FEED, CMD_NOSE, CMD_BLOW, CMD_SQUEEZE, CMD_RECORD_AUDIO,
+    CMD_CANTEEN_WAIT, CMD_CANTEEN_EMOTION, CMD_CANTEEN_CANCEL, CMD_STOP_RECORDING,
+    CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
+    CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL,
+    TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
+    TRANSFER_METADATA_COLOR,
+    AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
+    MODE_IDLE = 0, MODE_GUIDE, MODE_FEED, MODE_RECORD,
+    APP_START_TIMEOUT_MS = 2000,
+    TOY_RESTART_QUIESCE_MS = 40,
+    ARCHIVE_SHUTDOWN_FLUSH_MS = 250,
     QUEUE_DEPTH = 16,
+    WIRE_DELETE_LEN = 14,
+    WIRE_FEED_STATUS_LEN = 6,
 };
 
-static const uint8_t command_lengths[] = {0, 11, 2, 2, 2, 3, 2, 6, 3};
+_Static_assert((unsigned)WIRE_STATE_EXTENDED_LEN <= CONNECTIVITY_BLE_PACKET_MAX,
+               "Extended state must fit a GATT notification at the default ATT MTU");
+
+static const uint8_t command_lengths[] = {
+    [CMD_SYNC] = WIRE_EMOTION_COMMAND_LEN, [CMD_START] = 2, [CMD_STOP] = 2, [CMD_REMIND] = 2,
+    [CMD_FEED] = 3, [CMD_NOSE] = 2, [CMD_BLOW] = 6, [CMD_SQUEEZE] = 3,
+    [CMD_RECORD_AUDIO] = 4, [CMD_STOP_RECORDING] = 2,
+    [CMD_DELETE_CLIP] = 10, [CMD_CANCEL_DELETE] = 6, [CMD_START_GUIDE] = 3,
+    [CMD_SET_EMOTION_PROFILE] = WIRE_EMOTION_COMMAND_LEN,
+    [CMD_FEED_START] = 6, [CMD_FEED_APPLY] = 7, [CMD_FEED_CANCEL] = 6,
+};
 static const toy_emotion_t feed_emotions[] = {
     TOY_CALM, TOY_CALM, TOY_HAPPY, TOY_HAPPY, TOY_HAPPY,
     TOY_HAPPY, TOY_HAPPY, TOY_ANXIOUS, TOY_ANXIOUS,
 };
 
-typedef struct { uint8_t bytes[11]; } command_t;
+typedef struct { uint8_t bytes[WIRE_EMOTION_COMMAND_LEN]; uint32_t session; } command_t;
+typedef struct { bool ready; toy_breath_t breath; } stop_breath_t;
+typedef enum { FEED_IDLE, FEED_WAITING, FEED_APPLIED, FEED_ENDED, FEED_REJECTED_BUSY } feed_status_t;
+enum { TOY_RUNNING, TOY_RESTART_REQUESTED, TOY_RESTART_QUIESCED };
 static QueueHandle_t commands;
 static StaticQueue_t queue_storage;
+static StaticSemaphore_t ready_storage;
 static uint8_t queue_data[QUEUE_DEPTH * sizeof(command_t)];
+static esp_err_t record_request_error;
+static bool record_status_dirty;
+static clip_delete_t clip_delete;
+static esp_err_t clip_delete_result;
+static uint8_t breath_boot_nonce[BREATH_BOOT_NONCE_LEN];
+static bool breath_archive_writable;
+static atomic_uint toy_restart_state;
+static struct {
+    feed_status_t status;
+    uint32_t session, token;
+    uint32_t recent_tokens[QUEUE_DEPTH];
+    unsigned next_token_index;
+} feed_transaction;
 
-static uint16_t read_u16(const uint8_t *bytes)
+static uint64_t uptime_ms(void)
 {
-    return bytes[0] | (uint16_t)bytes[1] << 8;
+    return (uint64_t)esp_timer_get_time() / 1000;
 }
 
-static void write_u16(uint8_t *bytes, uint16_t value)
+static esp_err_t queue_command(const uint8_t *packet, size_t length, uint32_t session)
 {
-    bytes[0] = value;
-    bytes[1] = value >> 8;
-}
-
-static void write_u32(uint8_t *bytes, uint32_t value)
-{
-    write_u16(bytes, value);
-    write_u16(bytes + 2, value >> 16);
-}
-
-static esp_err_t queue_command(const uint8_t *packet, size_t length)
-{
+    if (session == 0) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
     if (length < 2 || packet[0] != WIRE_VERSION || packet[1] == 0 ||
         packet[1] >= sizeof(command_lengths) || length != command_lengths[packet[1]]) {
         return ESP_ERR_INVALID_ARG;
     }
     switch (packet[1]) {
-    case CMD_SYNC: {
+    case CMD_RECORD_AUDIO: {
+        const uint16_t seconds = read_u16(packet + 2);
+        if (seconds == 0 || seconds > AUDIO_STORE_MAX_SECONDS) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        break;
+    }
+    case CMD_SYNC:
+    case CMD_SET_EMOTION_PROFILE: {
         const int16_t valence = (int16_t)read_u16(packet + 4);
-        if (packet[2] >= TOY_EMOTION_COUNT || packet[3] > MODE_FEED ||
+        if (packet[2] >= TOY_EMOTION_COUNT || packet[3] > MODE_RECORD ||
             valence < -1000 || valence > 1000 || read_u16(packet + 6) > 1000) {
             return ESP_ERR_INVALID_ARG;
         }
@@ -62,6 +118,18 @@ static esp_err_t queue_command(const uint8_t *packet, size_t length)
     }
     case CMD_FEED:
         if (packet[2] >= sizeof(feed_emotions) / sizeof(feed_emotions[0])) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        break;
+    case CMD_FEED_START:
+    case CMD_FEED_CANCEL:
+    case CMD_FEED_APPLY:
+        if (read_u32(packet + 2) == 0 || (packet[1] == CMD_FEED_APPLY && packet[6] >= TOY_EMOTION_COUNT)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        break;
+    case CMD_START_GUIDE:
+        if (packet[2] >= TOY_GUIDE_COUNT) {
             return ESP_ERR_INVALID_ARG;
         }
         break;
@@ -80,53 +148,424 @@ static esp_err_t queue_command(const uint8_t *packet, size_t length)
             return ESP_ERR_INVALID_ARG;
         }
         break;
+    case CMD_DELETE_CLIP:
+    case CMD_CANCEL_DELETE:
+        if (bsp_sim_available()) {
+            return ESP_ERR_NOT_SUPPORTED;
+        }
+        if (read_u32(packet + 2) == 0 || (packet[1] == CMD_DELETE_CLIP && read_u32(packet + 6) == 0)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        break;
     }
-    command_t command = {0};
+    command_t command = {.session = session};
     memcpy(command.bytes, packet, length);
     return xQueueSend(commands, &command, 0) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-static void handle_command(toy_t *toy, const uint8_t *packet, uint32_t now, uint8_t *last_mode)
+static esp_err_t queue_canteen_command(const uint8_t *text, size_t count, uint32_t session)
 {
-    switch (packet[1]) {
-    case CMD_SYNC:
-        toy_emotion(toy, packet[2], now);
-        if (*last_mode != MODE_GUIDE && packet[3] == MODE_GUIDE) {
-            toy_start(toy, now);
+    if (session == 0) {
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    command_t command = { .bytes = { WIRE_VERSION }, .session = session };
+    switch (canteen_parse(text, count, &command.bytes[2])) {
+    case CANTEEN_WAIT: command.bytes[1] = CMD_CANTEEN_WAIT; break;
+    case CANTEEN_EMOTION: command.bytes[1] = CMD_CANTEEN_EMOTION; break;
+    case CANTEEN_CANCEL: command.bytes[1] = CMD_CANTEEN_CANCEL; break;
+    case CANTEEN_NONE: return ESP_OK;
+    }
+    return xQueueSend(commands, &command, 0) == pdTRUE ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+static esp_err_t transfer_audio(const uint8_t *packet, size_t length, uint8_t *data, size_t capacity, size_t *count)
+{
+    if (length == 9 && packet[0] == TRANSFER_READ) {
+        return audio_store_read(read_u32(packet + 1), read_u32(packet + 5), data, capacity, count);
+    }
+    if (length == 5 && (packet[0] == TRANSFER_METADATA || packet[0] == TRANSFER_METADATA_COLOR) &&
+        capacity >= AUDIO_METADATA_LEN) {
+        audio_store_metadata_t metadata;
+        const esp_err_t result = audio_store_metadata(read_u32(packet + 1), &metadata);
+        if (result == ESP_ERR_NOT_FOUND) {
+            *count = 0;
+            return ESP_OK;
         }
-        *last_mode = packet[3];
-        break;
-    case CMD_START: toy_start(toy, now); break;
-    case CMD_STOP: toy_stop(toy, now); break;
-    case CMD_REMIND: toy_remind(toy); break;
-    case CMD_FEED: toy_emotion(toy, feed_emotions[packet[2]], now); break;
-    case CMD_NOSE: bsp_sim_press_nose(); break;
-    case CMD_BLOW: bsp_sim_blow(now, (int16_t)read_u16(packet + 2), read_u16(packet + 4)); break;
-    case CMD_SQUEEZE: bsp_sim_squeeze(packet[2]); break;
+        if (result != ESP_OK) {
+            return result;
+        }
+        write_u32(data, metadata.sample_count);
+        write_u32(data + 4, BSP_MIC_SAMPLE_RATE);
+        data[8] = metadata.emotion;
+        *count = AUDIO_METADATA_LEN;
+        if (packet[0] == TRANSFER_METADATA_COLOR && metadata.has_color) {
+            if (capacity < AUDIO_METADATA_COLOR_LEN) {
+                return ESP_ERR_INVALID_SIZE;
+            }
+            memcpy(data + AUDIO_METADATA_LEN, metadata.rgb, sizeof(metadata.rgb));
+            *count = AUDIO_METADATA_COLOR_LEN;
+        }
+        return ESP_OK;
+    }
+    if (length == 9 && packet[0] == TRANSFER_ACKNOWLEDGE && capacity >= 1) {
+        const esp_err_t result = audio_store_acknowledge(read_u32(packet + 1), read_u32(packet + 5));
+        if (result == ESP_OK) {
+            data[0] = 1;
+            *count = 1;
+        }
+        return result;
+    }
+    if (length == 5 && packet[0] == TRANSFER_SYNC_STATE && capacity >= 1) {
+        bool synced;
+        const esp_err_t result = audio_store_sync_state(read_u32(packet + 1), &synced);
+        if (result == ESP_OK) {
+            data[0] = synced ? 1 : 0;
+            *count = 1;
+        }
+        return result;
+    }
+    if (length != 3 || packet[0] != TRANSFER_LIST) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    audio_store_clip_t clips[CONNECTIVITY_BLE_TRANSFER_MAX / 8];
+    size_t clip_count;
+    const esp_err_t result = audio_store_list(read_u16(packet + 1), clips, capacity / 8, &clip_count);
+    if (result != ESP_OK) {
+        return result;
+    }
+    for (size_t i = 0; i < clip_count; ++i) {
+        write_u32(data + 8 * i, clips[i].id);
+        write_u32(data + 8 * i + 4, clips[i].bytes);
+    }
+    *count = 8 * clip_count;
+    return ESP_OK;
+}
+
+static esp_err_t transfer_breath_history(const uint8_t *packet, size_t length, uint8_t *data, size_t capacity,
+                                        size_t *count)
+{
+    return breath_history_read(uptime_ms(), packet, length, data, capacity, count);
+}
+
+static esp_err_t transfer_breath_archive(const uint8_t *packet, size_t length, uint8_t *data, size_t capacity,
+                                        size_t *count)
+{
+    if (bsp_sim_available()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return breath_archive_read(uptime_ms(), packet, length, data, capacity, count);
+}
+
+static void flush_breath_archive(void)
+{
+    const uint64_t started = uptime_ms();
+    atomic_store(&toy_restart_state, TOY_RESTART_REQUESTED);
+    while (atomic_load(&toy_restart_state) != TOY_RESTART_QUIESCED &&
+           uptime_ms() - started < TOY_RESTART_QUIESCE_MS) {
+        vTaskDelay(1);
+    }
+    if (atomic_load(&toy_restart_state) != TOY_RESTART_QUIESCED) {
+        ESP_LOGW("app", "Breath archive producer did not stop before shutdown");
+    }
+    const uint64_t elapsed = uptime_ms() - started;
+    const uint32_t remaining = elapsed < ARCHIVE_SHUTDOWN_FLUSH_MS ? ARCHIVE_SHUTDOWN_FLUSH_MS - (uint32_t)elapsed : 0;
+    const esp_err_t result = breath_archive_flush(remaining);
+    if (result != ESP_OK) {
+        ESP_LOGW("app", "Breath archive flush did not finish: %s", esp_err_to_name(result));
     }
 }
 
-static void publish_state(const toy_t *toy, const bsp_inputs_t *input, const bsp_outputs_t *output, uint32_t now)
+static void start_recording(toy_t *toy, unsigned seconds, uint32_t now)
 {
-    const uint8_t flags = (output->motor ? 1 : 0) | (toy->squeeze ? 2 : 0) |
-                          (bsp_sim_available() ? 4 : 0) | (toy->reminder ? 8 : 0);
-    uint8_t packet[WIRE_STATE_LEN] = {
-        WIRE_VERSION, toy->phase, toy->emotion, toy->count, input->battery, output->brightness,
-        output->halo, output->red, output->green, output->blue, flags,
-    };
-    write_u16(packet + 11, input->pressure_available ? toy->pressure : BSP_PRESSURE_UNAVAILABLE);
-    write_u16(packet + 13, input->pressure_available ? toy->peak : BSP_PRESSURE_UNAVAILABLE);
-    write_u16(packet + 15, toy_remaining(toy, now));
-    connectivity_ble_publish(CONNECTIVITY_BLE_STATE, packet, sizeof(packet));
+    record_status_dirty = true;
+    if (toy->recording) {
+        return;
+    }
+    if (toy->phase != TOY_IDLE) {
+        record_request_error = ESP_ERR_INVALID_STATE;
+        return;
+    }
+    record_request_error = ESP_OK;
+    if (audio_store_record_with_color(seconds, toy->emotion, toy->color_target.channel) == ESP_OK) {
+        toy_set_recording(toy, true, false, now);
+    }
 }
 
-static void publish_breath(const toy_t *toy, const bsp_inputs_t *input, const toy_breath_t *breath, uint16_t sequence)
+static void stop_recording(void)
 {
-    uint8_t packet[WIRE_BREATH_LEN] = { WIRE_VERSION, breath->count, breath->valid, 0, 0,
-                                       input->battery, toy->phase };
-    write_u16(packet + 3, input->pressure_available ? breath->peak : BSP_PRESSURE_UNAVAILABLE);
-    write_u16(packet + 7, sequence);
+    record_status_dirty = true;
+    record_request_error = ESP_OK;
+    audio_store_stop();
+}
+
+static bool request_clip_delete(const toy_t *toy, uint32_t id, uint32_t token, uint32_t session, uint32_t now)
+{
+    if (clip_delete.state == CLIP_DELETE_WAITING ||
+        (clip_delete.session == session && clip_delete.token == token)) {
+        return false;
+    }
+    clip_delete = (clip_delete_t){
+        .id = id, .token = token, .session = session, .requested_at = now, .state = CLIP_DELETE_FAILED,
+    };
+    clip_delete_result = ESP_ERR_INVALID_STATE;
+    if (toy->phase != TOY_IDLE || toy->recording) {
+        return false;
+    }
+    bool synced;
+    clip_delete_result = audio_store_sync_state(id, &synced);
+    if (clip_delete_result == ESP_OK) {
+        if (!synced) {
+            clip_delete_result = ESP_ERR_NOT_ALLOWED;
+            return false;
+        }
+        clip_delete.state = CLIP_DELETE_WAITING;
+        return true;
+    }
+    return false;
+}
+
+static void refresh_feed_transaction(toy_t *toy, uint32_t now, uint32_t session)
+{
+    if (feed_transaction.status == FEED_WAITING &&
+        (feed_transaction.session != session || !toy_feed_wait_active(toy, now))) {
+        toy_feed_wait(toy, false, now);
+        feed_transaction.status = FEED_ENDED;
+    }
+}
+
+static bool start_feed_transaction(toy_t *toy, uint32_t token, uint32_t session, uint32_t now)
+{
+    if (feed_transaction.status == FEED_WAITING) {
+        return false;
+    }
+    if (feed_transaction.session != session) {
+        memset(feed_transaction.recent_tokens, 0, sizeof(feed_transaction.recent_tokens));
+        feed_transaction.next_token_index = 0;
+    }
+    for (unsigned i = 0; i < QUEUE_DEPTH; ++i) {
+        if (feed_transaction.recent_tokens[i] == token) {
+            return false;
+        }
+    }
+    feed_transaction.session = session;
+    feed_transaction.token = token;
+    feed_transaction.recent_tokens[feed_transaction.next_token_index] = token;
+    feed_transaction.next_token_index = (feed_transaction.next_token_index + 1) % QUEUE_DEPTH;
+    const bool started = !toy_feed_wait_active(toy, now) && toy_feed_wait(toy, true, now);
+    feed_transaction.status = started ? FEED_WAITING : FEED_REJECTED_BUSY;
+    return started;
+}
+
+static void publish_feed_status(void)
+{
+    static uint8_t previous[WIRE_FEED_STATUS_LEN];
+    uint8_t packet[WIRE_FEED_STATUS_LEN] = {WIRE_VERSION, feed_transaction.status};
+    write_u32(packet + 2, feed_transaction.token);
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_FEED_STATUS, packet, sizeof(packet));
+    }
+}
+
+static void stop_guide(toy_t *toy, uint32_t now, stop_breath_t *stopped)
+{
+    if (toy_stop(toy, now, &stopped->breath)) {
+        stopped->ready = true;
+    }
+}
+
+static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, uint8_t *last_mode,
+                           stop_breath_t *stopped)
+{
+    // A GATT response only acknowledges enqueueing. Apply the command if its link is still current.
+    const uint32_t session = connectivity_ble_control_session();
+    if (session == 0 || command->session != session) {
+        return false;
+    }
+    refresh_feed_transaction(toy, now, session);
+    const uint8_t *packet = command->bytes;
+    switch (packet[1]) {
+    case CMD_SYNC: {
+        const bool changed = toy->emotion != packet[2] || *last_mode != packet[3];
+        toy_emotion(toy, packet[2], now);
+        if (*last_mode != MODE_GUIDE && packet[3] == MODE_GUIDE) {
+            toy_start(toy, now);
+        } else if (*last_mode != MODE_RECORD && packet[3] == MODE_RECORD) {
+            start_recording(toy, AUDIO_STORE_MAX_SECONDS, now);
+        }
+        *last_mode = packet[3];
+        return changed;
+    }
+    case CMD_SET_EMOTION_PROFILE:
+        return toy_set_emotion_profile(toy, packet[2], (int16_t)read_u16(packet + 4), read_u16(packet + 6),
+                                       (toy_rgb_t){{packet[8], packet[9], packet[10]}}, now);
+    case CMD_START: toy_start(toy, now); break;
+    case CMD_START_GUIDE: return toy_start_preset(toy, packet[2], now);
+    case CMD_STOP: stop_guide(toy, now, stopped); break;
+    case CMD_REMIND: toy_remind(toy); break;
+    case CMD_FEED:
+    case CMD_CANTEEN_EMOTION: {
+        const toy_emotion_t emotion = packet[1] == CMD_FEED ? feed_emotions[packet[2]] : packet[2];
+        if (feed_transaction.status == FEED_WAITING) {
+            // An explicit emotion change does not settle a tagged feed request.
+            toy_emotion(toy, emotion, now);
+        } else {
+            toy_feed_result(toy, emotion, now);
+        }
+        break;
+    }
+    case CMD_NOSE: bsp_sim_press_nose(); break;
+    case CMD_BLOW: bsp_sim_blow(now, (int16_t)read_u16(packet + 2), read_u16(packet + 4)); break;
+    case CMD_SQUEEZE: bsp_sim_squeeze(packet[2]); break;
+    case CMD_RECORD_AUDIO: start_recording(toy, read_u16(packet + 2), now); break;
+    case CMD_STOP_RECORDING: stop_recording(); break;
+    case CMD_DELETE_CLIP:
+        return request_clip_delete(toy, read_u32(packet + 2), read_u32(packet + 6), command->session, now);
+    case CMD_CANCEL_DELETE:
+        if (clip_delete.state == CLIP_DELETE_WAITING && clip_delete.session == command->session &&
+            clip_delete.token == read_u32(packet + 2)) {
+            clip_delete.state = CLIP_DELETE_CANCELED;
+            return true;
+        }
+        return false;
+    case CMD_CANTEEN_WAIT:
+        return feed_transaction.status != FEED_WAITING && toy_feed_wait(toy, true, now);
+    case CMD_CANTEEN_CANCEL:
+        return feed_transaction.status != FEED_WAITING && toy_feed_wait(toy, false, now);
+    case CMD_FEED_START:
+        return start_feed_transaction(toy, read_u32(packet + 2), session, now);
+    case CMD_FEED_APPLY:
+    case CMD_FEED_CANCEL:
+        if (feed_transaction.status != FEED_WAITING || feed_transaction.token != read_u32(packet + 2)) {
+            return false;
+        }
+        if (packet[1] == CMD_FEED_APPLY) {
+            toy_feed_result(toy, packet[6], now);
+            feed_transaction.status = FEED_APPLIED;
+        } else {
+            toy_feed_wait(toy, false, now);
+            feed_transaction.status = FEED_ENDED;
+        }
+        return true;
+    }
+    return true;
+}
+
+static void publish_airflow_diagnostics(const toy_t *toy, const bsp_inputs_t *input)
+{
+    static uint8_t previous[WIRE_AIRFLOW_DIAGNOSTICS_LEN];
+    uint8_t packet[sizeof(previous)] = {WIRE_VERSION};
+    if (input->mic_airflow_enabled) {
+        packet[1] = 1 | (input->mic_airflow_available ? 2 : 0) | (toy->mic_airflow_calibrated ? 4 : 0) |
+                    (toy->mic_airflow_active ? 8 : 0);
+        packet[2] = toy->flow_source;
+        write_u16(packet + 4, input->mic_airflow_available ? input->mic_airflow_low : 0);
+        write_u16(packet + 6, input->mic_airflow_available ? input->mic_airflow_total : 0);
+        write_u16(packet + 8, toy->mic_airflow_threshold);
+    }
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_AIRFLOW_DIAGNOSTICS, packet, sizeof(packet));
+    }
+}
+
+static void publish_guide(const toy_t *toy)
+{
+    static uint8_t previous = UINT8_MAX - 1;
+    const uint8_t active = toy != NULL && toy->phase != TOY_IDLE ? toy->guide_preset : UINT8_MAX;
+    if (active != previous) {
+        previous = active;
+        const uint8_t packet[] = {WIRE_VERSION, (1u << TOY_GUIDE_COUNT) - 1, active};
+        connectivity_ble_publish(CONNECTIVITY_BLE_GUIDE, packet, sizeof(packet));
+    }
+}
+
+static void publish_emotion_profile(const toy_t *toy)
+{
+    static uint8_t previous[WIRE_EMOTION_PROFILE_LEN];
+    uint8_t mode = MODE_IDLE;
+    if (toy->recording) {
+        mode = MODE_RECORD;
+    } else if (toy->phase != TOY_IDLE) {
+        mode = MODE_GUIDE;
+    } else if (toy->feed_waiting) {
+        mode = MODE_FEED;
+    }
+    uint8_t packet[sizeof(previous)] = {
+        WIRE_VERSION, toy->emotion, mode, 0, 0, 0, 0,
+        toy->color_target.channel[0], toy->color_target.channel[1], toy->color_target.channel[2],
+    };
+    write_u16(packet + 3, (uint16_t)toy->valence);
+    write_u16(packet + 5, toy->arousal);
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_EMOTION_PROFILE, packet, sizeof(packet));
+    }
+}
+
+static uint8_t legacy_breath_count(uint32_t count)
+{
+    return count > UINT8_MAX ? UINT8_MAX : (uint8_t)count;
+}
+
+static void publish_state(const toy_t *toy, const bsp_inputs_t *input, const bsp_outputs_t *output,
+                          uint32_t now, bool mic_standby)
+{
+    const uint8_t flags = (output->motor ? 1 : 0) | (toy->squeeze ? 2 : 0) |
+                          (bsp_sim_available() ? 4 : 0) | (toy->reminder ? 8 : 0) | (toy->feed_waiting ? 16 : 0) |
+                          (toy->recording ? 32 : 0) | 64 | (mic_standby ? 128 : 0);
+    uint8_t packet[WIRE_STATE_LEN] = {
+        WIRE_VERSION, toy->phase, toy->emotion, legacy_breath_count(toy->count), input->battery, output->brightness,
+        output->halo, output->red, output->green, output->blue, flags,
+    };
+    write_u16(packet + 11, toy->pressure_valid ? toy->pressure : BSP_PRESSURE_UNAVAILABLE);
+    write_u16(packet + 13, toy->peak_valid ? toy->peak : BSP_PRESSURE_UNAVAILABLE);
+    write_u16(packet + 15, toy_remaining(toy, now));
+    connectivity_ble_publish(CONNECTIVITY_BLE_STATE, packet, sizeof(packet));
+
+    // Reuse the same snapshot, replacing the legacy one-byte count with a u32.
+    uint8_t extended[WIRE_STATE_EXTENDED_LEN];
+    memcpy(extended, packet, 3);
+    write_u32(extended + 3, toy->count);
+    memcpy(extended + 7, packet + 4, sizeof(packet) - 4);
+    connectivity_ble_publish(CONNECTIVITY_BLE_STATE_EXTENDED, extended, sizeof(extended));
+    publish_airflow_diagnostics(toy, input);
+    publish_guide(toy);
+}
+
+static void publish_breath_observation(const toy_breath_t *breath, uint32_t sequence)
+{
+    uint8_t packet[WIRE_BREATH_OBSERVATION_LEN] = {WIRE_VERSION};
+    if (breath != NULL) {
+        packet[1] = breath_observation_flags(breath->valid, breath->preset);
+    }
+    memcpy(packet + 2, breath_boot_nonce, sizeof(breath_boot_nonce));
+    write_u32(packet + 10, sequence);
+    write_u16(packet + 14, breath != NULL && breath->peak_valid ? breath->peak : BSP_PRESSURE_UNAVAILABLE);
+    connectivity_ble_publish(CONNECTIVITY_BLE_BREATH_OBSERVATION, packet, sizeof(packet));
+}
+
+static void report_breath(const toy_breath_t *breath, toy_phase_t next_phase, uint8_t battery, uint32_t *sequence)
+{
+    const uint64_t now = uptime_ms();
+    const uint32_t age = (uint32_t)now - breath->completed_at;
+    const uint64_t completed_at = now - age;
+    ++*sequence;
+    const int16_t peak = breath->peak_valid ? breath->peak : BSP_PRESSURE_UNAVAILABLE;
+    breath_history_append(*sequence, completed_at, breath->valid, peak, breath->preset);
+    if (breath_archive_writable) {
+        const uint8_t flags = breath_observation_flags(breath->valid, breath->preset);
+        const esp_err_t result = breath_archive_submit(*sequence, completed_at, flags, peak);
+        if (result != ESP_OK) {
+            ESP_LOGW("app", "Could not queue breath archive record: %s", esp_err_to_name(result));
+        }
+    }
+    uint8_t packet[WIRE_BREATH_LEN] = { WIRE_VERSION, legacy_breath_count(breath->count), breath->valid, 0, 0,
+                                       battery, next_phase };
+    write_u16(packet + 3, peak);
+    write_u16(packet + 7, (uint16_t)*sequence);
     connectivity_ble_publish(CONNECTIVITY_BLE_BREATH, packet, sizeof(packet));
+    publish_breath_observation(breath, *sequence);
 }
 
 static void publish_diagnostics(void)
@@ -143,64 +582,287 @@ static void publish_diagnostics(void)
     write_u16(packet + 12, diag.button_presses);
     write_u16(packet + 14, diag.airflow_edges);
     connectivity_ble_publish(CONNECTIVITY_BLE_DIAGNOSTICS, packet, sizeof(packet));
+
+    static uint8_t previous[WIRE_MIC_FAULTS_LEN];
+    uint8_t faults[sizeof(previous)] = { WIRE_VERSION, diag.mic_ready ? 1 : 0, diag.mic_capture_fault };
+    write_u32(faults + 3, diag.mic_dma_overruns);
+    write_u32(faults + 7, diag.mic_fifo_overruns);
+    write_u32(faults + 11, diag.mic_read_errors);
+    if (memcmp(previous, faults, sizeof(faults)) != 0) {
+        memcpy(previous, faults, sizeof(faults));
+        connectivity_ble_publish(CONNECTIVITY_BLE_MIC_FAULTS, faults, sizeof(faults));
+    }
 }
 
-static uint32_t now_ms(void)
+static void publish_peripherals(const bsp_inputs_t *input)
 {
-    return (uint32_t)(esp_timer_get_time() / 1000);
+    static uint8_t previous[9];
+    const bsp_peripherals_t hardware = bsp_read_peripherals();
+    const bool sdp31_valid = hardware.sdp31_configured && input->pressure_available;
+    const uint8_t flags = (hardware.led_ready ? 1 : 0) | (hardware.motor_ready ? 2 : 0) |
+                          (hardware.fsr_ready ? 4 : 0) | (hardware.fsr_sample_valid ? 8 : 0) |
+                          (hardware.motor_active ? 16 : 0) | (hardware.sdp31_configured ? 32 : 0) |
+                          (sdp31_valid ? 64 : 0) | (hardware.battery_configured ? 128 : 0);
+    uint8_t packet[sizeof(previous)] = {WIRE_VERSION, flags, 0, 0, hardware.fsr_sample_valid ? input->squeeze : 0};
+    write_u16(packet + 2, hardware.fsr_sample_valid ? hardware.fsr_raw : UINT16_MAX);
+    write_u16(packet + 5, sdp31_valid ? input->pressure_pa : BSP_PRESSURE_UNAVAILABLE);
+    write_u16(packet + 7, hardware.battery_configured ? hardware.battery_mv : BSP_BATTERY_MV_UNAVAILABLE);
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_PERIPHERALS, packet, sizeof(packet));
+    }
+}
+
+static void publish_audio_status(const audio_store_status_t *status)
+{
+    static uint8_t previous[WIRE_AUDIO_STATUS_LEN];
+    uint8_t packet[WIRE_AUDIO_STATUS_LEN] = {
+        WIRE_VERSION, (status->ready ? 1 : 0) | (status->recording ? 2 : 0) | (status->stopping ? 4 : 0) |
+                      8 | 16 | (bsp_sim_available() ? 0 : 32) | 64 | (status->usb_capture ? 128 : 0),
+    };
+    write_u16(packet + 2, status->count);
+    write_u32(packet + 4, status->free_bytes);
+    write_u32(packet + 8, status->latest_id);
+    write_u32(packet + 12, record_request_error ? record_request_error : status->last_error);
+    if (record_status_dirty || memcmp(previous, packet, sizeof(packet)) != 0) {
+        record_status_dirty = false;
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS, packet, sizeof(packet));
+    }
+}
+
+static void publish_clip_delete(void)
+{
+    static uint8_t previous[WIRE_DELETE_LEN];
+    uint8_t packet[WIRE_DELETE_LEN] = {WIRE_VERSION, clip_delete.state};
+    write_u32(packet + 2, clip_delete.id);
+    write_u32(packet + 6, clip_delete.token);
+    write_u32(packet + 10, clip_delete_result);
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_DELETE, packet, sizeof(packet));
+    }
+}
+
+static nose_mode_t nose_mode(const toy_t *toy)
+{
+    if (toy->recording) {
+        return NOSE_RECORDING;
+    }
+    return toy->phase == TOY_IDLE ? NOSE_IDLE : NOSE_GUIDING;
 }
 
 static void run_toy(void *arg)
 {
-    uint32_t now = now_ms();
+    uint32_t now = (uint32_t)uptime_ms();
     uint32_t last_publish = now;
     uint32_t last_diagnostics = now;
-    uint16_t breath_sequence = 0;
+    uint32_t last_audio_publish = now;
+    uint32_t breath_sequence = 0;
     uint8_t last_mode = MODE_IDLE;
     TickType_t wake = xTaskGetTickCount();
     toy_t toy;
+    nose_t nose = {0};
     toy_init(&toy, now);
     bsp_outputs_t last_output = toy_outputs(&toy, now);
     bsp_write_outputs(&last_output);
     const bsp_inputs_t initial_input = bsp_read_inputs(now);
-    publish_state(&toy, &initial_input, &last_output, now);
+    bool last_airflow = initial_input.airflow_active;
+    bool standby = false;
+    bool last_mic_standby = bsp_mic_in_standby();
+    publish_state(&toy, &initial_input, &last_output, now, last_mic_standby);
     publish_diagnostics();
+    publish_peripherals(&initial_input);
+    audio_store_status_t audio = audio_store_status();
+    publish_audio_status(&audio);
+    xSemaphoreGive((SemaphoreHandle_t)arg);
 
     for (;;) {
-        now = now_ms();
+        now = (uint32_t)uptime_ms();
         const toy_phase_t previous_phase = toy.phase;
+        const bool was_recording = toy.recording;
+        const bool was_capturing = toy.capturing;
+        const bool was_waiting = toy.feed_waiting;
+        audio = audio_store_status();
+        const bool recording_ended = was_recording && !audio.recording;
+        toy_set_recording(&toy, audio.recording, audio.capturing, now);
+        nose_set_mode(&nose, nose_mode(&toy));
+        const bool delete_was_waiting = clip_delete.state == CLIP_DELETE_WAITING;
+        bool interaction = false;
+        stop_breath_t stopped = {0};
         command_t command;
+        command_t feed_commands[QUEUE_DEPTH];
+        unsigned feed_count = 0;
         for (unsigned i = 0; i < QUEUE_DEPTH && xQueueReceive(commands, &command, 0); ++i) {
-            handle_command(&toy, command.bytes, now, &last_mode);
+            if (command.bytes[1] >= CMD_FEED_START && command.bytes[1] <= CMD_FEED_CANCEL) {
+                feed_commands[feed_count++] = command;
+                continue;
+            }
+            const bool handled = handle_command(&toy, &command, now, &last_mode, &stopped);
+            interaction |= handled;
+            if (handled && command.bytes[1] == CMD_STOP) {
+                nose_cancel_guide_click(&nose);
+            }
+            nose_set_mode(&nose, nose_mode(&toy));
         }
+        now = (uint32_t)uptime_ms();
         const bsp_inputs_t input = bsp_read_inputs(now);
+        now = (uint32_t)uptime_ms();
+        interaction |= input.nose_pressed || input.airflow_active != last_airflow;
+        last_airflow = input.airflow_active;
+        nose_click_t click = NOSE_NO_CLICK;
+        if (delete_was_waiting || clip_delete.state == CLIP_DELETE_WAITING) {
+            nose = (nose_t){0};
+            const bool idle = toy.phase == TOY_IDLE && !toy.recording;
+            if (clip_delete_confirm(&clip_delete, now, connectivity_ble_control_session(), idle, input.nose_down)) {
+                clip_delete_result = audio_store_delete(clip_delete.id);
+                clip_delete.state = clip_delete_result == ESP_OK ? CLIP_DELETE_DONE : CLIP_DELETE_FAILED;
+                // Update the readable catalog status before publishing the terminal result.
+                audio = audio_store_status();
+                publish_audio_status(&audio);
+                last_audio_publish = now;
+            }
+        } else if (recording_ended && input.nose_pressed) {
+            // The press belongs to the recording that ended in this poll.
+            nose_consume_press(&nose, now);
+        } else {
+            click = nose_click(&nose, input.nose_pressed, now);
+        }
+        publish_clip_delete();
+        if (click == NOSE_SINGLE_CLICK) {
+            if (toy.recording) {
+                stop_recording();
+            } else if (toy.phase != TOY_IDLE) {
+                stop_guide(&toy, now, &stopped);
+            } else {
+                toy_start(&toy, now);
+            }
+        } else if (click == NOSE_DOUBLE_CLICK) {
+            start_recording(&toy, AUDIO_STORE_MAX_SECONDS, now);
+        }
+        nose_set_mode(&nose, nose_mode(&toy));
+        // Complete a physical recording gesture before applying a queued feed result in this tick.
+        for (unsigned i = 0; i < feed_count; ++i) {
+            interaction |= handle_command(&toy, &feed_commands[i], now, &last_mode, &stopped);
+        }
+        if (stopped.ready) {
+            report_breath(&stopped.breath, TOY_IDLE, input.battery, &breath_sequence);
+        }
         toy_breath_t breath;
         if (toy_step(&toy, &input, now, &breath)) {
-            publish_breath(&toy, &input, &breath, ++breath_sequence);
+            report_breath(&breath, toy.phase, input.battery, &breath_sequence);
         }
+        refresh_feed_transaction(&toy, now, connectivity_ble_control_session());
+        const bool next_standby = toy_update_standby(&toy, now, interaction);
+        if (standby != next_standby) {
+            bsp_set_standby(next_standby);
+            standby = next_standby;
+        }
+        const bool mic_standby = bsp_mic_in_standby();
+        const bool mic_changed = mic_standby != last_mic_standby;
+        const uint32_t telemetry_ms = mic_standby ? 1000 : 200;
+        last_mic_standby = mic_standby;
         const bsp_outputs_t output = toy_outputs(&toy, now);
-        if (now - last_publish >= 200 || toy.phase != previous_phase || output.motor != last_output.motor) {
-            publish_state(&toy, &input, &output, now);
+        const bool motor_changed = output.motor != last_output.motor;
+        bsp_write_outputs(&output);
+        last_output = output;
+        publish_emotion_profile(&toy);
+        if (mic_changed || now - last_publish >= telemetry_ms || toy.phase != previous_phase || toy.recording != was_recording ||
+            toy.capturing != was_capturing || toy.feed_waiting != was_waiting || motor_changed) {
+            publish_state(&toy, &input, &output, now, mic_standby);
             last_publish = now;
         }
-        if (now - last_diagnostics >= 200) {
+        publish_feed_status();
+        if (now - last_audio_publish >= 200) {
+            audio = audio_store_status();
+            publish_audio_status(&audio);
+            last_audio_publish = now;
+        }
+        const bool diagnostics_due = mic_changed || now - last_diagnostics >= telemetry_ms;
+        if (diagnostics_due) {
             publish_diagnostics();
             last_diagnostics = now;
         }
-        if (memcmp(&last_output, &output, sizeof(output)) != 0) {
-            bsp_write_outputs(&output);
-            last_output = output;
+        if (diagnostics_due || motor_changed) {
+            publish_peripherals(&input);
         }
-        vTaskDelayUntil(&wake, pdMS_TO_TICKS(20));
+        // Finish this tick's observations before the restart handler queues its flush barrier.
+        if (atomic_load(&toy_restart_state) == TOY_RESTART_REQUESTED) {
+            atomic_store(&toy_restart_state, TOY_RESTART_QUIESCED);
+            for (;;) {
+                vTaskSuspend(NULL);
+            }
+        }
+        // The microphone produces a window every 20 ms. Poll between windows in acoustic training.
+        const bool acoustic_training = input.mic_airflow_enabled && input.airflow_unavailable &&
+                                       (toy.phase == TOY_CALIBRATE || toy.phase == TOY_EXHALE);
+        const TickType_t period = pdMS_TO_TICKS(acoustic_training ? 10 : 20);
+        vTaskDelayUntil(&wake, period ? period : 1);
     }
 }
 
 esp_err_t app_start(void)
 {
     commands = xQueueCreateStatic(QUEUE_DEPTH, sizeof(command_t), queue_data, &queue_storage);
-    const esp_err_t result = connectivity_ble_start("Zhihu-S3", queue_command);
+    const esp_err_t storage_result = audio_store_init();
+    if (storage_result != ESP_OK) {
+        ESP_LOGW("app", "Audio storage unavailable: %s", esp_err_to_name(storage_result));
+    }
+    esp_fill_random(breath_boot_nonce, sizeof(breath_boot_nonce));
+    breath_history_init(breath_boot_nonce);
+    atomic_store(&toy_restart_state, TOY_RUNNING);
+    breath_archive_writable = false;
+    if (!bsp_sim_available()) {
+        const esp_err_t archive_result = breath_archive_init(breath_boot_nonce);
+        breath_archive_writable = archive_result == ESP_OK;
+        if (!breath_archive_writable) {
+            ESP_LOGW("app", "Breath archive writes unavailable: %s", esp_err_to_name(archive_result));
+        }
+    }
+    publish_breath_observation(NULL, 0);
+    publish_clip_delete();
+    publish_feed_status();
+    publish_guide(NULL);
+    toy_t initial;
+    toy_init(&initial, (uint32_t)uptime_ms());
+    publish_emotion_profile(&initial);
+    const esp_err_t result = connectivity_ble_start("Zhihu-S3", queue_command, transfer_audio, transfer_breath_history,
+                                                    transfer_breath_archive, queue_canteen_command);
     if (result != ESP_OK) {
         return result;
     }
-    return xTaskCreate(run_toy, "toy", 4096, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    SemaphoreHandle_t ready = xSemaphoreCreateBinaryStatic(&ready_storage);
+    if (xTaskCreate(run_toy, "toy", 4096, ready, 5, NULL) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (xSemaphoreTake(ready, pdMS_TO_TICKS(APP_START_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    if (breath_archive_writable) {
+        const esp_err_t shutdown_result = esp_register_shutdown_handler(flush_breath_archive);
+        if (shutdown_result != ESP_OK) {
+            ESP_LOGW("app", "Breath archive flush hook unavailable: %s", esp_err_to_name(shutdown_result));
+        }
+    }
+    return ESP_OK;
+}
+
+bool app_reserve_usb_capture(void)
+{
+    return audio_store_reserve_usb_capture();
+}
+
+void app_release_usb_capture(void)
+{
+    audio_store_release_usb_capture();
+}
+
+bool app_reserve_firmware_update(void)
+{
+    return audio_store_reserve_update();
+}
+
+void app_release_firmware_update(void)
+{
+    audio_store_release_update();
 }

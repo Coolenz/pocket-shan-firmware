@@ -1,0 +1,31 @@
+menu "Zhihu BLE"
+
+    config TOY_BLE_ADAPTIVE_ADVERTISING
+        bool "Reduce connectable advertising after the discovery window"
+        default y
+        help
+            Start with the configured discovery interval on power-up.
+            After the discovery window or an established link ends, use the idle interval.
+
+    config TOY_BLE_ADV_INTERVAL_MS
+        int "Discovery advertising interval (ms)"
+        range 20 999 if TOY_BLE_ADAPTIVE_ADVERTISING
+        range 20 10240 if !TOY_BLE_ADAPTIVE_ADVERTISING
+        default 100
+        help
+            Use 100 ms for development and for the fast discovery window.
+            NimBLE converts the selected value to controller units of 0.625 ms.
+
+    config TOY_BLE_ADV_FAST_SECONDS
+        int "Fast discovery window (seconds)"
+        depends on TOY_BLE_ADAPTIVE_ADVERTISING
+        range 5 60
+        default 30
+
+    config TOY_BLE_ADV_IDLE_INTERVAL_MS
+        int "Idle advertising interval (ms)"
+        depends on TOY_BLE_ADAPTIVE_ADVERTISING
+        range 1000 10240
+        default 1000
+
+endmenu

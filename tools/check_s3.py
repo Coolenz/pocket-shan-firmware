@@ -1,0 +1,494 @@
+"""检查 Zhihu-S3 的 USB OTA 和 BLE，或验收呼吸引导、板载录音和默认接线。"""
+
+import argparse
+import asyncio
+import re
+import struct
+import sys
+from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from .check_s3_audio import RecordingCheckError, verify_recording
+    from .check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
+    from .check_s3_inputs import InputCheckError, verify_inputs
+else:
+    from check_s3_audio import RecordingCheckError, verify_recording
+    from check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
+    from check_s3_inputs import InputCheckError, verify_inputs
+
+
+DEVICE_NAME = "Zhihu-S3"
+UUID_STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
+SERVICE_UUID = UUID_STEM + "0000"
+BLE_TIMEOUT = 8
+USB_TIMEOUT = 3
+PRESSURE_UNAVAILABLE = -32768
+U16_UNAVAILABLE = 0xFFFF
+PHASES = ("待机", "校准", "吸气", "屏息", "呼气", "完成", "呼气后停顿")
+GUIDE_PRESETS = ("4–2–6", "矩形 4–6", "箱式 4–4–4–4")
+EMOTIONS = ("焦虑", "开心", "平静", "疲惫")
+
+
+class CheckError(Exception):
+    pass
+
+
+def check_packet(data, label, *sizes):
+    if len(data) not in sizes:
+        allowed = " 或 ".join(map(str, sizes))
+        raise CheckError(f"{label}长度 {len(data)} 字节，预期 {allowed} 字节")
+    if data[0] != 1:
+        raise CheckError(f"{label}协议版本 {data[0]} 不受支持")
+
+
+def pressure_text(value):
+    return "无读数" if value == PRESSURE_UNAVAILABLE else f"{value} Pa"
+
+
+def battery_text(value):
+    if value == 255:
+        return "无读数"
+    if value > 100:
+        raise CheckError(f"电量百分比超出协议范围（{value}）")
+    return f"{value}%"
+
+
+def choice_text(value, choices):
+    return choices[value] if value < len(choices) else f"未知（{value}）"
+
+
+def state_text(data, *, extended=False):
+    check_packet(data, "设备状态", 20 if extended else 17)
+    offset = 3 if extended else 0
+    phase, mood = data[1:3]
+    breaths = struct.unpack_from("<I", data, 3)[0] if extended else data[3]
+    count = "≥255" if not extended and breaths == 255 else str(breaths)
+    battery, brightness, halo = data[4 + offset:7 + offset]
+    flags = data[10 + offset]
+    current, peak, remaining = struct.unpack_from("<hhH", data, 11 + offset)
+    profile = "模拟外设" if flags & 4 else "真实外设"
+    active = [label for bit, label in ((5, "录音中"), (4, "等待投喂"), (3, "提醒中"), (7, "麦克风待机"))
+              if flags & (1 << bit)]
+    guide = f"{choice_text(phase, PHASES)} {remaining / 1000:.2f} 秒" if remaining else choice_text(phase, PHASES)
+    return (f"{profile}，{guide}，呼吸 {count} 口，{choice_text(mood, EMOTIONS)}，"
+            f"电量 {battery_text(battery)}，亮度 {brightness}% / 光晕 {halo}%\n"
+            f"  压差 {pressure_text(current)}，峰值 {pressure_text(peak)}，马达指令 {'开启' if flags & 1 else '关闭'}"
+            + ("，" + "、".join(active) if active else ""))
+
+
+def breath_text(data):
+    if not data:
+        return "暂无呼吸回报"
+    check_packet(data, "呼吸回报", 9)
+    _, count, valid, peak, battery, _, sequence = struct.unpack("<BBBhBBH", data)
+    count_label = "≥255" if count == 255 else str(count)
+    return (f"序号 {sequence}，第 {count_label} 口，{'有效' if valid else '未达阈值'}，"
+            f"峰值 {pressure_text(peak)}，电量 {battery_text(battery)}")
+
+
+def guide_text(data):
+    check_packet(data, "引导节拍", 3)
+    _, mask, active = data
+    if not mask or (active != 0xFF and (active > 7 or not mask & (1 << active))):
+        raise CheckError("运行节拍与支持列表不符")
+    supported = "、".join(label for preset, label in enumerate(GUIDE_PRESETS) if mask & (1 << preset)) or "未知"
+    current = "待机" if active == 0xFF else choice_text(active, GUIDE_PRESETS)
+    return f"当前 {current}，支持 {supported}"
+
+
+def emotion_profile_text(data):
+    check_packet(data, "情绪参数", 10)
+    _, emotion, mode, valence, arousal, red, green, blue = struct.unpack("<BBBhHBBB", data)
+    modes = ("待机", "呼吸", "投喂", "录音")
+    if emotion >= len(EMOTIONS) or mode >= len(modes) or not -1000 <= valence <= 1000 or arousal > 1000:
+        raise CheckError("情绪参数超出协议范围")
+    return f"{EMOTIONS[emotion]}，{modes[mode]}，效价 {valence / 1000:g}，唤醒度 {arousal / 1000:g}，#{red:02X}{green:02X}{blue:02X}"
+
+
+def feed_status_text(data):
+    check_packet(data, "投喂状态", 6)
+    _, status, token = struct.unpack("<BBI", data)
+    statuses = ("暂无投喂", "等待结果", "已应用", "已结束", "设备忙")
+    if status >= len(statuses) or (status == 0) != (token == 0):
+        raise CheckError("投喂状态与编号不符")
+    return f"{statuses[status]}，编号 {token:#010x}" if token else statuses[status]
+
+
+def breath_preset_text(flags):
+    preset = (flags >> 3) & 3
+    return GUIDE_PRESETS[preset] if flags & 4 and preset < len(GUIDE_PRESETS) else "未记录"
+
+
+def breath_observation_text(data):
+    check_packet(data, "呼吸观测", 16)
+    _, flags, _, sequence, peak = struct.unpack("<BB8sIh", data)
+    if not flags & 1:
+        return "本次启动后暂无完整呼吸"
+    result = "有效" if flags & 2 else "未达阈值"
+    return f"序号 {sequence}，{result}，峰值 {pressure_text(peak)}，节拍 {breath_preset_text(flags)}"
+
+
+def breath_history_text(data):
+    header_size, entry_size = 14, 11
+    check_packet(data, "呼吸历史", *(header_size + entry_size * count for count in range(9)))
+    _, count, _, latest = struct.unpack_from("<BB8sI", data)
+    if len(data) != header_size + count * entry_size:
+        raise CheckError("呼吸历史条数和长度不符")
+    sequences = []
+    presets = set()
+    for offset in range(header_size, len(data), entry_size):
+        sequence, flags, _, _ = struct.unpack_from("<IBhI", data, offset)
+        if not flags & 1 or not 0 < sequence <= latest or (sequences and sequence <= sequences[-1]):
+            raise CheckError("呼吸历史条目有误")
+        sequences.append(sequence)
+        presets.add(breath_preset_text(flags))
+    if not sequences:
+        return "本次启动后暂无可补传的呼吸"
+    return (f"本次启动最新序号 {latest}，首批 {count} 口（序号 {sequences[0]} 到 {sequences[-1]}），"
+            f"节拍 {'、'.join(sorted(presets))}")
+
+
+def retained_breath_history_text(data):
+    header_bytes, record_bytes = 6, 23
+    check_packet(data, "板载呼吸记录", *(header_bytes + record_bytes * count for count in range(9)))
+    _, count, latest = struct.unpack_from("<BBI", data)
+    if len(data) != header_bytes + count * record_bytes or (count == 0) != (latest == 0):
+        raise CheckError("板载呼吸记录条数、长度或游标有误")
+    if not count:
+        return "暂无持久记录"
+    first = previous = undated = 0
+    boots = set()
+    for offset in range(header_bytes, len(data), record_bytes):
+        cursor, nonce, sequence, flags, _, epoch_seconds = struct.unpack_from("<I8sIBhI", data, offset)
+        if not previous < cursor <= latest or not sequence or not flags & 1:
+            raise CheckError("板载呼吸记录条目有误")
+        first = first or cursor
+        previous = cursor
+        boots.add(nonce)
+        undated += epoch_seconds == 0
+    return (f"最新游标 {latest}，首批 {count} 口（游标 {first} 到 {previous}），"
+            f"来自 {len(boots)} 次启动，{undated} 口完成时间未知")
+
+
+def diagnostics_text(data):
+    check_packet(data, "硬件诊断", 16)
+    _, flags, samples, nonzero, peak, presses, edges = struct.unpack("<BBIIHHH", data)
+    mic = f"采样 {samples:,}，非零 {nonzero:,}，区间峰值 {peak}" if flags & 1 else "未就绪"
+    button = (f"{'按下' if flags & 128 else '释放'}（原始 {int(bool(flags & 64))}），累计按下 {presses}"
+              if flags & 4 else "未就绪")
+    airflow = (f"{'有气流' if flags & 32 else '静止'}（原始 {int(bool(flags & 16))}），累计跳变 {edges}"
+               if flags & 8 else "未就绪")
+    return f"麦克风 {mic}\n  鼻键 GPIO13 {button}\n  气流 GPIO9 {airflow}"
+
+
+def mic_faults_text(data):
+    check_packet(data, "麦克风采集故障", 15)
+    _, flags, fault, dma, fifo, reads = struct.unpack("<BBBIII", data)
+    if not flags & 1:
+        return "未就绪"
+    causes = ("无", "DMA 队列溢出", "录音缓冲区溢出", "I²S 读取错误")
+    return (f"DMA 丢块 {dma:,}，缓冲溢出 {fifo:,}，I²S 错误 {reads:,}，"
+            f"最近采集故障 {choice_text(fault, causes)}")
+
+
+def mic_airflow_text(data):
+    sources = ("无", "SDP31 压差", "GPIO DO", "麦克风")
+    if len(data) != 10:
+        return None
+    version, flags, source, reserved, low, total, threshold = struct.unpack("<BBBBHHH", data)
+    if version != 1 or not flags & 1 or source >= len(sources) or reserved:
+        return None
+
+    ready = bool(flags & 2)
+    calibrated = bool(flags & 4)
+    sampling = "采样有效" if ready else "等待有效采样"
+    calibration = "已校准" if calibrated else "等待校准"
+    candidate = "，麦克风判为候选" if ready and calibrated and flags & 8 else ""
+    return (f"当前气流来源 {sources[source]}，{sampling}，{calibration}{candidate}，"
+            f"相对声学幅值（低频 / 总量 / 阈值） "
+            f"{low if ready else '—'} / {total if ready else '—'} / {threshold if calibrated else '—'}")
+
+
+def audio_text(data):
+    check_packet(data, "录音状态", 16)
+    _, flags, count, free, latest, error = struct.unpack("<BBHIII", data)
+    status = "未就绪"
+    if flags & 1:
+        status = "正在保存" if flags & 4 else "正在录音" if flags & 2 else "就绪"
+    if flags & 128:
+        status = "正在录制 USB 原声"
+    return (f"{status}，已保存 {count} 段，估算可用 {free:,} 字节，最新录音 {latest or '无'}"
+            + (f"，最近错误 0x{error:x}" if error else ""))
+
+
+def clip_delete_text(data):
+    check_packet(data, "录音清理", 14)
+    _, state, clip, _, error = struct.unpack("<BBIII", data)
+    if state == 0:
+        return "暂无清理请求"
+    steps = ("", "等待设备确认", "已清理", "已取消", "已超时", "失败")
+    return f"录音 {clip}，{choice_text(state, steps)}" + (f"，错误 0x{error:x}" if error else "")
+
+
+def peripherals_text(data):
+    check_packet(data, "可选外设", 5, 7, 9)
+    flags = data[1]
+    raw, squeeze = struct.unpack_from("<HB", data, 2)
+    ring = "已启用" if flags & 1 else "未启用"
+    motor = ("驱动开启" if flags & 16 else "驱动关闭") if flags & 2 else "未启用"
+    fsr = "未启用"
+    if flags & 4:
+        fsr = f"{squeeze}%（ADC {raw}）" if flags & 8 and raw != U16_UNAVAILABLE else "无读数"
+    readings = [f"灯环 {ring}，马达 {motor}，FSR {fsr}"]
+    if len(data) >= 7:
+        (pressure,) = struct.unpack_from("<h", data, 5)
+        sdp31 = pressure_text(pressure if flags & 64 else PRESSURE_UNAVAILABLE) if flags & 32 else "未配置"
+        readings.append(f"SDP31 原始压差 {sdp31}")
+    if len(data) == 9:
+        (mv,) = struct.unpack_from("<H", data, 7)
+        battery = (f"{mv} mV" if mv != U16_UNAVAILABLE else "无读数") if flags & 128 else "未配置"
+        readings.append(f"电池电压 {battery}")
+    return "\n  ".join(readings)
+
+
+def check_usb(port):
+    try:
+        if __package__:
+            from .usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, wait_for_info
+        else:
+            from usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, wait_for_info
+    except ImportError as error:
+        raise CheckError("USB 检查需要 pyserial（python -m pip install pyserial）") from error
+
+    try:
+        info = wait_for_info(port, timeout=USB_TIMEOUT)
+    except (OtaError, OSError, ValueError) as error:
+        raise CheckError(str(error)) from error
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", info.elf_sha) or info.capacity <= 0:
+        raise CheckError("USB OTA 返回了无效的镜像标识或分区容量")
+    print(f"USB OTA  {port}，运行分区 {info.slot}，备用槽 {info.capacity:,} 字节，ELF SHA-256 {info.elf_sha}", flush=True)
+    if info.startup_error is not None:
+        raise CheckError(f"设备处于 USB 恢复模式（{RECOVERY_LABELS[info.startup_error]}）")
+    if info.layout_state in ("legacy", "different"):
+        raise CheckError(LAYOUT_LABELS[info.layout_state])
+    print(f"  {LAYOUT_LABELS[info.layout_state]}", flush=True)
+
+
+async def read_value(client, characteristic, label):
+    try:
+        return await asyncio.wait_for(client.read_gatt_char(characteristic, use_cached=False), BLE_TIMEOUT)
+    except TimeoutError as error:
+        raise CheckError(f"读取{label}超时") from error
+
+
+async def read_device_state(client, legacy, extended=None, backend_errors=()):
+    if extended is not None:
+        fallback_errors = (CheckError, OSError, ValueError, RuntimeError) + backend_errors
+        try:
+            data = await read_value(client, extended, "扩展设备状态")
+            return state_text(data, extended=True)
+        except fallback_errors:
+            pass
+    if legacy is None:
+        raise CheckError("设备缺少可用的状态特征 0x0002 或 0x0010")
+    return state_text(await read_value(client, legacy, "设备状态"))
+
+
+async def read_telemetry(client, characteristics):
+    values = {}
+    for label, characteristic, decode in characteristics:
+        if characteristic is None:
+            values[label] = "固件未提供"
+            continue
+        data = await read_value(client, characteristic, label)
+        value = decode(data)
+        if value is not None:
+            values[label] = value
+    return values
+
+
+async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, record_test=None, output=None,
+                    input_test=False, standby_test=False):
+    try:
+        from bleak import BleakClient, BleakScanner
+        from bleak.exc import BleakError
+    except ImportError as error:
+        raise CheckError("BLE 检查需要 Bleak（python -m pip install bleak）") from error
+
+    try:
+        def is_board(device, advert):
+            return ((advert.local_name or device.name) == DEVICE_NAME
+                    and (not address or device.address.casefold() == address.casefold()))
+
+        if (guide_test or record_test or input_test or standby_test) and not address:
+            discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
+            candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
+            if len(candidates) > 1:
+                addresses = "、".join(device.address for device in candidates)
+                raise CheckError(f"发现多个 {DEVICE_NAME}，请用 --address 指定要验收的设备（{addresses}）。")
+            board = candidates[0] if candidates else None
+        else:
+            board = await asyncio.wait_for(BleakScanner.find_device_by_filter(is_board, timeout=BLE_TIMEOUT), BLE_TIMEOUT + 2)
+        if board is None:
+            name = f"{DEVICE_NAME}（{address}）" if address else DEVICE_NAME
+            raise CheckError(f"未发现 {name} 广播。若网页已连接，请先断开该连接。")
+        client = BleakClient(board, timeout=BLE_TIMEOUT, winrt={"use_cached_services": False})
+        try:
+            await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
+            service = client.services.get_service(SERVICE_UUID)
+            if service is None:
+                raise CheckError("设备未提供 S3 联调 GATT 服务")
+
+            print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
+            if guide_test:
+                try:
+                    await verify_guide(client, service, guide_test, guide_cycles)
+                except GuideCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
+            if record_test:
+                try:
+                    await verify_recording(client, service, UUID_STEM, record_test, output,
+                                           report=lambda message: print(message, flush=True))
+                except RecordingCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
+            if input_test:
+                try:
+                    await verify_inputs(client, service, UUID_STEM, report=lambda message: print(message, flush=True))
+                except InputCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
+            if standby_test:
+                try:
+                    await verify_standby(client, service, report=lambda message: print(message, flush=True))
+                except GuideCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
+
+            extended_state = service.get_characteristic(f"{UUID_STEM}0010")
+            legacy_state = service.get_characteristic(f"{UUID_STEM}0002")
+            characteristics = []
+            for number, label, decode in ((4, "硬件诊断", diagnostics_text),
+                                          (5, "录音状态", audio_text), (3, "最近呼吸回报", breath_text),
+                                          (8, "可选外设", peripherals_text), (9, "录音清理", clip_delete_text),
+                                          (10, "呼吸观测", breath_observation_text), (12, "麦克风采集故障", mic_faults_text)):
+                characteristic = service.get_characteristic(f"{UUID_STEM}{number:04x}")
+                if characteristic is None and number not in (3, 8, 9, 10, 12):
+                    raise CheckError(f"设备缺少{label}特征 0x{number:04x}")
+                characteristics.append((label, characteristic, decode))
+            mic_airflow = service.get_characteristic(f"{UUID_STEM}000d")
+            if mic_airflow is not None:
+                characteristics.append(("麦克风备用气流", mic_airflow, mic_airflow_text))
+            guide = service.get_characteristic(f"{UUID_STEM}000e")
+            if guide is not None:
+                characteristics.append(("引导节拍", guide, guide_text))
+            emotion_profile = service.get_characteristic(f"{UUID_STEM}000f")
+            if emotion_profile is not None:
+                characteristics.append(("情绪参数", emotion_profile, emotion_profile_text))
+            feed_status = service.get_characteristic(f"{UUID_STEM}0011")
+            if feed_status is not None:
+                characteristics.append(("投喂状态", feed_status, feed_status_text))
+
+            history = service.get_characteristic(f"{UUID_STEM}000b")
+            if history is not None:
+                await asyncio.wait_for(client.write_gatt_char(history, b"\x01\x00\x00\x00\x00", response=True), BLE_TIMEOUT)
+                page = await asyncio.wait_for(client.read_gatt_char(history, use_cached=False), BLE_TIMEOUT)
+                print(f"呼吸历史  {breath_history_text(page)}", flush=True)
+            retained = service.get_characteristic(f"{UUID_STEM}0012")
+            if retained is not None:
+                try:
+                    # A zero clock field inspects the archive without setting a device time anchor.
+                    await asyncio.wait_for(client.write_gatt_char(retained, b"\x01" + bytes(8), response=True), BLE_TIMEOUT)
+                    page = await asyncio.wait_for(client.read_gatt_char(retained, use_cached=False), BLE_TIMEOUT)
+                    print(f"板载呼吸记录  {retained_breath_history_text(page)}", flush=True)
+                except (BleakError, TimeoutError, CheckError) as error:
+                    print(f"板载呼吸记录  暂不可读。{error}", flush=True)
+            previous = {}
+            loop = asyncio.get_running_loop()
+            end = loop.time() + monitor
+            while True:
+                values = {
+                    "设备状态": await read_device_state(client, legacy_state, extended_state, (BleakError,)),
+                    **await read_telemetry(client, characteristics),
+                }
+                for label, value in values.items():
+                    if value != previous.get(label):
+                        stamp = f"[{datetime.now():%H:%M:%S}] " if monitor else ""
+                        print(f"{stamp}{label}  {value}", flush=True)
+                previous = values
+                if loop.time() + 1 > end:
+                    break
+                await asyncio.sleep(1)
+        finally:
+            if client.is_connected:
+                await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
+    except ImportError as error:
+        raise CheckError(f"BLE 后端缺少依赖，请在当前 Python 环境重新安装 bleak（{error}）") from error
+    except TimeoutError as error:
+        raise CheckError("扫描、连接或断开 BLE 超时") from error
+    except (BleakError, OSError, ValueError, RuntimeError) as error:
+        raise CheckError(str(error) or type(error).__name__) from error
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", help="同时通过 USB Serial/JTAG 查询 OTA 信息，例如 COM9")
+    parser.add_argument("--usb-only", action="store_true", help="只查询 USB OTA，需要 --port")
+    parser.add_argument("--monitor", type=int, default=0, metavar="秒", help="每秒读取 BLE 回传，最多 300 秒")
+    parser.add_argument("--address", help="选择指定的 BLE 设备地址")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--guide-test", choices=GUIDE_TEST_PRESETS,
+                      help="从待机启动引导，通过 BLE 通知验收阶段时序和震动指令")
+    mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
+                      help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
+    mode.add_argument("--input-test", action="store_true",
+                      help="按提示操作实物，验收 GPIO13 鼻键、GPIO9 气流和 INMP441 采样")
+    mode.add_argument("--standby-test", action="store_true",
+                      help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
+    parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
+    parser.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
+                        help="每种节拍验收的完整呼吸轮数，默认 1")
+    args = parser.parse_args(argv)
+    if args.usb_only and not args.port:
+        parser.error("--usb-only 需要同时提供 --port")
+    if not 0 <= args.monitor <= 300 or (args.monitor and args.usb_only):
+        parser.error("--monitor 需要 BLE，时长为 0–300 秒")
+    if args.guide_test and (args.usb_only or args.monitor):
+        parser.error("--guide-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.guide_cycles is not None and not args.guide_test:
+        parser.error("--guide-cycles 需要 --guide-test")
+    if args.record_test and (args.usb_only or args.monitor):
+        parser.error("--record-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.input_test and (args.usb_only or args.monitor):
+        parser.error("--input-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.standby_test and (args.usb_only or args.monitor):
+        parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
+    if bool(args.record_test) != bool(args.output):
+        parser.error("--record-test 和 --output 必须同时提供")
+    if args.output is not None and args.output.exists():
+        parser.error(f"输出文件已存在：{args.output}")
+
+    failed = False
+    if args.port:
+        try:
+            check_usb(args.port)
+        except CheckError as error:
+            print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
+            failed = True
+    if not args.usb_only:
+        try:
+            asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=args.guide_cycles or 1,
+                                  address=args.address, record_test=args.record_test, output=args.output,
+                                  input_test=args.input_test, standby_test=args.standby_test))
+        except CheckError as error:
+            print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
+            failed = True
+        except KeyboardInterrupt:
+            return 130
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

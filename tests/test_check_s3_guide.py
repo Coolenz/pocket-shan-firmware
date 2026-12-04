@@ -1,0 +1,349 @@
+import contextlib
+import io
+import unittest
+from unittest.mock import patch
+
+from tools import check_s3_guide as guide
+
+
+PATTERNS = (
+    ((2, 4), (3, 2), (4, 6)),
+    ((2, 4), (4, 6)),
+    ((2, 4), (3, 4), (4, 4), (6, 4)),
+)
+
+
+def packet(phase=0, count=0, remaining=0, flags=0, brightness=20):
+    return bytes((1, phase, 0, count, 0, brightness, 0, 0, 0, 0, flags, 0, 0, 0, 0)) + remaining.to_bytes(2, "little")
+
+
+class FakeService:
+    def __init__(self, presets=True):
+        self.presets = presets
+
+    def get_characteristic(self, uuid):
+        number = int(uuid[-4:], 16)
+        return number if number in (1, 2) or (number == 14 and self.presets) else None
+
+
+class FakeClient:
+    is_connected = True
+
+    def __init__(self, cycles, fault=None):
+        self.cycles = cycles
+        self.fault = fault
+        self.clock = 100.0
+        self.state = packet(flags=0x20 if fault == "recording" else 0)
+        if fault == "constant_dark":
+            self.state = packet(brightness=0)
+        elif fault == "changing_feed_light":
+            self.state = packet(flags=0x10, brightness=15)
+        self.mask = 0b111
+        self.active = 255
+        self.commands = []
+        self.notifier = None
+
+    async def start_notify(self, characteristic, callback):
+        assert characteristic == 2
+        self.notifier = callback
+        if self.fault == "notification_conflict":
+            callback(2, packet(2, remaining=1000))
+
+    async def stop_notify(self, characteristic):
+        assert characteristic == 2
+        self.notifier = None
+        if self.fault == "notify_cleanup":
+            raise RuntimeError("取消订阅失败")
+
+    async def read_gatt_char(self, characteristic, *, use_cached):
+        assert use_cached is False
+        return self.state if characteristic == 2 else bytes((1, self.mask, self.active))
+
+    def emit(self, at, phase, count, remaining=0, motor=False, brightness=20):
+        self.clock = at
+        self.state = packet(phase, count, remaining, int(motor), brightness)
+        self.notifier(2, self.state)
+
+    def pulse_phase(self, at, phase, count, duration, pulses):
+        duration_ms = duration * 1000
+
+        def sample(elapsed, motor=False):
+            remaining_ms = max(0, duration_ms - elapsed)
+            if self.fault == "constant_dark":
+                brightness = 0
+            elif phase == 2:
+                brightness = 20 + 80 * elapsed // duration_ms
+            elif phase == 3:
+                brightness = 99 if self.fault == "dim_hold" else 100
+            elif phase == 4:
+                brightness = 100 if self.fault == "fixed_exhale" else 20 + 80 * remaining_ms // duration_ms
+            elif phase == 6:
+                brightness = 40 if self.fault == "bright_rest" else 20
+            elif phase == 1 and self.fault == "calibration_drift" and elapsed:
+                brightness = 21
+            elif phase == 1 and self.fault == "changing_feed_light":
+                brightness = 17
+            elif phase == 0 and self.fault == "wrong_idle_after_stop":
+                brightness = 0
+            else:
+                brightness = 20
+            self.emit(at + elapsed / 1000, phase, count, remaining_ms, motor, brightness)
+
+        for pulse in range(pulses):
+            rise_ms = 180 * pulse
+            sample(rise_ms, True)
+            sample(rise_ms + 100)
+        if not pulses:
+            sample(0)
+        if duration:
+            if self.fault != "missing_middle" or phase != 2:
+                sample(duration_ms // 2)
+            if self.fault != "missing_late" or phase != 4:
+                sample(duration_ms - 200)
+
+    async def write_gatt_char(self, characteristic, command, *, response):
+        assert characteristic == 1 and response and self.notifier
+        self.commands.append(command)
+        if command == bytes((1, 3)):
+            count = self.state[3]
+            self.active = 255
+            pulses = {"stop_pulse": 1, "extra_stop_pulse": 3}.get(self.fault, 2)
+            self.pulse_phase(self.clock + 0.02, 0, count, 0, pulses)
+            return
+
+        assert command[0] == 1 and command[1] in (2, 16)
+        preset = command[2] if command[1] == 16 else 0
+        self.active = 2 if self.fault == "different_preset" else preset
+        if self.fault in ("lost_start", "start_ack", "notify_cleanup", "unrelated_start"):
+            self.clock += 0.05
+            self.state = packet(1, remaining=500 if self.fault == "unrelated_start" else 1970)
+            if self.fault == "start_ack":
+                raise TimeoutError()
+            return
+
+        calibration_start = self.clock + 0.02
+        self.pulse_phase(calibration_start, 1, 0, 2, 0)
+        at = calibration_start + (3 if self.fault == "bad_timing" else 2)
+        for cycle in range(self.cycles):
+            for phase, duration in PATTERNS[preset]:
+                count = cycle + (phase == 6)
+                if self.fault == "bad_count" and phase == 6:
+                    count -= 1
+                if self.fault == "wrong_phase" and phase == 3:
+                    phase = 6
+                pulses = 2 if phase == 2 and preset != 2 and cycle else 1
+                if self.fault == "no_motor" and phase == 3:
+                    pulses = 0
+                self.pulse_phase(at, phase, count, duration, pulses)
+                at += duration
+            if self.fault == "legacy_ends" and cycle == 2:
+                self.emit(at, 5, 3, 2000, True)
+                return
+        self.pulse_phase(at, 2, self.cycles, 4, 1 if preset == 2 else 2)
+
+
+class GuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
+    async def verify(self, client, preset, cycles, service=None):
+        with (patch.object(guide, "monotonic", lambda: client.clock),
+              patch.object(guide, "START_TIMEOUT", 0.05),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            await guide.verify_guide(client, service or FakeService(), preset, cycles)
+
+    async def test_all_preset_sequences_and_ten_continuous_cycles(self):
+        client = FakeClient(10)
+        await self.verify(client, "all", 10)
+        self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03", b"\x01\x10\x01", b"\x01\x03",
+                                           b"\x01\x10\x02", b"\x01\x03"])
+        self.assertIsNone(client.notifier)
+
+    async def test_default_wire_fallback_and_legacy_autostop(self):
+        client = FakeClient(1)
+        await self.verify(client, "default", 1, FakeService(presets=False))
+        self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+
+        legacy = FakeClient(10, "legacy_ends")
+        with self.assertRaisesRegex(guide.GuideCheckError, "阶段顺序异常"):
+            await self.verify(legacy, "default", 10, FakeService(presets=False))
+        self.assertIsNone(legacy.notifier)
+
+    async def test_preflight_rejects_recording_conflicting_state_and_missing_presets(self):
+        cases = (("recording", "default", FakeService()), ("notification_conflict", "default", FakeService()),
+                 (None, "rectangle", FakeService(presets=False)), (None, "all", FakeService(presets=False)))
+        for fault, preset, service in cases:
+            with self.subTest(fault=fault, preset=preset):
+                client = FakeClient(1, fault)
+                with self.assertRaises(guide.GuideCheckError):
+                    await self.verify(client, preset, 1, service)
+                self.assertEqual(client.commands, [])
+                self.assertIsNone(client.notifier)
+
+    async def test_phase_faults_fail_and_stop_own_guide(self):
+        for fault, preset, message in (("bad_timing", "default", "通知间隔"),
+                                       ("wrong_phase", "default", "阶段顺序异常"),
+                                       ("bad_count", "box", "预期第 1 口"),
+                                       ("no_motor", "default", "马达脉冲")):
+            with self.subTest(fault=fault):
+                client = FakeClient(1, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, message):
+                    await self.verify(client, preset, 1)
+                self.assertEqual(client.commands[-1], b"\x01\x03")
+                self.assertIsNone(client.notifier)
+
+    async def test_light_ignores_preflight_feed_animation_drift_but_not_calibration_drift(self):
+        await self.verify(FakeClient(1, "changing_feed_light"), "default", 1)
+        with self.assertRaisesRegex(guide.GuideCheckError, "校准亮度指令"):
+            await self.verify(FakeClient(1, "calibration_drift"), "default", 1)
+
+    async def test_light_rejects_wrong_curves_and_missing_samples(self):
+        cases = (("constant_dark", "default", "吸气亮度指令"),
+                 ("dim_hold", "default", "屏息亮度指令"),
+                 ("fixed_exhale", "rectangle", "呼气亮度指令"),
+                 ("bright_rest", "box", "呼气后停顿亮度指令"),
+                 ("wrong_idle_after_stop", "box", "待机亮度指令"),
+                 ("missing_middle", "default", "吸气缺少中段亮度采样"),
+                 ("missing_late", "default", "呼气缺少末段亮度采样"))
+        for fault, preset, message in cases:
+            with self.subTest(fault=fault, preset=preset):
+                client = FakeClient(1, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, message):
+                    await self.verify(client, preset, 1)
+                self.assertEqual(client.commands[-1], b"\x01\x03")
+                self.assertIsNone(client.notifier)
+
+    async def test_ambiguous_start_recovers_and_preserves_initial_failure(self):
+        for fault, message in (("lost_start", "等待校准通知超时"), ("start_ack", "写入引导命令超时"),
+                               ("notify_cleanup", "等待校准通知超时")):
+            with self.subTest(fault=fault):
+                client = FakeClient(1, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, message):
+                    await self.verify(client, "rectangle", 1)
+                self.assertEqual(client.commands, [b"\x01\x10\x01", b"\x01\x03"])
+                self.assertIsNone(client.notifier)
+
+    async def test_wrong_active_preset_does_not_send_stop(self):
+        client = FakeClient(1, "different_preset")
+        with self.assertRaisesRegex(guide.GuideCheckError, "没有回传选定的引导节拍"):
+            await self.verify(client, "rectangle", 1)
+        self.assertEqual(client.commands, [b"\x01\x10\x01"])
+        self.assertIsNone(client.notifier)
+
+    async def test_start_timeout_does_not_stop_already_running_guide(self):
+        client = FakeClient(1, "unrelated_start")
+        with self.assertRaisesRegex(guide.GuideCheckError, "等待校准通知超时"):
+            await self.verify(client, "default", 1)
+        self.assertEqual(client.commands, [b"\x01\x02"])
+        self.assertIsNone(client.notifier)
+
+    async def test_missing_or_extra_stop_pulse_is_a_failure(self):
+        for fault, message in (("stop_pulse", "等待待机马达脉冲通知超时"),
+                               ("extra_stop_pulse", "待机收到多余的马达脉冲")):
+            with self.subTest(fault=fault):
+                client = FakeClient(1, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, message):
+                    await self.verify(client, "default", 1)
+                self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+                self.assertIsNone(client.notifier)
+
+
+class StandbyService(FakeService):
+    def get_characteristic(self, uuid):
+        return 4 if uuid.endswith("0004") else super().get_characteristic(uuid)
+
+
+class StandbyClient(FakeClient):
+    def __init__(self, fault=None):
+        super().__init__(1, fault)
+        self.state = packet(flags=guide.MIC_STANDBY_FLAG)
+        samples = [0xFFFF_F000, 192000, 288000, 844000, 844000]
+        if self.fault == "no_late_samples":
+            samples[2] = samples[1]
+        elif self.fault == "sampling_while_asleep":
+            samples[4] += 48000
+        self.diagnostic_reads = iter(samples)
+        self.diagnostic_number = 0
+
+    async def read_gatt_char(self, characteristic, *, use_cached):
+        if characteristic != 4:
+            return await super().read_gatt_char(characteristic, use_cached=use_cached)
+        assert use_cached is False
+        self.diagnostic_number += 1
+        samples = next(self.diagnostic_reads)
+        if self.fault == "slow_read_masks_sampling":
+            if self.diagnostic_number == 4:
+                self.clock += 1.5
+            elif self.diagnostic_number == 5 and self.clock >= self.sleep_at + 4:
+                samples += 48000
+        return b"\x01\x01" + samples.to_bytes(4, "little") + bytes(10)
+
+    def update(self, at, phase=guide.IDLE, remaining=0, flags=0):
+        self.clock = at
+        self.state = packet(phase=phase, remaining=remaining, flags=flags)
+        self.notifier(2, self.state)
+
+    async def write_gatt_char(self, characteristic, command, *, response):
+        assert characteristic == 1 and response and self.notifier
+        self.commands.append(command)
+        at = self.clock + 0.02
+        if command == bytes((1, 2)):
+            self.active = 0
+            self.update(at, guide.CALIBRATE, 2000, guide.MIC_STANDBY_FLAG)
+            self.update(at + 0.2, guide.CALIBRATE, 1800)
+            self.update(at + 3.0, guide.INHALE, 3000)
+            self.update(at + 7.0, guide.HOLD, 1000)
+            self.update(at + 8.3, guide.EXHALE, 5700)
+            self.update(at + 9.6, guide.EXHALE, 4400,
+                        guide.MIC_STANDBY_FLAG if self.fault == "sleep_during_guide" else 0)
+            self.update(at + 11.2, guide.EXHALE, 2800)
+            return
+
+        assert command == bytes((1, 3))
+        self.active = 255
+        self.update(at, flags=1)
+        self.update(at + 0.40)
+        delay = 4 if self.fault == "early_standby" else 10.46
+        self.sleep_at = at + delay
+        for period in (0, 0.94, 1.95, 2.97, 4.02, 5.1):
+            flags = guide.MIC_STANDBY_FLAG
+            if self.fault == "unexpected_wakeup" and period == 1.95:
+                flags = 0
+            self.update(at + delay + period, flags=flags)
+
+
+class TimedGuideLink(guide.GuideLink):
+    async def next_state(self, deadline, label, since=0):
+        state = await super().next_state(deadline, label, since)
+        self.client.clock = state.at
+        return state
+
+
+class StandbyAcceptanceTest(unittest.IsolatedAsyncioTestCase):
+    async def verify(self, client):
+        log = []
+        with (patch.object(guide, "monotonic", lambda: client.clock),
+              patch.object(guide, "GuideLink", TimedGuideLink)):
+            await guide.verify_standby(client, StandbyService(), report=log.append)
+        return log
+
+    async def test_wakes_and_keeps_sampling_then_reenters_standby_after_stop_feedback(self):
+        client = StandbyClient()
+        report = await self.verify(client)
+        self.assertIn("10.46 秒进入麦克风待机", report[-1])
+        self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+        self.assertIsNone(client.notifier)
+
+    async def test_rejects_early_standby_missing_activity_and_false_sleep_flag(self):
+        cases = (
+            ("sleep_during_guide", "提前进入待机"),
+            ("no_late_samples", "引导末段"),
+            ("early_standby", "早于预期"),
+            ("sampling_while_asleep", "采样计数仍在递增"),
+            ("slow_read_masks_sampling", "采样计数仍在递增"),
+            ("unexpected_wakeup", "自行唤醒"),
+        )
+        for fault, reason in cases:
+            with self.subTest(fault=fault):
+                client = StandbyClient(fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, reason):
+                    await self.verify(client)
+                self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+                self.assertIsNone(client.notifier)

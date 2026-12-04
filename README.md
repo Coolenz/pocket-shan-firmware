@@ -6,7 +6,7 @@
 
 ## 手持刘看山联调
 
-固件包含 4-2-6 呼吸引导和情绪、提醒、捏握、投喂逻辑。当前接入 I²S 麦克风、数字气流 DO 和鼻子按键。网页通过 BLE 显示原始电平、麦克风采样统计和呼吸回报。引脚、状态机和协议见 [功能框图](docs/功能框图.md)。
+固件包含持续循环的 4-2-6 呼吸引导，以及情绪、提醒、捏握、投喂逻辑。当前接入 I²S 麦克风、数字气流 DO 和鼻子按键。网页通过 BLE 显示原始电平、麦克风采样统计和呼吸回报。引脚、状态机和协议见 [功能框图](docs/功能框图.md)。
 
 在项目目录启动本地测试台。
 
@@ -16,28 +16,99 @@ python -m http.server 8765 --bind 127.0.0.1 --directory web
 
 在支持 Web Bluetooth 的 Chrome 或 Edge 打开 `http://localhost:8765/`，点击连接 `Zhihu-S3`。
 
+「呼吸与情绪记录」用浏览器本地存储按设备保存呼吸和情绪变化，刷新后可查看或下载最近 3,000 条明细。支持 `000B` 的固件会缓存本次启动的最近 64 口完整呼吸。网页发现实时序号跳跃时会在当前连接补读，重连时也会检查缓存。两种路径都按设备、启动标识和序号去重。板上缓存随设备重启清零。仅支持 `000A` 的旧版固件仍可回传最后一口并去重。
+
+「每日呼吸」可翻看此浏览器保存的每日呼吸次数和有效次数。按日统计单独保存，早期明细移出列表后仍可查看每日次数。
+
+待机时单击鼻键启动呼吸，呼吸中单击结束。待机时双击鼻键开始最长 60 秒的板载录音，录音中单击停录并保存。连接看山食堂网页后，可在网页点击「开始投喂」。
+
+支持 `000F` 的固件可回传情绪、效价、唤醒度、目标颜色和实际模式。看山食堂在状态变化时立即同步，并每 5 秒发送一次。S3 联调页的「模拟手机」可填写参数并查看设备回传。新版同步与呼吸、录音启停使用独立命令。
+
+已更新分区表的设备也可在「板载录音」设置 1–60 秒并开始录音。联调页默认自动接收新录音和重连后待补传的录音。校验完整并写入浏览器的「本地录音」后，网页才向设备回执。关闭「自动接收录音」可改为手动下载。断线重连、刷新或重新打开同一网页后，下载会核对设备录音并从最近保存的进度继续。存入本地的录音断开设备后仍可试听和下载，使用同一浏览器配置文件和同一网页地址即可查看。保存的 `.opus` 可用 `ffmpeg -i recording.opus recording.wav` 解码。
+
+网页在本次连接中从头下载、校验、存档且设备确认录音后，可清理对应的板上副本。待机时点「删除板上录音」，在提示后的 15 秒内按住鼻键至少 2 秒并松手。清理前网页会再次查询本地副本，清理后会刷新板载录音列表和可用空间。
+
+如果录音已经采集完成并写入恢复标记，只在存档发布时断电，固件会在下次启动时尝试恢复录音和对应情绪色。
+
+运行看山食堂仓库的 `host/memo/serve.py --diagnostics D:\zhihu\web` 后，打开 [带离线纪要的 S3 联调页](http://localhost:8767/s3/)。收到录音后可点击「生成离线纪要」，也可断开设备后从本地录音选择既有文件。转写使用电脑上的本地模型。纪要保留录音开始时的实际目标色，旧录音按已有情绪编号使用默认色。再次选择同一段录音，会打开已经保存的纪要，可继续编辑并下载 Markdown。
+
+麦克风由独立的 I²S 任务接收 DMA 数据，USB 原声录音使用 48 kHz、24 位单声道 PCM。设备在空闲待机 10 秒后暂停麦克风时钟，开始交互、USB 原声录音或板载录音会恢复采样。USB OTA 和鼻键扫描在待机期间保持工作。
+
+可使用 `sdkconfig.standby-dfs.defaults` 单独构建待机动态调频版本。构建命令、蓝牙联调和整机电流测量步骤见[功能框图](docs/功能框图.md#待机动态调频)。
+
+S3 联调页和 `tools/check_s3.py` 可查看麦克风的 DMA 丢块、录音缓冲区溢出、I²S 读取错误和本次采集故障。闪存写入期间的录音对照测试可使用[独立 I²S IRAM 构建](docs/功能框图.md#闪存写入与录音诊断)。
+
+接好灯环、马达控制模块或 FSR 之后，在 `idf.py menuconfig` 的 `Zhihu board` 中填入对应 GPIO。各项默认关闭。逐灯光效支持单圈灯环和 3×3 九灯板，可按实际灯板选择布局。[板级配置和验收步骤](docs/功能框图.md#灯环马达与捏握)
+
+SDP31 也可在同一菜单填写 SDA、SCL、I²C 地址和安装方向。网页会显示原始压差。呼吸判定在完成校准后使用有效压差，缺少有效压差时用 GPIO9。[SDP31 配置与校准](docs/功能框图.md#sdp31-数字压差)
+
+可另行构建「麦克风备用气流」联调版，在只有麦克风可用时检查声学吹气判定。该版用已有 INMP441 采样计算相对幅度，网页显示校准状态和使用的输入源。[备用气流构建与验收](docs/功能框图.md#麦克风备用气流)
+
+电池电压可经分压后接入空闲的 ADC1 引脚。在同一菜单设置采样 GPIO、实际分压比及电量估算端点。网页显示电池端电压和估算百分比。该输入默认关闭。[电池电压配置与验收](docs/功能框图.md#电池电压与电量)
+
 应用代码位于 `components/app/`，板级配置位于 `components/bsp/`，新增外设驱动放在 `components/drivers/`，BLE 和 Wi‑Fi 适配放在 `components/connectivity/`。组件之间的依赖规则见 [AGENTS.md](AGENTS.md)。
+
+默认固件开机时以 100 ms 快速广播，30 秒后改为 1000 ms。已建立的蓝牙连接断开后，设备直接以 PRD 规定的 1000 ms 间隔等待重连。可在 `menuconfig` 关闭自适应广播，使用固定间隔联调。[构建和验证步骤](docs/功能框图.md#低功耗蓝牙广播)
 
 ## 构建和升级
 
-用 ESP-IDF 5.5 的终端，在项目目录运行。当前板子连接在 `COM9`，如果系统重新分配了端口，替换命令中的端口名。
+用 ESP-IDF 5.5.4 的终端，在项目目录运行。开发板上次使用 `COM9`，在命令中填写设备当前的原生 USB 串口。
 
 ```powershell
 idf.py build
 python .\tools\usb_ota.py --port COM9
 ```
 
-默认上传 `build\zhihu.bin`。可以追加其他 ESP32-S3 应用镜像的路径，也可以执行 `python .\tools\usb_ota.py --port COM9 --info` 查询当前分区及镜像标识。运行前关闭占用串口的监视器。裸 PowerShell 也可以用本机 ESP-IDF 的 Python 运行上传脚本。
+默认上传 `build\zhihu.bin`。可以追加其他 ESP32-S3 应用镜像的路径，也可以执行 `python .\tools\usb_ota.py --port COM9 --info` 查询当前分区、镜像标识和恢复状态。运行前关闭占用串口的监视器。裸 PowerShell 也可以用本机 ESP-IDF 的 Python 运行上传脚本。
+
+上传工具先核对应用镜像的段长度、校验字节和附带的 SHA-256，再打开串口准备写入。设备会在切换启动分区前执行最终校验。
+
+新版固件支持 `python .\tools\usb_ota.py --port COM9 --layout` 读取实际的两个 OTA 槽和 6 MiB 录音区。若应用已启动但设备仍使用旧布局，升级命令会报告录音区待迁移并返回状态码 `2`。按[后续开发](#后续开发)的一次性步骤迁移分区表，再用 `--layout` 核对。
+
+也可通过看山食堂本机页面的「USB 固件升级」操作。启动上位机的 `host/memo/serve.py --diagnostics D:\zhihu\web` 后，选择原生 USB 串口并查询当前固件，再选择生成的应用 `.bin`。本机服务和命令行复用同一上传与重启验证逻辑。[打开看山食堂](http://localhost:8767/)
+
+板载录音区正在初始化、录音或处理文件时，设备会拒绝本次升级。上位机会提示等操作完成后再升级。
+
+设备正常运行同一 ELF 镜像时会跳过上传，需要重写时可加 `--force`。最后一块之前发生传输中断，脚本会在同一 USB 设备上核对原镜像和分区，再从头重传，默认最多重试两次，可用 `--retries` 调整。Windows 在升级中变更 COM 号时，脚本按已识别的 USB 标识跟踪设备。最后一块开始传输后，脚本查询重启后的运行分区、ELF SHA-256 和启动状态来确认结果。若设备报告 USB 恢复模式，可以用同一入口选择修复镜像。
 
 ```powershell
 & 'D:\Espressif\python_env\idf5.5_py3.11_env\Scripts\python.exe' .\tools\usb_ota.py --port COM9
 ```
 
+连接开发板后，可用 `python .\tools\check_s3.py --port COM9 --monitor 10` 只读检查 USB OTA、BLE 状态、录音区和已配置外设。USB 检查使用 `pyserial`，BLE 检查使用 `bleak`。只检查 USB 时添加 `--usb-only`。
+
+从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令，测试结束后停止引导。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
+
+运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
+
+从待机一键验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具启动一段板载录音，经 BLE 完整下载并校验 Ogg 页 CRC、结束页和样本数，随后保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
+
+验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。
+
+可以用 `python -m unittest discover -s tests -p 'test_usb_ota*.py' -v` 运行模拟串口回归测试。
+
+### 构建模拟外设版本
+
+模拟版本提供按键、气流和捏握输入，并以 1 kHz 测试音驱动 USB 原声和板载录音。使用独立构建目录，日常 USB OTA 仍使用 `build/zhihu.bin`。
+
+```powershell
+idf.py -B build/mock -D SDKCONFIG=build/mock/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.mock.defaults" build
+python -m unittest discover -s tests -v
+```
+
+电脑端测试覆盖 USB 录音、OTA 串口协议和呼吸验收逻辑。安装 GCC 或 Clang 后，同一命令也会编译并测试应用状态机、录音删除确认和模拟麦克风驱动。
+
 ## 后续开发
 
-- 在新固件中保留 `usb_ota` 组件，在应用启动自检通过后调用 `usb_ota_start()`。服务启动时确认新应用，确认前的重启由引导程序回滚。
+- 在新固件中保留 `usb_ota` 组件，将 BSP 和应用启动检查结果传给 `usb_ota_start(status)`。服务启动后根据检查结果确认新应用、回滚或进入有线恢复。[启动恢复规则](docs/功能框图.md#usb-ota-恢复)
 - 原生 USB Serial/JTAG 串口用于 OTA 协议。应用日志走 UART0。保持原生 USB 管脚和控制器可用。
-- 当前分区表适用于 16 MB 闪存。首次安装或需要改引导程序、分区表时，在 ESP-IDF 终端运行 `idf.py -p COM9 flash`。日常应用升级使用上面的 `usb_ota.py`。
+- 当前分区表适用于 16 MiB 闪存，并分配了 6 MiB 录音区。首次安装运行 `idf.py -p COM9 flash`。已刷过本项目旧分区表的板子，迁移时可单独更新 `0x8000` 的分区表，再用 USB OTA 安装应用。此方式保留两个应用的起始地址和 OTA 数据。日常应用升级使用上面的 `usb_ota.py`。
+
+```powershell
+idf.py build
+python -m esptool --chip esp32s3 --port COM9 --after watchdog_reset write_flash 0x8000 build/partition_table/partition-table.bin
+python .\tools\usb_ota.py --port COM9
+```
 
 如果首次烧录后芯片停在 ROM 下载模式，用 USB 触发一次看门狗复位。复位时 COM 口可能短暂消失，重新出现后运行第二条命令确认服务已经启动。
 

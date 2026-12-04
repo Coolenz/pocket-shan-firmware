@@ -1,0 +1,1224 @@
+function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, packet,
+  audioArchive, checkpoints, audioLibrary, recordingMemo, moods = ['焦虑', '开心', '平静', '疲惫'] }) {
+  let connection;
+  let downloadState;
+  let saveUrl;
+  let nextToken = 0;
+  let deletion;
+  let guiding = false;
+  const section = el('audio-storage');
+  const message = el('audio-status');
+  const transferMessage = el('audio-transfer-status');
+  const seconds = el('audio-seconds');
+  const record = el('audio-record');
+  const stop = el('audio-stop');
+  const clips = el('audio-clips');
+  const clipInfo = el('audio-clip-info');
+  const retryDirectoryButton = el('audio-directory-retry');
+  const directoryStatus = el('audio-directory-status');
+  const download = el('audio-download');
+  const autoReceive = el('audio-auto-receive');
+  const deleteClip = el('audio-delete');
+  const cancelDeletion = el('audio-delete-cancel');
+  const deletionMessage = el('audio-delete-status');
+  const progress = el('audio-progress');
+  const preview = el('audio-preview');
+  const save = el('audio-save');
+  const windowBytes = 4096;
+  const checkpointInterval = 32 * 1024;
+  const directoryRetryDelays = [500, 1500];
+  const maxClipBytes = 6 * 1024 * 1024;
+  const maxRecordingSeconds = 60;
+  const autoReceivePreference = 'zhihu-audio-auto-receive';
+  try {
+    autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
+  } catch { /* Use the default when browser preferences are unavailable. */ }
+  const oggCrcTable = Uint32Array.from({ length: 256 }, (_, value) => {
+    let crc = value << 24;
+    for (let bit = 0; bit < 8; ++bit) crc = (crc << 1) ^ (crc < 0 ? 0x04c11db7 : 0);
+    return crc;
+  });
+
+  function validateOgg(content) {
+    const data = new DataView(content.buffer, content.byteOffset, content.byteLength);
+    let offset = 0;
+    let page = 0;
+    let serial;
+    while (offset < content.length) {
+      if (content.length - offset < 27 || data.getUint32(offset) !== 0x4f676753 || content[offset + 4] !== 0) {
+        throw new Error('Ogg 页头不完整或格式有误');
+      }
+      const payload = offset + 27 + content[offset + 26];
+      if (payload > content.length) throw new Error('Ogg 页分段表不完整');
+      let end = payload;
+      for (let lace = offset + 27; lace < payload; ++lace) end += content[lace];
+      if (end > content.length) throw new Error('Ogg 页数据不完整');
+      const flags = content[offset + 5];
+      if (page === 0) serial = data.getUint32(offset + 14, true);
+      if (data.getUint32(offset + 14, true) !== serial || data.getUint32(offset + 18, true) !== page ||
+          Boolean(flags & 2) !== (page === 0) || ((flags & 4) && end !== content.length)) {
+        throw new Error('Ogg 页顺序有误');
+      }
+      if (page === 0 && (end - payload < 19 ||
+          String.fromCharCode(...content.subarray(payload, payload + 8)) !== 'OpusHead')) {
+        throw new Error('文件缺少 Opus 标头');
+      }
+      let crc = 0;
+      for (let i = offset; i < end; ++i) {
+        const byte = i >= offset + 22 && i < offset + 26 ? 0 : content[i];
+        crc = (crc << 8) ^ oggCrcTable[(crc >>> 24) ^ byte];
+      }
+      if ((crc >>> 0) !== data.getUint32(offset + 22, true)) throw new Error('Ogg 页校验失败，请重新下载');
+      offset = end;
+      ++page;
+    }
+    // The earliest board firmware saved complete pages without an EOS marker.
+    if (page < 3) throw new Error('Ogg 文件缺少录音数据');
+  }
+
+  function selectedFile(current) {
+    return current?.files?.find(({ id }) => String(id) === clips.value);
+  }
+
+  function matchesFile(current, file) {
+    return Boolean(downloadState && file && downloadState.deviceId === current.session.device.id &&
+      downloadState.file.id === file.id && downloadState.file.bytes === file.bytes);
+  }
+
+  function pausedTransfer(current, file) {
+    const active = current?.pausedTransfers.get(file?.id);
+    return active && active.file.bytes === file.bytes ? active : undefined;
+  }
+
+  function pauseTransfer(current, active) {
+    const used = [...current.pausedTransfers.values()].reduce((bytes, paused) => bytes + paused.file.bytes, 0);
+    // Keep failed transfers available without exceeding the board's audio capacity in paused buffers.
+    if (used + active.file.bytes <= maxClipBytes) current.pausedTransfers.set(active.file.id, active);
+  }
+
+  function selectPausedTransfer(current, file) {
+    const active = pausedTransfer(current, file);
+    if (!active || downloadState === active) return;
+    clearTransfer();
+    downloadState = active;
+    if (active.blob) {
+      showRecording(active);
+      transferStatus('录音已收齐，暂未读到录音信息。可以重试保存或先导出音频。');
+    } else {
+      showProgress(active, '可以继续下载。');
+    }
+  }
+
+  function canResume(current, file) {
+    return matchesFile(current, file) && downloadState.content && downloadState.received > 0 &&
+      downloadState.received <= file.bytes;
+  }
+
+  function pendingReceipt(current, file) {
+    const receipt = current?.supportsDeliveryAck && file && current.pendingReceipts.get(file.id);
+    return receipt?.bytes === file?.bytes ? receipt : undefined;
+  }
+
+  function canRetryArchive(current, file) {
+    return matchesFile(current, file) && downloadState.source === current.copySession &&
+      downloadState.blob && !downloadState.archived;
+  }
+
+  function pendingDeletion(current) {
+    return current && deletion?.deviceId === current.session.device.id ? deletion : undefined;
+  }
+
+  function hasCurrentDirectory(current) {
+    return Boolean(current?.files && !current.reloadDirectory && !current.directoryStale &&
+      current.count === current.listedCount && current.latestId === current.listedLatestId);
+  }
+
+  function directoryRetriesExhausted(current) {
+    return current?.directoryFailures > directoryRetryDelays.length;
+  }
+
+  function showDirectoryState(current, canManageFiles) {
+    const exhausted = directoryRetriesExhausted(current);
+    retryDirectoryButton.hidden = !exhausted;
+    retryDirectoryButton.disabled = !exhausted || !canManageFiles || current.listing;
+    let label = '';
+    if (current?.directoryError) {
+      const saved = current.files?.length ? '已保留上次列表。' : '';
+      label = `读取录音列表失败。${current.directoryError}。${saved}${exhausted ? '可以重试读取。' : '正在重试。'}`;
+    } else if (current?.files?.length && !hasCurrentDirectory(current)) {
+      label = '录音列表正在更新。';
+    }
+    if (directoryStatus.textContent !== label) directoryStatus.textContent = label;
+    directoryStatus.hidden = !label;
+  }
+
+  function controls() {
+    const pending = pendingDeletion(connection);
+    const busy = !connection?.initialized || !connection.ready || connection.stopping || connection.working;
+    const canManageFiles = !busy && !connection.recording && !pending;
+    record.disabled = !canManageFiles || connection.usbCapture || (guiding && connection.supportsRecordingControl);
+    seconds.disabled = record.disabled;
+    stop.hidden = !connection?.supportsRecordingControl;
+    stop.disabled = busy || !connection?.recording;
+    const directoryCurrent = hasCurrentDirectory(connection);
+    showDirectoryState(connection, canManageFiles);
+    if (!directoryCurrent) clipInfo.hidden = true;
+    clips.disabled = !canManageFiles || !directoryCurrent || !connection.files.length;
+    const file = selectedFile(connection);
+    const paused = pausedTransfer(connection, file);
+    download.disabled = clips.disabled || !file?.bytes;
+    download.textContent = canRetryArchive(connection, file) || paused?.blob ? '重试保存到本机' :
+      pendingReceipt(connection, file) ? '重试设备确认' :
+      canResume(connection, file) || paused ? '继续下载' : '蓝牙下载';
+    deleteClip.hidden = !connection?.supportsDeletion || !connection.deletionStatus;
+    deleteClip.disabled = deleteClip.hidden || clips.disabled || guiding || !file?.acknowledged ||
+      !currentCopy(connection, file);
+    cancelDeletion.hidden = !pending?.waiting;
+    cancelDeletion.disabled = cancelDeletion.hidden || pending.canceling;
+  }
+
+  function transferStatus(label = '') {
+    transferMessage.textContent = label;
+    transferMessage.hidden = !label;
+  }
+
+  function deletionStatus(label = '') {
+    deletionMessage.textContent = label;
+    deletionMessage.hidden = !label;
+  }
+
+  function finishDeletion(request, label) {
+    clearTimeout(request.timer);
+    deletion = undefined;
+    deletionStatus(label);
+    controls();
+    maybeTransfer(connection);
+  }
+
+  function receiveDeletion(current, data) {
+    const request = pendingDeletion(current);
+    if (!isConnection(current) || !request || data.byteLength !== 14 || data.getUint8(0) !== 1 ||
+        data.getUint32(2, true) !== request.id || data.getUint32(6, true) !== request.token) return;
+    const state = data.getUint8(1);
+    if (state === 1) {
+      request.waiting = true;
+      deletionStatus(`删除录音 ${request.id}。请先松开鼻键，再长按 2 秒后松开，在 15 秒内完成确认。`);
+      controls();
+    } else if (state === 2) {
+      if (current.files) current.files = current.files.filter(({ id }) => id !== request.id);
+      current.reloadDirectory = true;
+      finishDeletion(request, `已删除板上的录音 ${request.id}。`);
+      void enqueueGatt(async () => {
+        check(current);
+        receiveStatus(current, await current.status.readValue());
+      }, current.link).catch(() => {});
+    } else if (state === 3) {
+      finishDeletion(request, '已取消删除。');
+    } else if (state === 4) {
+      finishDeletion(request, '确认已超时。');
+    } else if (state === 5) {
+      const code = data.getUint32(10, true);
+      finishDeletion(request, `删除失败 · 错误 0x${code.toString(16)}。`);
+    }
+  }
+
+  async function checkDeletion(current, request) {
+    try {
+      await enqueueGatt(async () => {
+        check(current);
+        receiveDeletion(current, await current.deletionStatus.readValue());
+      }, current.link);
+    } catch {
+      // The next connection can retrieve the terminal state.
+    }
+    if (connection === current && deletion === request && Date.now() >= request.deadline) {
+      finishDeletion(request, '设备未返回删除结果，请查看录音列表。');
+    }
+  }
+
+  function scheduleDeletionCheck(request) {
+    clearTimeout(request.timer);
+    request.timer = setTimeout(() => {
+      const current = connection;
+      if (pendingDeletion(current) === request) void checkDeletion(current, request);
+    }, Math.max(0, request.deadline - Date.now()));
+  }
+
+  function clearTransfer() {
+    if (downloadState?.memoKey && !downloadState.archived) recordingMemo.clearRecording(downloadState.memoKey);
+    downloadState = undefined;
+    progress.hidden = true;
+    preview.hidden = true;
+    save.hidden = true;
+    transferStatus();
+    if (saveUrl) {
+      save.removeAttribute('href');
+      preview.removeAttribute('src');
+      preview.load();
+      URL.revokeObjectURL(saveUrl);
+      saveUrl = undefined;
+    }
+  }
+
+  function showProgress(active, label) {
+    progress.max = active.file.bytes;
+    progress.value = active.received;
+    progress.hidden = active.received === 0;
+    const percentage = Math.floor(active.received / active.file.bytes * 100);
+    transferStatus(active.received ? `已下载 ${percentage}%。${label}` : label);
+  }
+
+  function isSession(currentSession, link) {
+    return getSession() === currentSession && Boolean(currentSession.command) && (!link || currentSession.link === link);
+  }
+
+  function isConnection(current) {
+    return connection === current && isSession(current.session, current.link);
+  }
+
+  function check(current) {
+    if (!isConnection(current)) {
+      throw new Error('蓝牙连接已断开');
+    }
+  }
+
+  function exchange(current, request) {
+    return enqueueGatt(async () => {
+      check(current);
+      await current.transfer.writeValueWithResponse(request);
+      check(current);
+      return current.transfer.readValue();
+    }, current.link);
+  }
+
+  function clipRequest(operation, file, includeSize = false) {
+    const request = new DataView(new ArrayBuffer(includeSize ? 9 : 5));
+    request.setUint8(0, operation);
+    request.setUint32(1, file.id, true);
+    if (includeSize) request.setUint32(5, file.bytes, true);
+    return request;
+  }
+
+  function currentCopy(current, file) {
+    const copy = file && current?.copies.get(file.id);
+    return copy?.bytes === file?.bytes ? copy : undefined;
+  }
+
+  function clipLabel(current, file) {
+    const confirmation = pendingReceipt(current, file) ? ' · 待设备确认' : '';
+    return `录音 ${file.id} · ${(file.bytes / 1024).toFixed(1)} KiB${confirmation}`;
+  }
+
+  function setPendingReceipt(current, file, receipt) {
+    if (receipt) current.pendingReceipts.set(file.id, receipt);
+    else current.pendingReceipts.delete(file.id);
+    for (const option of clips.options) {
+      if (option.value === String(file.id)) option.textContent = clipLabel(current, file);
+    }
+  }
+
+  function renderClipInfo(file) {
+    const receipt = file.acknowledged ? '设备已收到下载确认' :
+      pendingReceipt(connection, file) ? '本机已保存，待设备确认' : '';
+    const removal = connection?.supportsDeletion
+      ? (file.acknowledged && !currentCopy(connection, file) ? '清理前请在本次连接中重新下载核对' :
+        '完整录音存入本机录音库并确认后可以清理板上录音') : '';
+    clipInfo.textContent = [file.details, receipt, removal].filter(Boolean).join(' · ');
+    clipInfo.hidden = !clipInfo.textContent;
+  }
+
+  async function acknowledgeDelivery(current, file, verifyArchive = false) {
+    if (verifyArchive) {
+      const receipt = pendingReceipt(current, file);
+      if (!receipt) return;
+      let saved;
+      try {
+        saved = await audioArchive.get(current.session.device.id, file.id, receipt.digest);
+        check(current);
+      } catch {
+        if (connection === current) transferStatus('暂时无法核对本机录音，可以重试。');
+        return;
+      }
+      if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
+        setPendingReceipt(current, file);
+        current.copies.delete(file.id);
+        renderClipInfo(file);
+        transferStatus('无法确认本机录音，请重新下载。');
+        return;
+      }
+    }
+    try {
+      const response = await exchange(current, clipRequest(4, file, true));
+      if (response.byteLength !== 1 || response.getUint8(0) !== 1) throw new Error('设备未返回下载确认');
+      check(current);
+      setPendingReceipt(current, file);
+      file.acknowledged = true;
+      const selected = selectedFile(current);
+      if (selected?.id === file.id && selected.bytes === file.bytes) {
+        selected.acknowledged = true;
+        renderClipInfo(selected);
+      }
+      transferStatus('已存入本机录音库，设备已确认。');
+    } catch {
+      if (connection === current) {
+        transferStatus('已存入本机录音库。设备确认未完成，可以重试。');
+      }
+    }
+  }
+
+  function refreshMetadata(current, file = selectedFile(current)) {
+    if (!current?.supportsRecordingControl || !file) {
+      clipInfo.hidden = true;
+      return;
+    }
+    if (current.metadataFile === file) return current.metadataRequest;
+    current.metadataFile = file;
+    clipInfo.hidden = true;
+    current.metadataRequest = receiveMetadata(current, file);
+    return current.metadataRequest;
+  }
+
+  async function readReceipt(current, file) {
+    const receipt = await exchange(current, clipRequest(5, file));
+    if (receipt.byteLength !== 1) throw new Error('设备确认状态格式有误');
+    return Boolean(receipt.getUint8(0) & 1);
+  }
+
+  async function receiveMetadata(current, file) {
+    try {
+      const withColor = current.supportsEmotionColor;
+      const data = await exchange(current, clipRequest(withColor ? 6 : 3, file));
+      if (connection !== current) return;
+      let emotion;
+      let emotionColor;
+      let details;
+      if (data.byteLength) {
+        if (data.byteLength !== 9 && !(withColor && data.byteLength === 12)) throw new Error('录音信息格式有误');
+        const rate = data.getUint32(4, true);
+        if (!rate) throw new Error('录音信息格式有误');
+        const duration = data.getUint32(0, true) / rate;
+        const moodId = data.getUint8(8);
+        const mood = moods[moodId];
+        if (mood) emotion = moodId;
+        if (mood && data.byteLength === 12) {
+          emotionColor = [9, 10, 11].map((offset) => data.getUint8(offset).toString(16).padStart(2, '0')).join('').toUpperCase();
+        }
+        details = [`${duration.toLocaleString(undefined, { maximumFractionDigits: 2 })} 秒`, mood,
+          emotionColor && `#${emotionColor}`].filter(Boolean).join(' · ');
+      }
+      Object.assign(file, { emotion, emotionColor, details, metadataReady: true });
+      if (matchesFile(current, file)) Object.assign(downloadState.file, { emotion, emotionColor });
+      if (current.supportsDeliveryAck) {
+        file.acknowledged = await readReceipt(current, file);
+        if (connection === current && file.acknowledged && pendingReceipt(current, file)) setPendingReceipt(current, file);
+      }
+      if (connection === current && selectedFile(current) === file) {
+        renderClipInfo(file);
+        controls();
+      }
+    } catch (error) {
+      if (connection === current) {
+        if (current.metadataFile === file) current.metadataFile = undefined;
+        if (selectedFile(current) === file) {
+          clipInfo.textContent = `读取录音信息失败。${error.message}`;
+          clipInfo.hidden = false;
+        }
+      }
+    }
+    return connection === current && file.metadataReady === true;
+  }
+
+  async function listFiles(current, count, latestId) {
+    const files = [];
+    while (files.length < count) {
+      const skip = files.length;
+      const page = await exchange(current, Uint8Array.of(1, skip & 255, skip >> 8));
+      if (!page.byteLength || page.byteLength % 8) throw new Error('录音列表长度有误');
+      for (let offset = 0; offset < page.byteLength; offset += 8) {
+        const id = page.getUint32(offset, true);
+        const bytes = page.getUint32(offset + 4, true);
+        if (!id || !bytes || bytes > maxClipBytes) throw new Error('录音编号或长度有误');
+        files.push({ id, bytes });
+      }
+    }
+    check(current);
+    if (current.reloadDirectory || current.count !== count || current.latestId !== latestId ||
+        !current.ready || current.recording || current.stopping) return;
+    const firstListing = !current.files;
+    current.files = files.sort((a, b) => b.id - a.id);
+    for (const [id, paused] of current.pausedTransfers) {
+      if (!files.some((file) => file.id === id && file.bytes === paused.file.bytes)) current.pausedTransfers.delete(id);
+    }
+    const selected = clips.value;
+    clips.replaceChildren(...(files.length ? files.map((file) => {
+      const option = document.createElement('option');
+      option.value = String(file.id);
+      option.textContent = clipLabel(current, file);
+      return option;
+    }) : [new Option('暂无录音', '')]));
+    if (files.some(({ id }) => String(id) === selected)) clips.value = selected;
+    if (downloadState?.resumeOnReconnect) {
+      const match = files.find((candidate) => matchesFile(current, candidate));
+      if (match) clips.value = String(match.id);
+    }
+    const file = selectedFile(current);
+    if (downloadState && !matchesFile(current, file)) {
+      if (downloadState.keepLocal) {
+        transferStatus(`本页保留录音 ${downloadState.file.id}，可试听或保存到电脑。`);
+      } else {
+        clearTransfer();
+      }
+    } else if (firstListing && canResume(current, file)) {
+      showProgress(downloadState, '可以继续下载。');
+    }
+    current.listedCount = count;
+    current.listedLatestId = latestId;
+    current.directoryStale = false;
+    resetDirectoryRetry(current);
+    controls();
+    void refreshMetadata(current);
+  }
+
+  function clearDirectoryTimer(current) {
+    clearTimeout(current.directoryTimer);
+    current.directoryTimer = undefined;
+  }
+
+  function resetDirectoryRetry(current) {
+    clearDirectoryTimer(current);
+    current.directoryFailures = 0;
+    current.directoryError = '';
+  }
+
+  function refreshDirectory(current) {
+    if (!isConnection(current) || !current.ready || current.recording || current.stopping || current.listing) return;
+    if (current.reloadDirectory) resetDirectoryRetry(current);
+    if (current.directoryTimer !== undefined || directoryRetriesExhausted(current) || hasCurrentDirectory(current)) return;
+    const count = current.count;
+    const latestId = current.latestId;
+    current.listing = true;
+    current.directoryStale = true;
+    current.reloadDirectory = false;
+    listFiles(current, count, latestId).catch((error) => {
+      if (!isConnection(current) || current.reloadDirectory || current.count !== count || current.latestId !== latestId) return;
+      current.directoryError = error.message;
+      current.directoryFailures = (current.directoryFailures ?? 0) + 1;
+      const delay = directoryRetryDelays[current.directoryFailures - 1];
+      if (delay !== undefined) current.directoryTimer = setTimeout(() => {
+        current.directoryTimer = undefined;
+        refreshDirectory(current);
+      }, delay);
+    }).finally(() => {
+      current.listing = false;
+      if (!isConnection(current)) return;
+      if (current.reloadDirectory || current.count !== count || current.latestId !== latestId) refreshDirectory(current);
+      controls();
+      maybeTransfer(current);
+    });
+  }
+
+  function receiveStatus(current, data) {
+    if (!isConnection(current) || data.byteLength !== 16 || data.getUint8(0) !== 1) return;
+    current.statusRevision = (current.statusRevision ?? 0) + 1;
+    const flags = data.getUint8(1);
+    current.ready = Boolean(flags & 1);
+    current.recording = Boolean(flags & 2);
+    current.stopping = Boolean(flags & 4);
+    current.supportsRecordingControl = Boolean(flags & 8);
+    current.supportsDeliveryAck = Boolean(flags & 16);
+    current.supportsDeletion = Boolean(flags & 32);
+    current.supportsEmotionColor = Boolean(flags & 64);
+    current.usbCapture = Boolean(flags & 128);
+    const count = data.getUint16(2, true);
+    const latestId = data.getUint32(8, true);
+    if (count !== current.count || latestId !== current.latestId) resetDirectoryRetry(current);
+    current.count = count;
+    current.latestId = latestId;
+    const free = data.getUint32(4, true);
+    const error = data.getUint32(12, true);
+    if (current.usbCapture) {
+      message.textContent = '正在通过 USB 录制原声。录完后可开始板载录音。';
+    } else if (!current.ready) {
+      message.textContent = error ? `录音区不可用 · 错误 0x${error.toString(16)}` : '正在初始化录音区…';
+    } else if (current.stopping) {
+      message.textContent = '正在保存录音…';
+    } else if (current.recording) {
+      message.textContent = '正在板上录音…';
+    } else {
+      const capacity = `${count} 段录音 · 可用 ${(free / 1048576).toFixed(2)} MiB`;
+      message.textContent = error ? `${capacity} · 上次录音错误 0x${error.toString(16)}` : capacity;
+    }
+    refreshDirectory(current);
+    controls();
+    maybeTransfer(current);
+  }
+
+  function receiveChunk(current, data) {
+    const pending = current.window;
+    if (!isConnection(current) || !pending || data.byteLength < 4 || data.getUint16(0, true) !== pending.token) return;
+    const offset = data.getUint16(2, true);
+    const count = data.byteLength - 4;
+    if (offset !== pending.count || count === 0 || pending.count + count > pending.length) {
+      pending.reject(new Error('蓝牙传输窗口中断'));
+      return;
+    }
+    const chunk = new Uint8Array(data.buffer, data.byteOffset + 4, count);
+    pending.content.set(chunk, pending.base + offset);
+    pending.count += count;
+    if (pending.count === pending.length) pending.resolve();
+  }
+
+  async function readWindow(current, file, content, base) {
+    const stream = current.stream;
+    for (let attempt = 0; ; ++attempt) {
+      check(current);
+      nextToken = (nextToken + 1) & 65535;
+      const token = nextToken;
+      const length = Math.min(windowBytes, content.length - base);
+      let timeout;
+      const finished = new Promise((resolve, reject) => {
+        current.window = { token, base, content, length, count: 0, resolve, reject };
+        timeout = setTimeout(() => reject(new Error('蓝牙传输超时')), 8000);
+      });
+      const request = new DataView(new ArrayBuffer(11));
+      request.setUint8(0, 2);
+      request.setUint32(1, file.id, true);
+      request.setUint32(5, base, true);
+      request.setUint16(9, token, true);
+      const sent = enqueueGatt(() => {
+        check(current);
+        if (current.window?.token === token) return stream.writeValueWithResponse(request);
+      }, current.link);
+      try {
+        await Promise.all([sent, finished]);
+        return length;
+      } catch (error) {
+        if (attempt >= 2 || !isConnection(current)) throw error;
+      } finally {
+        clearTimeout(timeout);
+        current.window = undefined;
+      }
+    }
+  }
+
+  record.addEventListener('click', async () => {
+    const current = connection;
+    if (record.disabled) return;
+    const duration = seconds.valueAsNumber;
+    if (!Number.isInteger(duration) || duration < 1 || duration > maxRecordingSeconds) {
+      message.textContent = `录音时长应为 1–${maxRecordingSeconds} 秒的整数。`;
+      return;
+    }
+    const statusRevision = current.statusRevision;
+    current.working = true;
+    controls();
+    try {
+      if (await send(packet(9, duration & 255, duration >> 8))) {
+        if (connection === current && current.statusRevision === statusRevision) message.textContent = '录音指令已接收…';
+      }
+    } finally {
+      current.working = false;
+      controls();
+      maybeTransfer(current);
+    }
+  });
+
+  stop.addEventListener('click', async () => {
+    const current = connection;
+    if (stop.hidden || stop.disabled) return;
+    current.working = true;
+    controls();
+    try {
+      if (await send(packet(13)) && connection === current && current.recording && !current.stopping) {
+        message.textContent = '已请求停止录音…';
+      }
+    } finally {
+      current.working = false;
+      controls();
+      maybeTransfer(current);
+    }
+  });
+
+  clips.addEventListener('change', () => {
+    const file = selectedFile(connection);
+    if (!downloadState?.keepLocal && !matchesFile(connection, file)) {
+      if (pausedTransfer(connection, file)) selectPausedTransfer(connection, file);
+      else clearTransfer();
+    }
+    controls();
+    void refreshMetadata(connection);
+  });
+
+  deleteClip.addEventListener('click', async () => {
+    const current = connection;
+    const file = selectedFile(current);
+    const copy = currentCopy(current, file);
+    if (deleteClip.disabled || !copy) return;
+    current.working = true;
+    controls();
+    try {
+      const saved = await audioArchive.get(current.session.device.id, file.id, copy.digest);
+      check(current);
+      if (!saved || saved.bytes !== file.bytes) throw new Error('录音库中找不到完整录音');
+    } catch {
+      if (connection === current) {
+        current.copies.delete(file.id);
+        renderClipInfo(file);
+        deletionStatus('无法确认本机录音，请重新下载后再清理。');
+      }
+      return;
+    } finally {
+      current.working = false;
+      controls();
+    }
+    if (deleteClip.disabled) return;
+    const token = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+    const request = { deviceId: current.session.device.id, id: file.id, token, deadline: Date.now() + 18000 };
+    if (matchesFile(current, file) && downloadState.blob) downloadState.keepLocal = true;
+    deletion = request;
+    deletionStatus('正在发送删除请求。');
+    controls();
+    scheduleDeletionCheck(request);
+    const command = packet(14, 0, 0, 0, 0, 0, 0, 0, 0);
+    const fields = new DataView(command.buffer);
+    fields.setUint32(2, file.id, true);
+    fields.setUint32(6, token, true);
+    const accepted = await send(command);
+    if (deletion !== request || connection !== current) return;
+    if (!accepted && !request.waiting) {
+      finishDeletion(request, '未能发送删除请求。');
+      return;
+    }
+    request.deadline = Date.now() + 18000;
+    scheduleDeletionCheck(request);
+    if (!request.waiting) void checkDeletion(current, request);
+  });
+
+  cancelDeletion.addEventListener('click', async () => {
+    const current = connection;
+    const request = pendingDeletion(current);
+    if (cancelDeletion.disabled || !request) return;
+    request.canceling = true;
+    controls();
+    const command = packet(15, 0, 0, 0, 0);
+    new DataView(command.buffer).setUint32(2, request.token, true);
+    const accepted = await send(command);
+    if (deletion !== request || connection !== current) return;
+    if (accepted) {
+      void checkDeletion(current, request);
+      return;
+    }
+    request.canceling = false;
+    deletionStatus('未能取消删除，请勿长按鼻键。');
+    controls();
+  });
+
+  async function readBlock(current, file, offset) {
+    const request = new DataView(new ArrayBuffer(9));
+    request.setUint8(0, 2);
+    request.setUint32(1, file.id, true);
+    request.setUint32(5, offset, true);
+    const data = await exchange(current, request);
+    check(current);
+    if (data.byteLength === 0 || data.byteLength > Math.min(512, file.bytes - offset)) {
+      throw new Error('收到的音频块长度有误');
+    }
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+
+  async function matchesRetainedData(current, file, active) {
+    const tail = Math.max(0, active.received - 512);
+    for (const offset of tail ? [0, tail] : [0]) {
+      const bytes = await readBlock(current, file, offset);
+      const retained = active.content.subarray(offset, Math.min(offset + bytes.length, active.received));
+      if (!retained.every((value, index) => value === bytes[index])) return false;
+    }
+    return true;
+  }
+
+  function newCheckpoint(key) {
+    return { key, token: crypto.randomUUID(), offset: 0 };
+  }
+
+  async function restoreCheckpoint(active) {
+    if (!checkpoints || typeof crypto.randomUUID !== 'function') return;
+    const key = { deviceId: active.deviceId, id: active.file.id, bytes: active.file.bytes };
+    try {
+      const saved = await checkpoints.get(key);
+      if (!saved) {
+        active.checkpoint = newCheckpoint(key);
+        return;
+      }
+      const prefix = new Uint8Array(await saved.blob.arrayBuffer());
+      if (!prefix.length || prefix.length !== saved.received || prefix.length > active.content.length) return;
+      active.content.set(prefix);
+      active.received = prefix.length;
+      active.checkpoint = { key, token: saved.token, offset: prefix.length };
+    } catch { /* Continue with this page's in-memory progress. */ }
+  }
+
+  function saveCheckpoint(active, force = false) {
+    const checkpoint = active.checkpoint;
+    if (!checkpoint || checkpoint.unavailable || !active.content) return;
+    if (checkpoint.pending) return checkpoint.pending.then(() => saveCheckpoint(active, force));
+    const { key, token, offset } = checkpoint;
+    const end = active.received;
+    const required = offset === 0 ? windowBytes : checkpointInterval;
+    if (end <= offset || (!force && end - offset < required)) return;
+    const chunk = active.content.slice(offset, end);
+    checkpoint.pending = checkpoints.append(key, token, offset, chunk).then((saved) => {
+      if (saved) checkpoint.offset = end;
+      else checkpoint.unavailable = true;
+    }).catch(() => {
+      checkpoint.unavailable = true;
+    }).finally(() => {
+      checkpoint.pending = undefined;
+    });
+    return checkpoint.pending;
+  }
+
+  async function discardCheckpoint(active) {
+    const checkpoint = active.checkpoint;
+    active.checkpoint = undefined;
+    if (!checkpoint) return;
+    await checkpoint.pending;
+    if (!checkpoint.offset) return;
+    try {
+      await checkpoints.remove(checkpoint.key, checkpoint.token);
+    } catch { /* A later download rechecks any checkpoint still present. */ }
+  }
+
+  async function restartFromZero(current, active) {
+    const key = active.checkpoint?.key;
+    await discardCheckpoint(active);
+    check(current);
+    if (key) active.checkpoint = newCheckpoint(key);
+    active.received = 0;
+    active.downloadLink = current.copySession;
+    progress.value = 0;
+  }
+
+  async function receiveRecordingBytes(current, file, active) {
+    const { content } = active;
+    while (active.received < file.bytes) {
+      const offset = active.received;
+      if (current.stream) {
+        try {
+          const length = await readWindow(current, file, content, offset);
+          check(current);
+          active.received += length;
+        } catch (error) {
+          if (!isConnection(current)) throw error;
+          const stream = current.stream;
+          stream.removeEventListener('characteristicvaluechanged', current.onChunk);
+          current.stream = undefined;
+          void enqueueGatt(async () => {
+            if (isConnection(current)) await stream.stopNotifications();
+          }, current.link).catch(() => {});
+          transferStatus('蓝牙窗口传输中断，继续分块读取…');
+        }
+      }
+      if (!current.stream) {
+        const data = await readBlock(current, file, offset);
+        content.set(data, offset);
+        active.received += data.length;
+      }
+      progress.value = active.received;
+      if (active.received < file.bytes) await saveCheckpoint(active);
+    }
+  }
+
+  function canTransfer(current) {
+    return connection === current && current?.initialized && current.ready && !current.listing &&
+      !current.working && !current.recording && !current.stopping && !pendingDeletion(current) && hasCurrentDirectory(current);
+  }
+
+  function maybeTransfer(current) {
+    if (!canTransfer(current)) return;
+    const selected = selectedFile(current);
+    if (canResume(current, selected) && downloadState.resumeOnReconnect) {
+      downloadState.resumeOnReconnect = false;
+      void downloadFile(current, selected);
+      return;
+    }
+    if (!pausedTransfer(current, selected) &&
+        (canResume(current, selected) || (canRetryArchive(current, selected) && downloadState.awaitingMetadata))) return;
+    if (!autoReceive.checked || current.archiveUnavailable) return;
+    const next = current.files?.find((file) => file.bytes && !current.transferred.has(file.id) &&
+      !pendingReceipt(current, file) && !pausedTransfer(current, file));
+    if (next) void receiveAutomatically(current, next);
+  }
+
+  async function matchesArchivedEdges(current, file, blob) {
+    const tail = Math.max(0, file.bytes - 32);
+    // A cache hit skips background work. Deletion still requires a complete transfer on this link.
+    for (const offset of tail ? [0, tail] : [0]) {
+      const bytes = await readBlock(current, file, offset);
+      const expected = new Uint8Array(await blob.slice(offset, offset + bytes.length).arrayBuffer());
+      if (bytes.length !== expected.length || !bytes.every((byte, i) => byte === expected[i])) return false;
+    }
+    return true;
+  }
+
+  async function receiveAutomatically(current, file) {
+    current.working = true;
+    current.transferred.add(file.id);
+    controls();
+    let shouldDownload = false;
+    try {
+      let saved;
+      try {
+        saved = await audioArchive.get(current.session.device.id, file.id);
+      } catch {
+        current.archiveUnavailable = true;
+        if (connection === current) transferStatus('本机录音库不可用，可手动下载并保存录音。');
+        return;
+      }
+      if (saved?.bytes === file.bytes && (!current.supportsDeliveryAck || await readReceipt(current, file)) &&
+          await matchesArchivedEdges(current, file, saved.blob)) {
+        if (!current.supportsRecordingControl) return;
+        if (!file.metadataReady && !await refreshMetadata(current, file)) {
+          if (current.supportsEmotionColor) throw new Error('暂时无法核对录音情绪色');
+          return;
+        }
+        const emotionChanged = file.emotion !== undefined && file.emotion !== saved.emotion;
+        const colorChanged = file.emotionColor !== undefined && file.emotionColor !== saved.emotionColor;
+        if (!emotionChanged && !colorChanged) return;
+      }
+      check(current);
+      if (!autoReceive.checked || current.recording || current.stopping || pendingDeletion(current) ||
+          !hasCurrentDirectory(current)) {
+        current.transferred.delete(file.id);
+        return;
+      }
+      shouldDownload = true;
+    } catch (error) {
+      if (connection === current) transferStatus(`自动接收中断。${error.message}。可手动下载。`);
+    } finally {
+      if (connection === current) {
+        current.working = false;
+        if (shouldDownload) {
+          clips.value = String(file.id);
+          void downloadFile(current, file, true);
+        } else {
+          controls();
+          maybeTransfer(current);
+        }
+      }
+    }
+  }
+
+  function offerRecording(active, clip) {
+    if (downloadState !== active) return;
+    active.memoKey = clip.key;
+    recordingMemo.setRecording(clip, { ifEmpty: active.automatic });
+  }
+
+  async function archiveRecording(current, file, active) {
+    if (current.supportsEmotionColor && !file.metadataReady && !await refreshMetadata(current, file)) {
+      active.awaitingMetadata = true;
+      if (connection === current) {
+        pauseTransfer(current, active);
+        transferStatus('录音已收齐，暂未读到录音信息。可以重试保存或先导出音频。');
+      }
+      return;
+    }
+    active.awaitingMetadata = false;
+    if (file.metadataReady) Object.assign(active.file, { emotion: file.emotion, emotionColor: file.emotionColor });
+    let entry;
+    try {
+      const digestBytes = await crypto.subtle.digest('SHA-256', await active.blob.arrayBuffer());
+      const digest = Array.from(new Uint8Array(digestBytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      entry = { deviceId: active.deviceId, id: file.id, bytes: file.bytes,
+        name: active.name, blob: active.blob, emotion: active.file.emotion, emotionColor: active.file.emotionColor,
+        savedAt: Date.now(), digest };
+      const saved = await audioArchive.put(entry);
+      active.archived = true;
+      const clip = recordingMemo.createClip(saved ?? entry);
+      offerRecording(active, clip);
+      recordingMemo.recordingArchived?.(clip);
+      await discardCheckpoint(active);
+      void audioLibrary.refresh();
+      if (connection !== current) return;
+      current.archiveUnavailable = false;
+      if (active.downloadLink === current.copySession) current.copies.set(file.id, { bytes: file.bytes, digest });
+      if (current.supportsDeliveryAck && !file.acknowledged) {
+        setPendingReceipt(current, file, { bytes: file.bytes, digest });
+      }
+      renderClipInfo(file);
+      transferStatus('已存入本机录音库。');
+    } catch {
+      current.archiveUnavailable = true;
+      if (entry && !active.archived) offerRecording(active, recordingMemo.createClip(entry));
+      if (connection === current) transferStatus('本机录音库保存失败。录音可试听，也可以手动保存文件。');
+      return;
+    }
+    if (pendingReceipt(current, file)) await acknowledgeDelivery(current, file);
+  }
+
+  function previewRecording(active, content) {
+    active.blob = new Blob([content], { type: 'audio/ogg; codecs=opus' });
+    active.name = `liukanshan-${String(active.file.id).padStart(6, '0')}.opus`;
+    active.content = undefined;
+    showRecording(active);
+  }
+
+  function showRecording(active) {
+    saveUrl = URL.createObjectURL(active.blob);
+    preview.src = saveUrl;
+    preview.hidden = false;
+    save.href = saveUrl;
+    save.download = active.name;
+    save.hidden = false;
+    progress.hidden = true;
+  }
+
+  async function downloadFile(current, file, automatic = false) {
+    current.working = true;
+    current.transferred.add(file.id);
+    let active;
+    try {
+      selectPausedTransfer(current, file);
+      current.pausedTransfers.delete(file.id);
+      if (canRetryArchive(current, file)) {
+        controls();
+        await archiveRecording(current, file, downloadState);
+        return;
+      }
+      if (pendingReceipt(current, file)) {
+        controls();
+        await acknowledgeDelivery(current, file, true);
+        return;
+      }
+      const keepProgress = canResume(current, file);
+      if (!keepProgress) {
+        clearTransfer();
+        downloadState = { deviceId: current.session.device.id, file, received: 0, content: new Uint8Array(file.bytes), automatic };
+      }
+      active = downloadState;
+      current.downloading = active;
+      controls();
+      if (keepProgress) await active.checkpoint?.pending;
+      else await restoreCheckpoint(active);
+      check(current);
+      await refreshMetadata(current, file);
+      check(current);
+      progress.max = file.bytes;
+      progress.value = active.received;
+      progress.hidden = false;
+      if (active.received && !await matchesRetainedData(current, file, active)) {
+        await restartFromZero(current, active);
+      }
+      const resumed = active.received > 0;
+      if (!resumed) active.downloadLink = current.copySession;
+      transferStatus(resumed ? '已核对上次进度，正在继续下载…' : '正在通过蓝牙下载…');
+      await receiveRecordingBytes(current, file, active);
+      try {
+        validateOgg(active.content);
+      } catch (error) {
+        if (!resumed) {
+          await discardCheckpoint(active);
+          active.received = 0;
+          throw error;
+        }
+        await restartFromZero(current, active);
+        transferStatus('续传录音校验失败，正在从头下载…');
+        await receiveRecordingBytes(current, file, active);
+        try {
+          validateOgg(active.content);
+        } catch (retryError) {
+          await discardCheckpoint(active);
+          active.received = 0;
+          throw retryError;
+        }
+      }
+      await saveCheckpoint(active, true);
+      check(current);
+      active.source = current.copySession;
+      previewRecording(active, active.content);
+      transferStatus('录音已收齐，正在保存到本机录音库…');
+      await archiveRecording(current, file, active);
+    } catch (error) {
+      if (active && active.received < file.bytes) await saveCheckpoint(active, true);
+      if (connection === current) {
+        if (canResume(current, file)) {
+          pauseTransfer(current, downloadState);
+          showProgress(downloadState, `下载中断。${error.message}。可以继续下载。`);
+        } else {
+          clearTransfer();
+          transferStatus(`下载失败。${error.message}`);
+        }
+      }
+    } finally {
+      if (connection === current) {
+        current.downloading = undefined;
+        current.working = false;
+        controls();
+        maybeTransfer(current);
+      }
+    }
+  }
+
+  download.addEventListener('click', () => {
+    const current = connection;
+    const file = selectedFile(current);
+    if (download.disabled || !file?.bytes) return;
+    if (downloadState) downloadState.resumeOnReconnect = false;
+    return downloadFile(current, file);
+  });
+
+  retryDirectoryButton.addEventListener('click', () => {
+    if (retryDirectoryButton.disabled || !connection) return;
+    connection.reloadDirectory = true;
+    refreshDirectory(connection);
+    controls();
+  });
+
+  autoReceive.addEventListener('change', () => {
+    try {
+      localStorage.setItem(autoReceivePreference, autoReceive.checked ? 'on' : 'off');
+    } catch { /* Keep the current preference for this page. */ }
+    if (connection && autoReceive.checked) {
+      connection.archiveUnavailable = false;
+      connection.transferred.clear();
+      if (!hasCurrentDirectory(connection)) {
+        connection.reloadDirectory = true;
+        refreshDirectory(connection);
+        controls();
+      }
+      maybeTransfer(connection);
+    }
+  });
+
+  function removeListeners(current) {
+    clearDirectoryTimer(current);
+    current.status.removeEventListener('characteristicvaluechanged', current.notify);
+    current.stream?.removeEventListener('characteristicvaluechanged', current.onChunk);
+    current.deletionReports?.removeEventListener('characteristicvaluechanged', current.onDeletion);
+  }
+
+  return {
+    setGuiding(active) {
+      if (guiding !== active) {
+        guiding = active;
+        controls();
+      }
+    },
+    async connect(primary, currentSession, link) {
+      if (!isSession(currentSession, link)) return;
+      if (downloadState && !downloadState.keepLocal && downloadState.deviceId !== currentSession.device.id) clearTransfer();
+      if (deletion?.deviceId !== currentSession.device.id) deletionStatus();
+      const get = (number) => enqueueGatt(() => primary.getCharacteristic(characteristic(number)), link);
+      const optional = (number) => get(number).catch((error) => {
+        if (error.name !== 'NotFoundError') throw error;
+      });
+      let current;
+      try {
+        const status = await optional(5);
+        if (!isSession(currentSession, link)) return;
+        const transfer = status && await optional(6);
+        if (!isSession(currentSession, link)) return;
+        if (!status || !transfer) {
+          section.hidden = true;
+          return;
+        }
+        const stream = await optional(7);
+        if (!isSession(currentSession, link)) return;
+        const deleteReports = await optional(9);
+        if (!isSession(currentSession, link)) return;
+        current = { session: currentSession, link, status, transfer, stream,
+          transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), copies: new Map(), copySession: Symbol() };
+        connection = current;
+        current.notify = (event) => receiveStatus(current, event.target.value);
+        status.addEventListener('characteristicvaluechanged', current.notify);
+        if (stream) {
+          current.onChunk = (event) => receiveChunk(current, event.target.value);
+          stream.addEventListener('characteristicvaluechanged', current.onChunk);
+        }
+        await enqueueGatt(async () => {
+          check(current);
+          await status.startNotifications();
+          check(current);
+          if (stream) {
+            try {
+              await stream.startNotifications();
+            } catch {
+              stream.removeEventListener('characteristicvaluechanged', current.onChunk);
+              current.stream = undefined;
+            }
+            check(current);
+          }
+          if (current.statusRevision === undefined) {
+            const initialStatus = await status.readValue();
+            check(current);
+            if (current.statusRevision === undefined) receiveStatus(current, initialStatus);
+          }
+          if (deleteReports && current.supportsDeletion) {
+            current.onDeletion = (event) => receiveDeletion(current, event.target.value);
+            current.deletionReports = deleteReports;
+            deleteReports.addEventListener('characteristicvaluechanged', current.onDeletion);
+            try {
+              await deleteReports.startNotifications();
+              check(current);
+              current.deletionStatus = deleteReports;
+              controls();
+            } catch {
+              deleteReports.removeEventListener('characteristicvaluechanged', current.onDeletion);
+            }
+          }
+        }, link);
+        check(current);
+        current.initialized = true;
+        section.hidden = false;
+        controls();
+        const request = pendingDeletion(current);
+        if (request) {
+          if (current.deletionStatus) void checkDeletion(current, request);
+          else finishDeletion(request, '无法读取删除结果，请查看录音列表。');
+        }
+        maybeTransfer(current);
+      } catch (error) {
+        if (current && connection === current) {
+          connection = undefined;
+          removeListeners(current);
+          controls();
+        }
+        if (!isSession(currentSession, link)) return;
+        section.hidden = true;
+        if (error.name !== 'NotFoundError') throw error;
+      }
+    },
+    disconnect(resumeDownload = false) {
+      const current = connection;
+      connection = undefined;
+      if (!resumeDownload && downloadState) downloadState.resumeOnReconnect = false;
+      if (current) removeListeners(current);
+      current?.window?.reject(new Error('蓝牙连接已断开'));
+      clipInfo.hidden = true;
+      if (current?.downloading) {
+        const active = current.downloading;
+        if (!active.blob) {
+          active.resumeOnReconnect = resumeDownload;
+          const followup = resumeDownload ? '重连后继续下载。' : '重新连接后可以手动继续下载。';
+          showProgress(active, `蓝牙已断开，${followup}`);
+        }
+      }
+      const request = pendingDeletion(current);
+      if (request) {
+        request.waiting = false;
+        deletionStatus('蓝牙已断开，重连后查看删除结果。');
+      }
+      controls();
+      if (!section.hidden) message.textContent = '蓝牙已断开';
+    },
+  };
+}
+
+globalThis.zhihuAudioPanel = { createAudioPanel };
+
+const audioPanel = typeof el === 'function' && typeof characteristic === 'function' && typeof enqueueGatt === 'function'
+  ? createAudioPanel({ el, characteristic, getSession: () => session, enqueueGatt,
+    send: (data) => send(data), packet: (...fields) => packet(...fields), audioArchive,
+    checkpoints: typeof audioCheckpoints === 'undefined' ? undefined : audioCheckpoints,
+    audioLibrary, recordingMemo, moods: typeof moods === 'undefined' ? undefined : moods })
+  : undefined;

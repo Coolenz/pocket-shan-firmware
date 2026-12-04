@@ -3,17 +3,25 @@
 #include "bsp_sim.h"
 #include "nvs_flash.h"
 #include "toy_hw_mock.h"
+#include "toy_mock_mic.h"
 
 esp_err_t bsp_init(void)
 {
     toy_hw_mock_init();
+    esp_err_t err = toy_mock_mic_init(BSP_MIC_SAMPLE_RATE, BSP_MIC_SAMPLE_BYTES);
+    if (err != ESP_OK) {
+        return err;
+    }
     return nvs_flash_init();
 }
+
+void bsp_set_standby(bool standby) { toy_mock_mic_set_standby(standby); }
+bool bsp_mic_in_standby(void) { return toy_mock_mic_in_standby(); }
 
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms)
 {
     const toy_hw_input_t input = toy_hw_mock_read(now_ms);
-    return (bsp_inputs_t){ .nose_pressed = input.nose_pressed, .pressure_pa = input.pressure_pa,
+    return (bsp_inputs_t){ .nose_pressed = input.nose_pressed, .pressure_pa = input.pressure_pa, .pressure_sample_ms = now_ms,
                           .squeeze = input.squeeze, .battery = input.battery, .pressure_available = true };
 }
 
@@ -22,21 +30,22 @@ bsp_diagnostics_t bsp_read_diagnostics(void)
     return (bsp_diagnostics_t){0};
 }
 
+bsp_peripherals_t bsp_read_peripherals(void)
+{
+    return (bsp_peripherals_t){0};
+}
+
 esp_err_t bsp_mic_record_begin(size_t count)
 {
-    (void)count;
-    return ESP_ERR_NOT_SUPPORTED;
+    return toy_mock_mic_begin(count);
 }
 
 size_t bsp_mic_record_read(uint8_t *pcm, size_t capacity, uint32_t timeout_ms)
 {
-    (void)pcm;
-    (void)capacity;
-    (void)timeout_ms;
-    return 0;
+    return toy_mock_mic_read(pcm, capacity, timeout_ms);
 }
 
-esp_err_t bsp_mic_record_end(void) { return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t bsp_mic_record_end(void) { return toy_mock_mic_end(); }
 
 void bsp_write_outputs(const bsp_outputs_t *output)
 {

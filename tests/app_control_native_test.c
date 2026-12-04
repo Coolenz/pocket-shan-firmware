@@ -1,0 +1,607 @@
+#include <assert.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "app.c"
+
+static uint32_t current_session;
+static command_t pending;
+static bool queued;
+static unsigned record_starts, record_stops;
+static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
+static unsigned feed_updates;
+static bool board_running, board_recording;
+static uint32_t board_ms;
+static bool board_record_end_edge;
+static uint32_t board_next_guide_at;
+static uint8_t board_flags, board_mode, board_mood;
+typedef enum { BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_RECORD_END, BOARD_SHUTDOWN } board_scenario_t;
+static board_scenario_t board_scenario;
+static unsigned board_breath_reports, board_observations;
+static unsigned archive_starts, archive_submissions, archive_flushes, archive_warning_count;
+static esp_err_t archive_init_result, archive_submit_result, archive_flush_result;
+static uint32_t expected_flush_budget;
+static unsigned shutdown_yields, shutdown_ack_at;
+static bool checking_startup, simulation_available, archive_can_read;
+static shutdown_handler_t registered_shutdown;
+static jmp_buf board_done;
+
+static esp_err_t enqueue_feed(uint8_t operation, uint32_t token, uint8_t emotion)
+{
+    uint8_t packet[] = {WIRE_VERSION, operation, 0, 0, 0, 0, emotion};
+    write_u32(packet + 2, token);
+    return queue_command(packet, operation == CMD_FEED_APPLY ? sizeof(packet) : sizeof(packet) - 1, current_session);
+}
+
+uint32_t connectivity_ble_control_session(void) { return current_session; }
+
+int xQueueSend(QueueHandle_t queue, const void *entry, TickType_t wait)
+{
+    assert(queue == commands && wait == 0 && !queued);
+    pending = *(const command_t *)entry;
+    queued = true;
+    return pdTRUE;
+}
+
+bool bsp_sim_available(void) { return simulation_available; }
+void bsp_sim_press_nose(void) { assert(false); }
+void bsp_sim_blow(uint32_t now, int16_t pressure, uint16_t duration) { assert(false); }
+void bsp_sim_squeeze(uint8_t strength) { assert(false); }
+
+esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3])
+{
+    if (board_running) {
+        assert(seconds == AUDIO_STORE_MAX_SECONDS && emotion == TOY_CALM && rgb[0] == 169);
+        board_recording = true;
+    } else {
+        assert(seconds == 10 && emotion == TOY_HAPPY && rgb[0] == 232);
+    }
+    ++record_starts;
+    return ESP_OK;
+}
+
+esp_err_t audio_store_stop(void)
+{
+    ++record_stops;
+    return ESP_OK;
+}
+
+esp_err_t audio_store_sync_state(uint32_t id, bool *synced)
+{
+    assert(false && "No deletion should be dispatched by this fixture");
+    return ESP_FAIL;
+}
+
+int64_t esp_timer_get_time(void) { assert(board_running || checking_startup); return (int64_t)board_ms * 1000; }
+void esp_fill_random(void *buffer, size_t length)
+{
+    assert(checking_startup && length == sizeof(breath_boot_nonce));
+    memset(buffer, 0xa5, length);
+}
+const char *esp_err_to_name(esp_err_t error) { assert(error != ESP_OK); return "test error"; }
+void test_ble_log(const char *tag, const char *message, ...)
+{
+    assert(strcmp(tag, "app") == 0);
+    assert(strstr(message, "Breath archive") || strstr(message, "breath archive"));
+    ++archive_warning_count;
+}
+esp_err_t esp_register_shutdown_handler(shutdown_handler_t handler)
+{
+    assert(checking_startup && !registered_shutdown);
+    registered_shutdown = handler;
+    return ESP_OK;
+}
+esp_err_t breath_archive_init(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
+{
+    assert(checking_startup && nonce == breath_boot_nonce && nonce[0] == 0xa5);
+    ++archive_starts;
+    return archive_init_result;
+}
+esp_err_t breath_archive_submit(uint32_t sequence, uint64_t completed_at_ms, uint8_t flags, int16_t peak_pa)
+{
+    assert(board_running && board_ms == 14000 && sequence == 1 && completed_at_ms == 14000);
+    assert(flags == breath_observation_flags(true, TOY_GUIDE_426) && peak_pa == BSP_PRESSURE_UNAVAILABLE);
+    ++archive_submissions;
+    return archive_submit_result;
+}
+esp_err_t breath_archive_read(uint64_t now_ms, const uint8_t *request, size_t length,
+                             uint8_t *data, size_t capacity, size_t *written)
+{
+    assert(checking_startup && now_ms == board_ms && length == 9 && request[0] == 1 && capacity == 6);
+    assert(!simulation_available);
+    if (!archive_can_read) return ESP_ERR_INVALID_STATE;
+    memset(data, 0, capacity);
+    data[0] = 1;
+    *written = capacity;
+    return ESP_OK;
+}
+esp_err_t breath_archive_flush(uint32_t timeout_ms)
+{
+    assert(checking_startup && timeout_ms == expected_flush_budget);
+    assert(atomic_load(&toy_restart_state) == (shutdown_ack_at ? TOY_RESTART_QUIESCED : TOY_RESTART_REQUESTED));
+    ++archive_flushes;
+    return archive_flush_result;
+}
+void portENTER_CRITICAL(portMUX_TYPE *lock) { assert(!*lock); *lock = true; }
+void portEXIT_CRITICAL(portMUX_TYPE *lock) { assert(*lock); *lock = false; }
+QueueHandle_t xQueueCreateStatic(unsigned capacity, size_t size, uint8_t *storage, StaticQueue_t *queue)
+{
+    assert(checking_startup && capacity == QUEUE_DEPTH && size == sizeof(pending));
+    return &pending;
+}
+int xQueueReceive(QueueHandle_t queue, void *entry, TickType_t wait)
+{
+    assert(board_running && queue == commands && wait == 0);
+    if (!queued) return pdFALSE;
+    *(command_t *)entry = pending;
+    queued = false;
+    return pdTRUE;
+}
+SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *storage)
+{
+    assert(checking_startup && storage == &ready_storage);
+    return storage;
+}
+int xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t wait)
+{
+    assert(checking_startup && semaphore == &ready_storage && wait == pdMS_TO_TICKS(APP_START_TIMEOUT_MS));
+    return pdTRUE;
+}
+void xSemaphoreGive(SemaphoreHandle_t semaphore) { assert(board_running && semaphore == &ready_storage); }
+int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack, void *arg, unsigned priority, TaskHandle_t *handle)
+{
+    assert(checking_startup && task == run_toy && arg == &ready_storage);
+    return pdPASS;
+}
+TickType_t xTaskGetTickCount(void) { assert(board_running); return pdMS_TO_TICKS(board_ms); }
+
+void vTaskDelay(TickType_t delay)
+{
+    assert(checking_startup && delay == 1 && atomic_load(&toy_restart_state) == TOY_RESTART_REQUESTED);
+    ++shutdown_yields;
+    board_ms += 10;
+    if (shutdown_yields == shutdown_ack_at) {
+        atomic_store(&toy_restart_state, TOY_RESTART_QUIESCED);
+    }
+}
+
+void vTaskSuspend(TaskHandle_t task)
+{
+    assert(board_running && board_scenario == BOARD_SHUTDOWN && task == NULL && board_ms == 14000);
+    assert(atomic_load(&toy_restart_state) == TOY_RESTART_QUIESCED);
+    assert(board_breath_reports == 1 && board_observations == 1 && archive_submissions == 1);
+    longjmp(board_done, 1);
+}
+
+void vTaskDelayUntil(TickType_t *wake, TickType_t period)
+{
+    assert(board_running && period == pdMS_TO_TICKS(20));
+    board_ms += 20;
+    *wake += period;
+    if (board_scenario == BOARD_FEED) {
+        if (board_ms == 60) {
+            assert(enqueue_feed(CMD_FEED_APPLY, 80, TOY_HAPPY) == ESP_OK);
+        }
+        if (board_ms == 80) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_RECORD_END) {
+        if (board_ms == 200) board_recording = false;
+        if (board_ms == board_next_guide_at + 20) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_SHUTDOWN) {
+        assert(board_ms <= 14000 && "The last cycle must park before its next delay");
+    } else {
+        if ((board_scenario != BOARD_NOSE_STOP && board_ms == 14000) || board_ms == 14020) {
+            const uint8_t stop[] = {WIRE_VERSION, CMD_STOP};
+            assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+        }
+        if (board_ms == (board_scenario == BOARD_MIXED_STOP ? 14620u : 14400u)) longjmp(board_done, 1);
+    }
+}
+
+bsp_inputs_t bsp_read_inputs(uint32_t now)
+{
+    assert(board_running && now == board_ms);
+    if (board_scenario == BOARD_SHUTDOWN && now == 14000) {
+        // Let the independent restart task request a stop while this observation is in progress.
+        atomic_store(&toy_restart_state, TOY_RESTART_REQUESTED);
+    }
+    if (board_scenario == BOARD_FEED) {
+        return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 60 };
+    }
+    if (board_scenario == BOARD_RECORD_END) {
+        const bool pressed = board_record_end_edge ? now == 200 || now == 600 || now == 620 : now == 220;
+        return (bsp_inputs_t){ .nose_pressed = pressed };
+    }
+    const bool nose_stop = board_scenario == BOARD_NOSE_STOP && now == 13600;
+    const bool mixed_press = board_scenario == BOARD_MIXED_STOP &&
+                             (now == 13780 || now == 14160 || now == 14180 || now == 14200);
+    return (bsp_inputs_t){ .nose_pressed = nose_stop || mixed_press,
+                           .airflow_active = now >= 9000 && now <= 9600, .battery = 82 };
+}
+void bsp_write_outputs(const bsp_outputs_t *outputs)
+{
+    assert(board_running && outputs);
+    if (board_scenario == BOARD_RECORD_END && board_ms) {
+        const bool expected = board_ms < 100 || (board_ms >= 200 && board_ms < 300) ||
+                              (board_ms >= 380 && board_ms < 480);
+        assert(outputs->motor == expected);
+    }
+    if (board_scenario != BOARD_FEED && board_ms >= 14000) {
+        assert(outputs->motor == (board_ms < 14100 || (board_ms >= 14180 && board_ms < 14280)));
+    }
+}
+bsp_diagnostics_t bsp_read_diagnostics(void) { assert(board_running); return (bsp_diagnostics_t){0}; }
+bsp_peripherals_t bsp_read_peripherals(void) { assert(board_running); return (bsp_peripherals_t){0}; }
+bool bsp_mic_in_standby(void) { assert(board_running); return false; }
+void bsp_set_standby(bool standby) { abort(); }
+
+esp_err_t audio_store_init(void) { assert(checking_startup); return ESP_OK; }
+audio_store_status_t audio_store_status(void)
+{
+    assert(board_running);
+    return (audio_store_status_t){ .ready = true, .recording = board_recording,
+                                  .capturing = board_scenario == BOARD_RECORD_END && board_recording };
+}
+esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
+esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count) { abort(); }
+esp_err_t audio_store_metadata(uint32_t id, audio_store_metadata_t *metadata) { abort(); }
+esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes) { abort(); }
+esp_err_t audio_store_delete(uint32_t id) { abort(); }
+bool audio_store_reserve_update(void) { abort(); }
+void audio_store_release_update(void) { abort(); }
+bool audio_store_reserve_usb_capture(void) { abort(); }
+void audio_store_release_usb_capture(void) { abort(); }
+
+esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t command,
+                                 connectivity_ble_transfer_t transfer, connectivity_ble_transfer_t replay,
+                                 connectivity_ble_transfer_t archive,
+                                 connectivity_ble_control_t text)
+{
+    assert(checking_startup && strcmp(name, "Zhihu-S3") == 0 && command == queue_command);
+    assert(transfer == transfer_audio && replay == transfer_breath_history && text == queue_canteen_command);
+    const uint8_t archive_request[] = {1, 0, 0, 0, 0, 1, 2, 3, 4};
+    uint8_t archive_reply[6];
+    size_t size = 0;
+    const esp_err_t result = archive(archive_request, sizeof(archive_request), archive_reply, sizeof(archive_reply), &size);
+    if (!simulation_available && archive_can_read) {
+        assert(result == ESP_OK && size == sizeof(archive_reply) && archive_reply[0] == 1);
+    } else {
+        assert(result == ESP_ERR_INVALID_STATE && size == 0);
+    }
+    return ESP_OK;
+}
+void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
+{
+    if (checking_startup) {
+        if (channel == CONNECTIVITY_BLE_BREATH_OBSERVATION) {
+            assert(length == WIRE_BREATH_OBSERVATION_LEN && packet[0] == 1 && packet[1] == 0);
+            assert(memcmp(packet + 2, breath_boot_nonce, sizeof(breath_boot_nonce)) == 0 && read_u32(packet + 10) == 0);
+        }
+        return;
+    }
+    if (channel == CONNECTIVITY_BLE_FEED_STATUS) {
+        assert(length == sizeof(feed_wire));
+        memcpy(feed_wire, packet, length);
+        ++feed_updates;
+        if (board_running && board_scenario == BOARD_FEED) {
+            assert(packet[1] == (board_ms == 0 ? FEED_WAITING : FEED_ENDED));
+            assert(board_flags == (board_ms == 0 ? 16 : 32));
+            assert(board_mode == (board_ms == 0 ? MODE_FEED : MODE_RECORD) && board_mood == TOY_CALM);
+        }
+        return;
+    }
+    assert(board_running);
+    if (channel == CONNECTIVITY_BLE_STATE) board_flags = packet[10] & (16 | 32);
+    if (channel == CONNECTIVITY_BLE_EMOTION_PROFILE) {
+        board_mode = packet[2];
+        board_mood = packet[1];
+        if (board_scenario == BOARD_MIXED_STOP && board_ms >= 14000) {
+            assert(board_mode == (board_ms < 14600 ? MODE_IDLE : MODE_GUIDE));
+        }
+        if (board_scenario == BOARD_RECORD_END && board_ms) {
+            if (board_ms < 200) {
+                assert(board_mode == MODE_RECORD);
+            } else {
+                assert(board_mode == (board_ms < board_next_guide_at ? MODE_IDLE : MODE_GUIDE));
+            }
+        }
+    }
+    if (channel == CONNECTIVITY_BLE_BREATH) {
+        assert(board_scenario != BOARD_FEED && board_ms == 14000 && length == WIRE_BREATH_LEN);
+        assert(packet[0] == WIRE_VERSION && packet[1] == 1 && packet[2] == 1);
+        assert((int16_t)read_u16(packet + 3) == BSP_PRESSURE_UNAVAILABLE && packet[5] == 82);
+        assert(packet[6] == (board_scenario == BOARD_SHUTDOWN ? TOY_INHALE : TOY_IDLE) && read_u16(packet + 7) == 1);
+        ++board_breath_reports;
+    }
+    if (channel == CONNECTIVITY_BLE_BREATH_OBSERVATION) {
+        assert(board_scenario != BOARD_FEED && board_ms == 14000 && length == WIRE_BREATH_OBSERVATION_LEN);
+        assert(packet[0] == WIRE_VERSION && packet[1] == breath_observation_flags(true, TOY_GUIDE_426));
+        assert(read_u32(packet + 10) == 1);
+        ++board_observations;
+    }
+}
+
+static bool dispatch(toy_t *toy, uint32_t now, uint8_t *last_mode)
+{
+    assert(queued);
+    queued = false;
+    stop_breath_t stopped = {0};
+    return handle_command(toy, &pending, now, last_mode, &stopped);
+}
+
+static void expect_feed(feed_status_t status, uint32_t token)
+{
+    publish_feed_status();
+    assert(feed_wire[0] == 1 && feed_wire[1] == status && read_u32(feed_wire + 2) == token);
+}
+
+static void check_feed_transactions(void)
+{
+    toy_t toy;
+    toy_init(&toy, 300);
+    uint8_t last_mode = MODE_IDLE;
+    const uint32_t first = 0x11223344, second = 0x55667788;
+    const uint8_t wait[] = "WAIT", emotion[] = "EMOTION:1", cancel[] = "CANCEL";
+
+    expect_feed(FEED_IDLE, 0);
+    assert(enqueue_feed(CMD_FEED_START, 0, 0) == ESP_ERR_INVALID_ARG && !queued);
+    assert(enqueue_feed(CMD_FEED_APPLY, first, TOY_EMOTION_COUNT) == ESP_ERR_INVALID_ARG && !queued);
+    assert(enqueue_feed(CMD_FEED_START, first, 0) == ESP_OK && dispatch(&toy, 320, &last_mode));
+    expect_feed(FEED_WAITING, first);
+    assert(feed_wire[2] == 0x44 && feed_wire[5] == 0x11);
+    const unsigned waiting_updates = feed_updates;
+    assert(enqueue_feed(CMD_FEED_START, first, 0) == ESP_OK && !dispatch(&toy, 340, &last_mode));
+    assert(enqueue_feed(CMD_FEED_START, second, 0) == ESP_OK && !dispatch(&toy, 360, &last_mode));
+    assert(enqueue_feed(CMD_FEED_APPLY, second, TOY_HAPPY) == ESP_OK && !dispatch(&toy, 380, &last_mode));
+    assert(enqueue_feed(CMD_FEED_CANCEL, second, 0) == ESP_OK && !dispatch(&toy, 400, &last_mode));
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, 420, &last_mode));
+    assert(queue_canteen_command(cancel, sizeof(cancel) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, 440, &last_mode));
+    assert(toy.feed_wait_at == 320 && toy.emotion == TOY_CALM);
+    expect_feed(FEED_WAITING, first);
+    assert(feed_updates == waiting_updates);
+
+    assert(queue_canteen_command(emotion, sizeof(emotion) - 1, current_session) == ESP_OK);
+    assert(dispatch(&toy, 460, &last_mode) && toy.emotion == TOY_HAPPY && toy.feed_waiting);
+    assert(enqueue_feed(CMD_FEED_APPLY, first, TOY_ANXIOUS) == ESP_OK && dispatch(&toy, 480, &last_mode));
+    expect_feed(FEED_APPLIED, first);
+    assert(toy.emotion == TOY_ANXIOUS && !toy.feed_waiting);
+    assert(enqueue_feed(CMD_FEED_APPLY, first, TOY_CALM) == ESP_OK && !dispatch(&toy, 500, &last_mode));
+    assert(toy.emotion == TOY_ANXIOUS);
+
+    assert(enqueue_feed(CMD_FEED_START, second, 0) == ESP_OK && dispatch(&toy, 520, &last_mode));
+    assert(enqueue_feed(CMD_FEED_CANCEL, first, 0) == ESP_OK && !dispatch(&toy, 540, &last_mode));
+    expect_feed(FEED_WAITING, second);
+    assert(enqueue_feed(CMD_FEED_CANCEL, second, 0) == ESP_OK && dispatch(&toy, 560, &last_mode));
+    expect_feed(FEED_ENDED, second);
+    assert(!toy.feed_waiting);
+    assert(enqueue_feed(CMD_FEED_START, first, 0) == ESP_OK && !dispatch(&toy, 580, &last_mode));
+    expect_feed(FEED_ENDED, second);
+
+    toy_set_recording(&toy, true, true, 600);
+    assert(enqueue_feed(CMD_FEED_START, 30, 0) == ESP_OK && !dispatch(&toy, 620, &last_mode));
+    expect_feed(FEED_REJECTED_BUSY, 30);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, 640, &last_mode) && !toy.feed_waiting);
+    assert(queue_canteen_command(emotion, sizeof(emotion) - 1, current_session) == ESP_OK);
+    assert(dispatch(&toy, 660, &last_mode) && toy.emotion == TOY_HAPPY);
+    toy_set_recording(&toy, false, false, 680);
+    assert(enqueue_feed(CMD_FEED_START, 30, 0) == ESP_OK && !dispatch(&toy, 700, &last_mode));
+    expect_feed(FEED_REJECTED_BUSY, 30);
+
+    const uint32_t before_wrap = UINT32_MAX - 5000;
+    assert(enqueue_feed(CMD_FEED_START, 40, 0) == ESP_OK && dispatch(&toy, before_wrap, &last_mode));
+    refresh_feed_transaction(&toy, before_wrap + 14999, current_session);
+    expect_feed(FEED_WAITING, 40);
+    assert(enqueue_feed(CMD_FEED_APPLY, 40, TOY_CALM) == ESP_OK);
+    assert(!dispatch(&toy, before_wrap + 15000, &last_mode));
+    expect_feed(FEED_ENDED, 40);
+    assert(toy.emotion == TOY_HAPPY && !toy.feed_waiting);
+
+    assert(enqueue_feed(CMD_FEED_START, 50, 0) == ESP_OK && dispatch(&toy, 10200, &last_mode));
+    toy_start(&toy, 10220);
+    refresh_feed_transaction(&toy, 10220, current_session);
+    expect_feed(FEED_ENDED, 50);
+    assert(enqueue_feed(CMD_FEED_START, 60, 0) == ESP_OK && !dispatch(&toy, 10240, &last_mode));
+    expect_feed(FEED_REJECTED_BUSY, 60);
+    toy_stop(&toy, 10260, NULL);
+    assert(enqueue_feed(CMD_FEED_START, 70, 0) == ESP_OK && dispatch(&toy, 10280, &last_mode));
+    assert(enqueue_feed(CMD_FEED_APPLY, 70, TOY_CALM) == ESP_OK);
+    current_session = 0;
+    refresh_feed_transaction(&toy, 10300, current_session);
+    assert(!dispatch(&toy, 10300, &last_mode));
+    expect_feed(FEED_ENDED, 70);
+    assert(toy.emotion == TOY_HAPPY);
+}
+
+static void check_nose_recording_precedes_queued_feed(void)
+{
+    current_session = 10;
+    board_running = true;
+    assert(enqueue_feed(CMD_FEED_START, 80, 0) == ESP_OK);
+    const unsigned previous_starts = record_starts;
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(board_ms == 80 && !queued && board_recording && record_starts == previous_starts + 1);
+    expect_feed(FEED_ENDED, 80);
+    assert(board_mood == TOY_CALM && board_mode == MODE_RECORD);
+    board_running = false;
+}
+
+static void check_guide_stop_reports_breath(board_scenario_t scenario)
+{
+    board_scenario = scenario;
+    ++current_session;
+    board_ms = 0;
+    board_breath_reports = board_observations = 0;
+    archive_submissions = 0;
+    board_recording = false;
+    board_running = true;
+    breath_archive_writable = true;
+    breath_history_init(breath_boot_nonce);
+    const uint8_t start[] = {WIRE_VERSION, CMD_START};
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    const bool mixed = scenario == BOARD_MIXED_STOP;
+    assert(board_ms == (mixed ? 14620u : 14400u) && !queued && !board_recording);
+    assert(board_mode == (mixed ? MODE_GUIDE : MODE_IDLE));
+    assert(board_breath_reports == 1 && board_observations == 1 && archive_submissions == 1);
+    const uint8_t request[] = {WIRE_VERSION, 0, 0, 0, 0};
+    uint8_t history[25];
+    size_t written = 0;
+    assert(breath_history_read(board_ms, request, sizeof(request), history, sizeof(history), &written) == ESP_OK);
+    assert(written == sizeof(history) && history[1] == 1 && read_u32(history + 14) == 1);
+    assert(history[18] == breath_observation_flags(true, TOY_GUIDE_426) && read_u32(history + 21) == board_ms - 14000);
+    board_running = false;
+}
+
+static void check_archive_startup(void)
+{
+    checking_startup = true;
+    archive_init_result = ESP_ERR_NO_MEM;
+    archive_warning_count = 0;
+    assert(app_start() == ESP_OK && !breath_archive_writable && !registered_shutdown);
+    assert(archive_warning_count == 1);
+    archive_can_read = true;
+    simulation_available = true;
+    assert(app_start() == ESP_OK && !breath_archive_writable && !registered_shutdown);
+    assert(archive_starts == 1 && archive_warning_count == 1);
+    simulation_available = false;
+    assert(app_start() == ESP_OK && !breath_archive_writable && !registered_shutdown);
+    assert(archive_starts == 2 && archive_warning_count == 2);
+    archive_init_result = ESP_OK;
+    assert(app_start() == ESP_OK && breath_archive_writable && registered_shutdown != NULL);
+    assert(archive_starts == 3);
+
+    archive_flush_result = ESP_OK;
+    shutdown_ack_at = 2;
+    expected_flush_budget = 230;
+    registered_shutdown();
+    assert(shutdown_yields == 2 && archive_flushes == 1 && archive_warning_count == 2);
+
+    atomic_store(&toy_restart_state, TOY_RUNNING);
+    archive_flush_result = ESP_ERR_TIMEOUT;
+    shutdown_yields = shutdown_ack_at = 0;
+    expected_flush_budget = 210;
+    registered_shutdown();
+    assert(shutdown_yields == 4 && archive_flushes == 2 && archive_warning_count == 4);
+    checking_startup = false;
+}
+
+static void check_restart_finishes_current_breath(void)
+{
+    atomic_store(&toy_restart_state, TOY_RUNNING);
+    board_scenario = BOARD_SHUTDOWN;
+    board_ms = 0;
+    ++current_session;
+    board_breath_reports = board_observations = archive_submissions = 0;
+    board_recording = false;
+    board_running = true;
+    breath_archive_writable = true;
+    breath_history_init(breath_boot_nonce);
+    const uint8_t start[] = {WIRE_VERSION, CMD_START};
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(atomic_load(&toy_restart_state) == TOY_RESTART_QUIESCED && !queued);
+    board_running = false;
+}
+
+static void check_nose_press_at_recording_end(bool overlaps_terminal_poll)
+{
+    board_scenario = BOARD_RECORD_END;
+    board_ms = 0;
+    board_recording = true;
+    board_running = true;
+    board_record_end_edge = overlaps_terminal_poll;
+    board_next_guide_at = overlaps_terminal_poll ? 1020 : 620;
+    const unsigned previous_starts = record_starts, previous_stops = record_stops;
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(board_ms == board_next_guide_at + 20 && board_mode == MODE_GUIDE && !board_recording);
+    assert(record_starts == previous_starts && record_stops == previous_stops);
+    board_running = false;
+}
+
+int main(void)
+{
+    commands = &pending;
+    toy_t toy;
+    toy_init(&toy, 0);
+    uint8_t last_mode = MODE_IDLE;
+
+    const uint8_t start[] = {WIRE_VERSION, CMD_START_GUIDE, TOY_GUIDE_BOX};
+    const uint8_t stop[] = {WIRE_VERSION, CMD_STOP};
+    const uint8_t record[] = {WIRE_VERSION, CMD_RECORD_AUDIO, 10, 0};
+    const uint8_t end_record[] = {WIRE_VERSION, CMD_STOP_RECORDING};
+    const uint8_t reminder[] = {WIRE_VERSION, CMD_REMIND};
+    const uint8_t sync[WIRE_EMOTION_COMMAND_LEN] = {WIRE_VERSION, CMD_SYNC, TOY_HAPPY, MODE_RECORD};
+    const uint8_t wait[] = "WAIT", emotion[] = "EMOTION:1", cancel[] = "CANCEL";
+
+    assert(queue_command(start, sizeof(start), 0) == ESP_ERR_NOT_ALLOWED && !queued);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, 0) == ESP_ERR_NOT_ALLOWED && !queued);
+    current_session = 1;
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    assert(dispatch(&toy, 10, &last_mode) && toy.phase == TOY_CALIBRATE && toy.guide_preset == TOY_GUIDE_BOX);
+
+    assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+    current_session = 0;
+    assert(!dispatch(&toy, 30, &last_mode) && toy.phase == TOY_CALIBRATE);
+
+    current_session = 2;
+    assert(queue_canteen_command(emotion, sizeof(emotion) - 1, current_session) == ESP_OK);
+    current_session = 3;
+    assert(!dispatch(&toy, 50, &last_mode) && toy.emotion == TOY_CALM);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    current_session = 4;
+    assert(!dispatch(&toy, 70, &last_mode) && !toy.feed_waiting);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, 90, &last_mode) && !toy.feed_waiting);
+    assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+    assert(dispatch(&toy, 100, &last_mode) && toy.phase == TOY_IDLE);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    assert(dispatch(&toy, 110, &last_mode) && toy.feed_waiting);
+    assert(queue_canteen_command(cancel, sizeof(cancel) - 1, current_session) == ESP_OK);
+    current_session = 5;
+    assert(!dispatch(&toy, 130, &last_mode) && toy.feed_waiting);
+    assert(queue_command(record, sizeof(record), current_session) == ESP_OK);
+    current_session = 6;
+    assert(!dispatch(&toy, 150, &last_mode) && !toy.recording && record_starts == 0);
+    assert(queue_command(sync, sizeof(sync), current_session) == ESP_OK);
+    current_session = 7;
+    assert(!dispatch(&toy, 170, &last_mode) && record_starts == 0);
+    assert(last_mode == MODE_IDLE && toy.emotion == TOY_CALM);
+    assert(queue_command(reminder, sizeof(reminder), current_session) == ESP_OK);
+    current_session = 8;
+    assert(!dispatch(&toy, 190, &last_mode) && !toy.remind_pending);
+
+    assert(queue_canteen_command(emotion, sizeof(emotion) - 1, current_session) == ESP_OK);
+    assert(dispatch(&toy, 210, &last_mode) && toy.emotion == TOY_HAPPY);
+    assert(queue_command(record, sizeof(record), current_session) == ESP_OK);
+    assert(dispatch(&toy, 230, &last_mode) && toy.recording && record_starts == 1);
+    assert(queue_command(end_record, sizeof(end_record), current_session) == ESP_OK);
+    current_session = 0;
+    assert(!dispatch(&toy, 250, &last_mode) && toy.recording && record_stops == 0);
+    current_session = 9;
+    assert(queue_command(end_record, sizeof(end_record), current_session) == ESP_OK);
+    assert(dispatch(&toy, 270, &last_mode) && record_stops == 1);
+    assert(queue_canteen_command(wait, sizeof(wait) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, 290, &last_mode) && !toy.feed_waiting);
+    check_feed_transactions();
+    check_nose_recording_precedes_queued_feed();
+    check_guide_stop_reports_breath(BOARD_BLE_STOP);
+    archive_submit_result = ESP_ERR_NO_MEM;
+    check_guide_stop_reports_breath(BOARD_NOSE_STOP);
+    assert(archive_warning_count == 1);
+    archive_submit_result = ESP_OK;
+    check_guide_stop_reports_breath(BOARD_MIXED_STOP);
+    check_nose_press_at_recording_end(true);
+    check_nose_press_at_recording_end(false);
+    check_archive_startup();
+    check_restart_finishes_current_breath();
+    puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
+    puts("Feed control passed: tagged results, busy and expired waits, and nose recording priority");
+    puts("Guide stop passed: BLE and nose retain the completed exhale once, with stop haptics and history replay");
+    puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
+    puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
+    puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");
+    return 0;
+}

@@ -5,5 +5,141 @@ menu "Zhihu board"
         default n
         help
             Replace the wired board peripherals with simulated inputs and outputs.
+            Microphone capture uses a deterministic PCM test tone.
+
+    if !TOY_BSP_USE_MOCK
+
+        config TOY_BSP_STANDBY_DFS
+            bool "Allow 80 MHz CPU clock during standby"
+            depends on PM_ENABLE && !PM_DFS_INIT_AUTO
+            default n
+            help
+                Keep the configured CPU maximum during active use. In standby, let
+                ESP-IDF scale the CPU as low as 80 MHz while the system is idle.
+                Automatic Light-sleep stays disabled for native USB Serial/JTAG.
+
+        config TOY_BSP_MIC_AIRFLOW
+            bool "Enable experimental microphone airflow backup"
+            default n
+            help
+                Derive airflow metrics from the wired microphone. Calibrated pressure
+                and the configured digital airflow input have priority.
+
+        config TOY_BSP_DISABLE_AIRFLOW_DO
+            bool "Disable GPIO9 airflow input for microphone-only trials"
+            depends on TOY_BSP_MIC_AIRFLOW
+            default n
+            help
+                Disable the digital airflow input explicitly when testing the microphone
+                backup. GPIO9 remains reserved for the airflow module.
+
+        config TOY_BSP_LED_GPIO
+            int "WS2812B data GPIO (-1 disables the ring)"
+            range -1 48
+            default -1
+
+        choice TOY_BSP_LED_LAYOUT
+            prompt "WS2812B pixel layout"
+            default TOY_BSP_LED_LAYOUT_RING
+
+            config TOY_BSP_LED_LAYOUT_RING
+                bool "Ring with two opposite expansion centers"
+
+            config TOY_BSP_LED_LAYOUT_GRID
+                bool "3 x 3 board in row or serpentine order"
+
+            config TOY_BSP_LED_LAYOUT_UNIFORM
+                bool "Uniform color across all LEDs"
+        endchoice
+
+        config TOY_BSP_LED_COUNT
+            int "WS2812B LED count"
+            range 9 9 if TOY_BSP_LED_LAYOUT_GRID
+            range 1 32 if !TOY_BSP_LED_LAYOUT_GRID
+            default 9 if TOY_BSP_LED_LAYOUT_GRID
+            default 12
+
+        config TOY_BSP_LED_RING_ORIGIN
+            int "Index of the first arc center on the LED ring"
+            depends on TOY_BSP_LED_LAYOUT_RING
+            range 0 31
+            default 0
+            help
+                Select the LED on the intended symmetry axis. The opposite arc
+                center is computed from the LED count. Indices wrap around the ring.
+
+        config TOY_BSP_VIBRATION_GPIO
+            int "Vibration switch control GPIO (-1 disables vibration)"
+            range -1 48
+            default -1
+
+        config TOY_BSP_VIBRATION_ACTIVE_HIGH
+            bool "Vibration switch uses an active-high control signal"
+            default y
+
+        config TOY_BSP_FSR_GPIO
+            int "FSR voltage divider ADC1 GPIO (-1 disables squeeze input)"
+            range -1 10
+            default -1
+            help
+                Use an available ESP32-S3 ADC1 pin (GPIO1 through GPIO10).
+
+        config TOY_BSP_FSR_RELEASED_RAW
+            int "FSR released 12-bit ADC value"
+            range 0 4095
+            default 0
+
+        config TOY_BSP_FSR_PRESSED_RAW
+            int "FSR fully pressed 12-bit ADC value"
+            range 0 4095
+            default 4095
+
+        config TOY_BSP_BATTERY_GPIO
+            int "Battery voltage divider ADC1 GPIO (-1 disables measurement)"
+            range -1 10
+            default -1
+            help
+                Connect the divider output to an available ESP32-S3 ADC1 pin (GPIO1 through GPIO10).
+
+        config TOY_BSP_BATTERY_DIVIDER_NUM
+            int "Battery voltage to ADC voltage ratio numerator"
+            range 1 10000
+            default 2
+
+        config TOY_BSP_BATTERY_DIVIDER_DEN
+            int "Battery voltage to ADC voltage ratio denominator"
+            range 1 10000
+            default 1
+
+        config TOY_BSP_BATTERY_EMPTY_MV
+            int "Battery voltage at 0 percent (mV)"
+            range 2500 4600
+            default 3300
+
+        config TOY_BSP_BATTERY_FULL_MV
+            int "Battery voltage at 100 percent (mV)"
+            range 2500 4600
+            default 4200
+
+        config TOY_BSP_SDP31_SDA
+            int "SDP31 I2C SDA GPIO (-1 disables SDP31)"
+            range -1 48
+            default -1
+
+        config TOY_BSP_SDP31_SCL
+            int "SDP31 I2C SCL GPIO (-1 disables SDP31)"
+            range -1 48
+            default -1
+
+        config TOY_BSP_SDP31_ADDRESS
+            hex "SDP31 7-bit I2C address"
+            range 0x21 0x23
+            default 0x21
+
+        config TOY_BSP_SDP31_INVERT
+            bool "Invert the SDP31 differential pressure polarity"
+            default n
+
+    endif
 
 endmenu

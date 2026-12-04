@@ -5,7 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>手持刘看山 · BLE 联调</title>
   <link rel="stylesheet" href="style.css">
+  <script src="history.js" defer></script>
   <script src="app.js" defer></script>
+  <script src="memo.js" defer></script>
+  <script src="audio_archive.js" defer></script>
+  <script src="audio_library.js" defer></script>
+  <script src="audio.js" defer></script>
 </head>
 <body>
   <main>
@@ -37,6 +42,7 @@
           <div class="phase">
             <strong id="phase">—</strong>
             <p id="time">—</p>
+            <p id="recording-indicator" hidden>录音中</p>
           </div>
         </div>
         <dl class="readings">
@@ -62,13 +68,14 @@
           <h2>模拟手机</h2>
           <div class="fields">
             <label>情绪<select id="emotion"><option value="0">焦虑</option><option value="1">开心</option><option value="2" selected>平静</option><option value="3">疲惫</option></select></label>
-            <label>情绪效价<input type="number" id="valence" value="0" min="-1" max="1" step="0.1"></label>
-            <label>唤醒度<input type="number" id="arousal" value="0.3" min="0" max="1" step="0.1"></label>
+            <label>情绪效价<input type="number" id="valence" value="0" min="-1" max="1" step="0.001" required></label>
+            <label>唤醒度<input type="number" id="arousal" value="0.3" min="0" max="1" step="0.001" required></label>
           </div>
           <div class="actions">
             <button id="sync" data-live>同步情绪</button>
             <label class="inline"><input id="periodic" type="checkbox">每 5 秒同步已发送的情绪</label>
           </div>
+          <p id="emotion-profile-status" hidden></p>
           <div class="actions feed">
             <label>收藏分类<select id="category"><option>治愈</option><option>心理</option><option>搞笑</option><option>美食</option><option>旅行</option><option>知识</option><option>科技</option><option>深夜焦虑</option><option>职场</option></select></label>
             <button id="feed" data-live>投喂收藏</button>
@@ -80,9 +87,17 @@
             <div><dt>麦克风 GPIO4/5/6</dt><dd id="mic-status">—</dd></div>
             <div><dt>采样数 / 非零</dt><dd id="mic-samples">—</dd></div>
             <div><dt>麦克风峰值</dt><dd id="mic-peak">—</dd></div>
+            <div id="hardware-mic-fault-counts" hidden><dt>DMA 丢块 / 缓冲溢出 / I²S 错误</dt><dd id="mic-fault-counts">—</dd></div>
+            <div id="hardware-mic-last-fault" hidden><dt>最近采集故障</dt><dd id="mic-last-fault">—</dd></div>
             <div><dt>按键 GPIO13</dt><dd id="button-input">—</dd></div>
             <div><dt>按键次数</dt><dd id="button-count">—</dd></div>
             <div><dt>气流 GPIO9 / 跳变</dt><dd id="airflow-input">—</dd></div>
+            <div id="hardware-mic-airflow" hidden><dt>当前气流来源 / 麦克风备用</dt><dd id="mic-airflow-status">—</dd></div>
+            <div id="hardware-mic-airflow-levels" hidden><dt>相对声学幅值（低频 / 总量 / 阈值）</dt><dd id="mic-airflow-levels">—</dd></div>
+            <div id="hardware-sdp31" hidden><dt>SDP31 原始压差</dt><dd id="sdp31-input">—</dd></div>
+            <div id="hardware-battery" hidden><dt>电池端电压</dt><dd id="battery-input">—</dd></div>
+            <div id="hardware-led" hidden><dt>灯环</dt><dd>驱动已启用</dd></div>
+            <div id="hardware-fsr" hidden><dt>捏握 / ADC 原值</dt><dd id="fsr-input">—</dd></div>
           </dl>
         </section>
         <section id="mock-controls" hidden>
@@ -95,10 +110,101 @@
             <button data-grip="0" data-mock>松手</button>
           </div>
         </section>
+        <section id="audio-storage" hidden>
+          <h2>板载录音</h2>
+          <p id="audio-status" class="audio-status" role="status">读取录音区</p>
+          <label class="inline audio-auto-receive"><input id="audio-auto-receive" type="checkbox" checked>自动接收录音</label>
+          <label id="audio-memo-auto-control" class="inline audio-auto-receive" hidden><input id="audio-memo-auto" type="checkbox">收到录音后自动生成纪要</label>
+          <p id="audio-memo-auto-status" class="audio-status" role="status" hidden></p>
+          <div class="actions feed">
+            <label>时长（秒）<input id="audio-seconds" type="number" min="1" max="60" step="1" value="10" required></label>
+            <button id="audio-record" disabled>开始录音</button>
+            <button id="audio-stop" disabled hidden>停止录音</button>
+          </div>
+          <div class="actions feed">
+            <label>已保存的录音<select id="audio-clips" disabled><option>暂无录音</option></select></label>
+            <button id="audio-download" disabled>蓝牙下载</button>
+            <button id="audio-directory-retry" type="button" hidden disabled>重试读取录音列表</button>
+            <button id="audio-delete" type="button" disabled hidden>删除板上录音</button>
+          </div>
+          <p id="audio-directory-status" class="audio-status audio-transfer-status" role="status" hidden></p>
+          <p id="audio-clip-info" class="audio-status audio-transfer-status" hidden></p>
+          <div class="actions audio-saved-actions">
+            <p id="audio-delete-status" class="audio-status audio-transfer-status" role="status" hidden></p>
+            <button id="audio-delete-cancel" type="button" disabled hidden>取消删除</button>
+          </div>
+          <p id="audio-transfer-status" class="audio-status audio-transfer-status" role="status" hidden></p>
+          <progress id="audio-progress" class="audio-progress" aria-label="蓝牙下载进度" hidden></progress>
+          <audio id="audio-preview" class="audio-preview" aria-label="录音试听" controls preload="metadata" hidden></audio>
+          <div class="actions audio-saved-actions">
+            <a id="audio-save" class="audio-save" href="#" hidden>保存到电脑</a>
+          </div>
+        </section>
+        <section aria-labelledby="audio-library-title">
+          <h2 id="audio-library-title">本地录音</h2>
+          <p id="audio-library-status" class="audio-status" role="status">正在读取本地录音…</p>
+          <div id="audio-library-files" class="audio-library-files" hidden>
+            <label>选择录音<select id="audio-library-select"></select></label>
+            <p id="audio-library-info" class="audio-status audio-transfer-status" hidden></p>
+            <audio id="audio-library-preview" class="audio-preview" aria-label="本地录音试听" controls preload="metadata"></audio>
+            <div class="actions audio-saved-actions">
+              <a id="audio-library-save" class="audio-save">保存到电脑</a>
+              <button id="audio-library-use-memo" class="audio-save" type="button" hidden>用所选录音写纪要</button>
+            </div>
+          </div>
+        </section>
+        <section id="audio-memo-panel" aria-labelledby="audio-memo-title" hidden>
+          <h2 id="audio-memo-title">录音纪要</h2>
+          <p id="audio-memo-source" class="audio-status"></p>
+          <button id="audio-memo-generate" type="button" hidden>生成离线纪要</button>
+          <p id="audio-memo-status" class="audio-status" role="status" hidden></p>
+          <div id="audio-memo-result" class="audio-memo-result" hidden>
+            <label for="audio-memo-editor">编辑纪要</label>
+            <textarea id="audio-memo-editor" rows="8" spellcheck="false"></textarea>
+            <div class="actions audio-saved-actions">
+              <button id="audio-memo-archive" type="button" hidden>保存到本机纪要</button>
+              <button id="audio-memo-copy" type="button" hidden>另存为副本</button>
+              <button id="audio-memo-save" type="button">下载 Markdown</button>
+              <a id="audio-memo-library" href="/#memo-title" target="_blank" rel="noopener" hidden>查看本机纪要</a>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
+    <section class="history" aria-labelledby="observation-title">
+      <div class="monitor-head">
+        <h2 id="observation-title">呼吸与情绪记录</h2>
+        <div class="actions" role="group" aria-label="导出 CSV">
+          <button id="observation-export" type="button" disabled>导出最近明细</button>
+          <button id="observation-export-daily" type="button" disabled>导出每日汇总</button>
+        </div>
+      </div>
+      <p id="observation-status">等待设备回传</p>
+      <div id="observation-retained-controls" class="actions" hidden>
+        <p id="observation-retained-status" role="status"></p>
+        <button id="observation-retained-retry" type="button" hidden>重试补传</button>
+      </div>
+      <dl id="observation-summary" class="readings" hidden>
+        <div><dt>已记录呼吸</dt><dd id="observation-total">—</dd></div>
+        <div><dt>有效呼吸</dt><dd id="observation-valid">—</dd></div>
+        <div><dt>有效率</dt><dd id="observation-rate">—</dd></div>
+      </dl>
+      <details id="observation-daily" class="observation-daily" hidden>
+        <summary>每日呼吸</summary>
+        <p id="observation-daily-note" hidden></p>
+        <table id="observation-daily-table" aria-label="按日呼吸训练记录">
+          <thead><tr><th scope="col">日期</th><th scope="col">总次数</th><th scope="col">有效</th><th scope="col">有效率</th></tr></thead>
+          <tbody id="observation-days"></tbody>
+        </table>
+        <div id="observation-day-pages" class="actions" aria-label="浏览日期" role="group" hidden>
+          <button id="observation-newer" type="button">较新日期</button>
+          <button id="observation-older" type="button">较早日期</button>
+        </div>
+      </details>
+      <ol id="observation-list" class="observation-list"></ol>
+    </section>
     <section class="history">
-      <h2>事件记录</h2>
+      <h2>实时事件</h2>
       <ol id="events" aria-live="polite"><li id="empty">连接后显示呼吸回报。</li></ol>
     </section>
   </main>

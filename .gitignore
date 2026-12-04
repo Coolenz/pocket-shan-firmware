@@ -1,5 +1,6 @@
 /build/
 /recordings/
+/managed_components/
 /sdkconfig
 /sdkconfig.old
 __pycache__/

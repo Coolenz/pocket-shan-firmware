@@ -1,6 +1,7 @@
 #include "usb_ota.h"
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,15 +9,21 @@
 
 #include "driver/usb_serial_jtag.h"
 #include "esp_app_desc.h"
+#include "esp_app_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
+#include "startup.h"
 
 enum {
     CHUNK_SIZE = 4096,
+    CHUNK_TIMEOUT_MS = 5000,
+    START_ATTEMPTS = 3,
+    START_RETRY_MS = 100,
     SHA256_SIZE = 32,
     SHA256_HEX_SIZE = 2 * SHA256_SIZE + 1,
     AUDIO_SECONDS = 10,
@@ -28,6 +35,7 @@ static const char *TAG = "usb_ota";
 static uint8_t chunk[CHUNK_SIZE];
 static uint8_t audio_block[AUDIO_BLOCK_SAMPLES * AUDIO_MAX_SAMPLE_BYTES];
 static const usb_ota_pcm_source_t *pcm_source;
+static const usb_ota_update_guard_t *update_guard;
 
 static bool send_bytes(const void *bytes, size_t size)
 {
@@ -75,44 +83,87 @@ static bool parse_sha256(const char *hex, uint8_t digest[SHA256_SIZE])
 
 static esp_err_t read_chunk(size_t size)
 {
+    TimeOut_t timeout;
+    TickType_t remaining = pdMS_TO_TICKS(CHUNK_TIMEOUT_MS);
+    vTaskSetTimeOutState(&timeout);
     size_t received = 0;
     while (received < size) {
-        const int count = usb_serial_jtag_read_bytes(chunk + received, size - received,
-                                                     pdMS_TO_TICKS(5000));
+        const int count = usb_serial_jtag_read_bytes(chunk + received, size - received, remaining);
         if (count <= 0) {
             return ESP_ERR_TIMEOUT;
         }
         received += count;
+        if (received < size && xTaskCheckForTimeOut(&timeout, &remaining) == pdTRUE) {
+            return ESP_ERR_TIMEOUT;
+        }
     }
     return ESP_OK;
+}
+
+static bool valid_app_prefix(size_t first_count, size_t image_size)
+{
+    const size_t descriptor_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    if (first_count < descriptor_offset + sizeof(esp_app_desc_t)) {
+        return false;
+    }
+    esp_image_header_t header;
+    esp_image_segment_header_t first_segment;
+    uint32_t descriptor_magic;
+    memcpy(&header, chunk, sizeof(header));
+    memcpy(&first_segment, chunk + sizeof(header), sizeof(first_segment));
+    memcpy(&descriptor_magic, chunk + descriptor_offset, sizeof(descriptor_magic));
+
+    if (header.magic != ESP_IMAGE_HEADER_MAGIC || header.chip_id != ESP_CHIP_ID_ESP32S3 ||
+        header.segment_count == 0 || header.segment_count > ESP_IMAGE_MAX_SEGMENTS || header.hash_appended > 1 ||
+        first_segment.data_len < sizeof(esp_app_desc_t) || first_segment.data_len % 4 != 0 ||
+        first_segment.data_len > image_size - descriptor_offset || descriptor_magic != ESP_APP_DESC_MAGIC_WORD) {
+        return false;
+    }
+
+    // Even with empty remaining segments, the image needs their headers and the aligned checksum.
+    const size_t segment_end = descriptor_offset + first_segment.data_len +
+                               (header.segment_count - 1) * sizeof(esp_image_segment_header_t);
+    const size_t checksum_end = (segment_end + 16) & ~(size_t)15;
+    return checksum_end + (header.hash_appended ? SHA256_SIZE : 0) <= image_size;
 }
 
 static esp_err_t receive_image(const esp_partition_t *target, size_t size,
                                const uint8_t expected_sha[SHA256_SIZE])
 {
-    esp_ota_handle_t ota;
-    esp_err_t result = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &ota);
+    if (!send_reply("UOTA READY\n")) {
+        return ESP_ERR_TIMEOUT;
+    }
+    const size_t first_count = size < CHUNK_SIZE ? size : CHUNK_SIZE;
+    esp_err_t result = read_chunk(first_count);
     if (result != ESP_OK) {
         return result;
+    }
+    // esp_ota_begin may invalidate the fallback OTA entry even with sequential writes.
+    if (!valid_app_prefix(first_count, size)) {
+        return ESP_ERR_OTA_VALIDATE_FAILED;
     }
 
     mbedtls_sha256_context sha;
     mbedtls_sha256_init(&sha);
     if (mbedtls_sha256_starts(&sha, 0) != 0) {
-        result = ESP_FAIL;
-        goto abort;
+        mbedtls_sha256_free(&sha);
+        return ESP_FAIL;
     }
-    if (!send_reply("UOTA READY\n")) {
-        result = ESP_ERR_TIMEOUT;
-        goto abort;
+    esp_ota_handle_t ota;
+    result = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &ota);
+    if (result != ESP_OK) {
+        mbedtls_sha256_free(&sha);
+        return result;
     }
 
     for (size_t received = 0; received < size;) {
         const size_t remaining = size - received;
         const size_t count = remaining < CHUNK_SIZE ? remaining : CHUNK_SIZE;
-        result = read_chunk(count);
-        if (result != ESP_OK) {
-            goto abort;
+        if (received != 0) {
+            result = read_chunk(count);
+            if (result != ESP_OK) {
+                goto abort;
+            }
         }
         if (mbedtls_sha256_update(&sha, chunk, count) != 0) {
             result = ESP_FAIL;
@@ -149,29 +200,21 @@ abort:
     return result;
 }
 
-static void send_recording(void)
+static void send_recording_pcm(const usb_ota_pcm_source_t *source)
 {
-    if (!pcm_source) {
-        send_error(ESP_ERR_NOT_SUPPORTED);
-        return;
-    }
-    const unsigned width = pcm_source->sample_bytes;
-    if (!pcm_source->sample_rate || width < 2 || width > AUDIO_MAX_SAMPLE_BYTES) {
-        send_error(ESP_ERR_NOT_SUPPORTED);
-        return;
-    }
-    const size_t total = AUDIO_SECONDS * pcm_source->sample_rate;
-    esp_err_t result = pcm_source->begin(total);
+    const unsigned width = source->sample_bytes;
+    const size_t total = AUDIO_SECONDS * source->sample_rate;
+    esp_err_t result = source->begin(total);
     if (result != ESP_OK) {
         send_error(result);
         return;
     }
 
     char reply[64];
-    snprintf(reply, sizeof(reply), "UOTA AUDIO %lu %u %u\n", (unsigned long)pcm_source->sample_rate,
+    snprintf(reply, sizeof(reply), "UOTA AUDIO %lu %u %u\n", (unsigned long)source->sample_rate,
              (unsigned)total, width);
     if (!send_reply(reply)) {
-        pcm_source->end();
+        source->end();
         return;
     }
 
@@ -179,19 +222,19 @@ static void send_recording(void)
     while (sent < total) {
         const size_t remaining = total - sent;
         const size_t capacity = remaining < AUDIO_BLOCK_SAMPLES ? remaining : AUDIO_BLOCK_SAMPLES;
-        const size_t count = pcm_source->read(audio_block, capacity, 1000);
+        const size_t count = source->read(audio_block, capacity, 1000);
         if (count == 0) {
             break;
         }
         const uint16_t header = count;
         if (count > capacity || !send_bytes(&header, sizeof(header)) || !send_bytes(audio_block, count * width)) {
-            pcm_source->end();
+            source->end();
             return;
         }
         sent += count;
     }
 
-    result = pcm_source->end();
+    result = source->end();
     const uint16_t terminator = 0;
     if (!send_bytes(&terminator, sizeof(terminator))) {
         return;
@@ -203,7 +246,52 @@ static void send_recording(void)
     }
 }
 
-static void handle_command(const char *command)
+static void send_recording(void)
+{
+    const usb_ota_pcm_source_t *source = pcm_source;
+    if (!source || !source->sample_rate || source->sample_bytes < 2 ||
+        source->sample_bytes > AUDIO_MAX_SAMPLE_BYTES || (!!source->reserve != !!source->release)) {
+        send_error(ESP_ERR_NOT_SUPPORTED);
+        return;
+    }
+    if (source->reserve && !source->reserve()) {
+        send_reply("UOTA ERROR MIC_BUSY\n");
+        return;
+    }
+    send_recording_pcm(source);
+    if (source->release) {
+        source->release();
+    }
+}
+
+static const char *startup_suffix(usb_ota_boot_status_t status)
+{
+    switch (status) {
+    case USB_OTA_BOOT_READY: return "";
+    case USB_OTA_BOOT_BSP_FAILED: return " RECOVERY_BSP";
+    case USB_OTA_BOOT_APP_FAILED: return " RECOVERY_APP";
+    case USB_OTA_BOOT_VERIFY_FAILED: return " RECOVERY_VERIFY";
+    }
+    return " RECOVERY_VERIFY";
+}
+
+static void send_layout(void)
+{
+    const esp_partition_t *ota0 = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                           ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    const esp_partition_t *ota1 = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+                                                           ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+    const esp_partition_t *audio = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                                            ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "audio");
+    char reply[96];
+    snprintf(reply, sizeof(reply), "UOTA LAYOUT 1 %lu %lu %lu %lu %lu %lu\n",
+             (unsigned long)(ota0 ? ota0->address : 0), (unsigned long)(ota0 ? ota0->size : 0),
+             (unsigned long)(ota1 ? ota1->address : 0), (unsigned long)(ota1 ? ota1->size : 0),
+             (unsigned long)(audio ? audio->address : 0), (unsigned long)(audio ? audio->size : 0));
+    send_reply(reply);
+}
+
+static void handle_command(const char *command, usb_ota_boot_status_t status)
 {
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
     if (target == NULL || target == esp_ota_get_running_partition()) {
@@ -214,14 +302,14 @@ static void handle_command(const char *command)
         const esp_app_desc_t *app = esp_app_get_description();
         const char hex[] = "0123456789abcdef";
         char sha[SHA256_HEX_SIZE];
-        char reply[120];
+        char reply[128];
         for (size_t i = 0; i < SHA256_SIZE; ++i) {
             sha[2 * i] = hex[app->app_elf_sha256[i] >> 4];
             sha[2 * i + 1] = hex[app->app_elf_sha256[i] & 0x0f];
         }
         sha[sizeof(sha) - 1] = '\0';
-        snprintf(reply, sizeof(reply), "UOTA INFO 1 %s %lu %s\n",
-                 esp_ota_get_running_partition()->label, (unsigned long)target->size, sha);
+        snprintf(reply, sizeof(reply), "UOTA INFO 1 %s %lu %s%s\n",
+                 esp_ota_get_running_partition()->label, (unsigned long)target->size, sha, startup_suffix(status));
         send_reply(reply);
         return;
     }
@@ -237,11 +325,20 @@ static void handle_command(const char *command)
         return;
     }
 
+    const usb_ota_update_guard_t *guard = status == USB_OTA_BOOT_READY ? update_guard : NULL;
+    if (guard && !guard->reserve()) {
+        send_reply("UOTA ERROR RECORDING\n");
+        return;
+    }
     const esp_err_t result = receive_image(target, size, expected_sha);
     if (result != ESP_OK) {
+        if (guard) {
+            guard->release();
+        }
         send_error(result);
         return;
     }
+    // Keep the reservation until reboot, including while the final reply is on its way.
     send_reply("UOTA DONE\n");
     usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(1000));
     esp_restart();
@@ -249,31 +346,38 @@ static void handle_command(const char *command)
 
 static void ota_task(void *arg)
 {
-    esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
-    }
+    const usb_ota_boot_status_t status = usb_ota_prepare_boot((usb_ota_boot_status_t)(uintptr_t)arg);
 
     char line[100];
     size_t used = 0;
     for (;;) {
-        char byte;
+        uint8_t byte;
         if (usb_serial_jtag_read_bytes(&byte, 1, portMAX_DELAY) != 1) {
             continue;
         }
         if (byte == '\n') {
-            if (used < sizeof(line)) {
-                line[used] = '\0';
-                if (strcmp(line, "UOTA RECORD") == 0) {
-                    send_recording();
-                } else if (strcmp(line, "UOTA INFO") == 0 || strncmp(line, "UOTA BEGIN ", 11) == 0) {
-                    handle_command(line);
-                }
-            }
+            const size_t length = used;
             used = 0;
-        } else if (used < sizeof(line)) {
-            line[used++] = byte;
+            if (length == 0 || length >= sizeof(line)) {
+                continue;
+            }
+            line[length] = '\0';
+            if (strcmp(line, "UOTA LAYOUT") == 0) {
+                send_layout();
+            } else if (strcmp(line, "UOTA RECORD") == 0) {
+                if (status == USB_OTA_BOOT_READY) {
+                    send_recording();
+                } else {
+                    send_error(ESP_ERR_NOT_SUPPORTED);
+                }
+            } else if (strcmp(line, "UOTA INFO") == 0 || strncmp(line, "UOTA BEGIN ", 11) == 0) {
+                handle_command(line, status);
+            }
+        } else if (used < sizeof(line) - 1 && byte >= ' ' && byte <= '~') {
+            line[used++] = (char)byte;
+        } else {
+            // A failed transfer can leave binary data before the next command.
+            used = sizeof(line);
         }
     }
 }
@@ -283,20 +387,38 @@ void usb_ota_set_pcm_source(const usb_ota_pcm_source_t *source)
     pcm_source = source;
 }
 
-esp_err_t usb_ota_start(void)
+void usb_ota_set_update_guard(const usb_ota_update_guard_t *guard)
+{
+    update_guard = guard && guard->reserve && guard->release ? guard : NULL;
+}
+
+esp_err_t usb_ota_start(usb_ota_boot_status_t status)
 {
     usb_serial_jtag_driver_config_t config = {
         .rx_buffer_size = 2 * CHUNK_SIZE,
         .tx_buffer_size = 4096,
     };
-    const esp_err_t result = usb_serial_jtag_driver_install(&config);
-    if (result != ESP_OK) {
-        return result;
+    esp_err_t result = ESP_ERR_NO_MEM;
+    for (unsigned attempt = 1; attempt <= START_ATTEMPTS; ++attempt) {
+        result = usb_serial_jtag_driver_install(&config);
+        if (result == ESP_OK) {
+            if (xTaskCreate(ota_task, "usb_ota", 4096, (void *)(uintptr_t)status, 5, NULL) == pdPASS) {
+                ESP_LOGI(TAG, "USB OTA ready");
+                return ESP_OK;
+            }
+            result = ESP_ERR_NO_MEM;
+            const esp_err_t cleanup = usb_serial_jtag_driver_uninstall();
+            if (cleanup != ESP_OK) {
+                ESP_LOGE(TAG, "USB OTA driver cleanup failed: %s", esp_err_to_name(cleanup));
+                break;
+            }
+        }
+        if (result != ESP_ERR_NO_MEM || attempt == START_ATTEMPTS) {
+            break;
+        }
+        ESP_LOGW(TAG, "USB OTA startup allocation failed (attempt %u); retrying", attempt);
+        vTaskDelay(pdMS_TO_TICKS(START_RETRY_MS));
     }
-    if (xTaskCreate(ota_task, "usb_ota", 4096, NULL, 5, NULL) != pdPASS) {
-        usb_serial_jtag_driver_uninstall();
-        return ESP_ERR_NO_MEM;
-    }
-    ESP_LOGI(TAG, "USB OTA ready");
-    return ESP_OK;
+    usb_ota_try_failed_service_rollback();
+    return result;
 }

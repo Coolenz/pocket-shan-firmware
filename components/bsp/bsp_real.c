@@ -1,31 +1,177 @@
 #include "bsp.h"
 #include "bsp_audio.h"
+#include "bsp_fsr.h"
+#include "bsp_light.h"
+#include "bsp_power.h"
+#include "bsp_sdp31.h"
 #include "bsp_sim.h"
 
 #include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
 #include "esp_check.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "toy_battery.h"
 #include "toy_gpio_input.h"
 #include "toy_i2s_mic.h"
+#include "toy_vibration.h"
 
 enum {
     MIC_SD = 4, MIC_SCK = 5, MIC_WS = 6,
     AIRFLOW_DO = 9, BUTTON_POWER = 12, BUTTON_OUT = 13,
+    BATTERY_SAMPLE_PERIOD_MS = 1000,
+#ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
+    MIC_AIRFLOW_MAX_AGE_MS = 80,
+#endif
 };
 
 static const char *TAG = "bsp";
 static toy_gpio_input_t button, airflow;
+static toy_ws2812_t ring;
+static toy_vibration_t vibration;
+static toy_fsr_t fsr;
+static bsp_fsr_state_t fsr_state;
+static toy_battery_t battery;
+static uint8_t battery_percent = BSP_BATTERY_UNAVAILABLE;
+static uint32_t battery_sample_at;
+static bool battery_ready, battery_sampled;
+static bsp_peripherals_t peripherals = {.battery_mv = BSP_BATTERY_MV_UNAVAILABLE};
+static bsp_outputs_t applied_light;
+static bool led_write_failed, motor_write_failed;
 static bool mic_ready;
 static uint16_t button_presses, airflow_edges;
+#ifdef CONFIG_TOY_BSP_DISABLE_AIRFLOW_DO
+static const bool digital_airflow = false;
+#else
+static const bool digital_airflow = true;
+#endif
+
+#if defined(CONFIG_TOY_BSP_LED_LAYOUT_RING)
+static const bsp_light_layout_t led_layout = BSP_LIGHT_RING;
+static const unsigned led_ring_origin = CONFIG_TOY_BSP_LED_RING_ORIGIN;
+#elif defined(CONFIG_TOY_BSP_LED_LAYOUT_GRID)
+static const bsp_light_layout_t led_layout = BSP_LIGHT_GRID;
+static const unsigned led_ring_origin = 0;
+#else
+static const bsp_light_layout_t led_layout = BSP_LIGHT_UNIFORM;
+static const unsigned led_ring_origin = 0;
+#endif
+
+static bool optional_gpio_available(int pin)
+{
+    // The wired inputs, microphone, native USB, and UART0 logs already use these pins.
+    switch (pin) {
+    case MIC_SD: case MIC_SCK: case MIC_WS: case AIRFLOW_DO: case BUTTON_POWER: case BUTTON_OUT:
+    case 19: case 20: case 43: case 44:
+        return false;
+    default: break;
+    }
+    const bool sdp31_wired = CONFIG_TOY_BSP_SDP31_SDA >= 0 && CONFIG_TOY_BSP_SDP31_SCL >= 0;
+    const int pins[] = {CONFIG_TOY_BSP_LED_GPIO, CONFIG_TOY_BSP_VIBRATION_GPIO, CONFIG_TOY_BSP_FSR_GPIO,
+                        CONFIG_TOY_BSP_BATTERY_GPIO,
+                        sdp31_wired ? CONFIG_TOY_BSP_SDP31_SDA : -1, sdp31_wired ? CONFIG_TOY_BSP_SDP31_SCL : -1};
+    unsigned uses = 0;
+    for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); ++i) {
+        uses += pin == pins[i];
+    }
+    return uses == 1;
+}
+
+static void init_analog_peripherals(void)
+{
+    const int fsr_gpio = CONFIG_TOY_BSP_FSR_GPIO;
+    const int battery_gpio = CONFIG_TOY_BSP_BATTERY_GPIO;
+    peripherals.battery_configured = battery_gpio >= 0;
+    const bool fsr_pin_valid = fsr_gpio >= 1 && optional_gpio_available(fsr_gpio);
+    const bool battery_pin_valid = battery_gpio >= 1 && optional_gpio_available(battery_gpio);
+    adc_oneshot_unit_handle_t adc1 = NULL;
+    esp_err_t adc_result = ESP_ERR_INVALID_ARG;
+    if (fsr_pin_valid || battery_pin_valid) {
+        const adc_oneshot_unit_init_cfg_t config = {.unit_id = ADC_UNIT_1, .ulp_mode = ADC_ULP_MODE_DISABLE};
+        adc_result = adc_oneshot_new_unit(&config, &adc1);
+    }
+    if (fsr_gpio >= 0) {
+        esp_err_t result = fsr_pin_valid ? adc_result : ESP_ERR_INVALID_ARG;
+        if (result == ESP_OK) {
+            result = toy_fsr_init(&fsr, adc1, fsr_gpio, CONFIG_TOY_BSP_FSR_RELEASED_RAW,
+                                  CONFIG_TOY_BSP_FSR_PRESSED_RAW);
+        }
+        peripherals.fsr_ready = result == ESP_OK;
+        if (!peripherals.fsr_ready) {
+            ESP_LOGW(TAG, "FSR GPIO%d unavailable: %s", fsr_gpio, esp_err_to_name(result));
+        }
+    }
+    if (peripherals.battery_configured) {
+        esp_err_t result = battery_pin_valid ? adc_result : ESP_ERR_INVALID_ARG;
+        if (result == ESP_OK) {
+            result = toy_battery_init(&battery, adc1, battery_gpio, CONFIG_TOY_BSP_BATTERY_DIVIDER_NUM,
+                                      CONFIG_TOY_BSP_BATTERY_DIVIDER_DEN, CONFIG_TOY_BSP_BATTERY_EMPTY_MV,
+                                      CONFIG_TOY_BSP_BATTERY_FULL_MV);
+        }
+        battery_ready = result == ESP_OK;
+        if (!battery_ready) {
+            ESP_LOGW(TAG, "Battery ADC GPIO%d unavailable: %s", battery_gpio, esp_err_to_name(result));
+        }
+    }
+    // The live drivers use this BSP-owned unit for the lifetime of the board.
+    if (adc_result == ESP_OK && !peripherals.fsr_ready && !battery_ready) {
+        adc_oneshot_del_unit(adc1);
+    }
+}
+
+static void init_optional_peripherals(void)
+{
+    const int ring_gpio = CONFIG_TOY_BSP_LED_GPIO;
+    const int motor_gpio = CONFIG_TOY_BSP_VIBRATION_GPIO;
+#ifdef CONFIG_TOY_BSP_VIBRATION_ACTIVE_HIGH
+    const bool motor_active_high = true;
+#else
+    const bool motor_active_high = false;
+#endif
+    if (ring_gpio >= 0) {
+        const esp_err_t result = optional_gpio_available(ring_gpio) ?
+            toy_ws2812_init(&ring, ring_gpio, CONFIG_TOY_BSP_LED_COUNT) : ESP_ERR_INVALID_ARG;
+        peripherals.led_ready = result == ESP_OK;
+        if (!peripherals.led_ready) {
+            ESP_LOGW(TAG, "LED ring GPIO%d unavailable: %s", ring_gpio, esp_err_to_name(result));
+        }
+    }
+    if (motor_gpio >= 0) {
+        const esp_err_t result = optional_gpio_available(motor_gpio) ?
+            toy_vibration_init(&vibration, motor_gpio, motor_active_high) : ESP_ERR_INVALID_ARG;
+        peripherals.motor_ready = result == ESP_OK;
+        if (!peripherals.motor_ready) {
+            ESP_LOGW(TAG, "Vibration GPIO%d unavailable: %s", motor_gpio, esp_err_to_name(result));
+        }
+    }
+    const int pressure_sda = CONFIG_TOY_BSP_SDP31_SDA;
+    const int pressure_scl = CONFIG_TOY_BSP_SDP31_SCL;
+#ifdef CONFIG_TOY_BSP_SDP31_INVERT
+    const bool invert_pressure = true;
+#else
+    const bool invert_pressure = false;
+#endif
+    peripherals.sdp31_configured = pressure_sda >= 0 || pressure_scl >= 0;
+    if (peripherals.sdp31_configured) {
+        const bool valid = pressure_sda >= 0 && pressure_scl >= 0 &&
+                           optional_gpio_available(pressure_sda) && optional_gpio_available(pressure_scl);
+        const esp_err_t result = valid ? bsp_sdp31_init(pressure_sda, pressure_scl, CONFIG_TOY_BSP_SDP31_ADDRESS,
+                                                       invert_pressure) : ESP_ERR_INVALID_ARG;
+        if (result != ESP_OK) {
+            ESP_LOGW(TAG, "SDP31 SDA%d/SCL%d unavailable: %s", pressure_sda, pressure_scl, esp_err_to_name(result));
+        }
+    }
+}
 
 esp_err_t bsp_init(void)
 {
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
     ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35), TAG, "Button input init failed");
-    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20), TAG, "Airflow input init failed");
+    if (digital_airflow) {
+        ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20), TAG, "Airflow input init failed");
+    }
 
     ESP_RETURN_ON_ERROR(gpio_set_level(BUTTON_POWER, 1), TAG, "Button power latch failed");
     ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_0), TAG, "Button power drive failed");
@@ -35,43 +181,125 @@ esp_err_t bsp_init(void)
     vTaskDelay(pdMS_TO_TICKS(700));
     const uint32_t now = esp_timer_get_time() / 1000;
     toy_gpio_input_capture_idle(&button, now);
-    toy_gpio_input_capture_idle(&airflow, now);
+    if (digital_airflow) {
+        toy_gpio_input_capture_idle(&airflow, now);
+    }
 
     const esp_err_t result = toy_i2s_mic_init(MIC_SD, MIC_WS, MIC_SCK, BSP_MIC_SAMPLE_RATE);
     mic_ready = result == ESP_OK;
     if (!mic_ready) {
         ESP_LOGW(TAG, "I2S microphone unavailable: %s", esp_err_to_name(result));
     }
+#ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
+    if (mic_ready) {
+        toy_i2s_mic_enable_airflow_metrics();
+    }
+#endif
+    init_optional_peripherals();
+    init_analog_peripherals();
+    bsp_power_init();
     return ESP_OK;
+}
+
+void bsp_set_standby(bool standby)
+{
+    if (!standby) {
+        bsp_power_set_standby(false);
+    }
+    toy_i2s_mic_set_standby(standby);
+    bsp_sdp31_set_standby(standby);
+    if (standby) {
+        bsp_power_set_standby(true);
+    }
+}
+bool bsp_mic_in_standby(void) { return toy_i2s_mic_in_standby(); }
+
+static void sample_battery(uint32_t now_ms)
+{
+    if (!battery_ready || (battery_sampled && now_ms - battery_sample_at < BATTERY_SAMPLE_PERIOD_MS)) {
+        return;
+    }
+    battery_sampled = true;
+    battery_sample_at = now_ms;
+    if (toy_battery_read(&battery, &peripherals.battery_mv, &battery_percent) != ESP_OK) {
+        battery_percent = BSP_BATTERY_UNAVAILABLE;
+        peripherals.battery_mv = BSP_BATTERY_MV_UNAVAILABLE;
+    }
 }
 
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms)
 {
     const bool pressed = toy_gpio_input_sample(&button, now_ms) && button.stable != button.idle;
     button_presses += pressed;
-    airflow_edges += toy_gpio_input_sample(&airflow, now_ms);
-    toy_i2s_mic_poll();
-    return (bsp_inputs_t){ .nose_pressed = pressed, .battery = BSP_BATTERY_UNAVAILABLE,
-                          .airflow_active = airflow.stable != airflow.idle };
+    if (digital_airflow) {
+        airflow_edges += toy_gpio_input_sample(&airflow, now_ms);
+    }
+    const uint8_t squeeze = bsp_fsr_sample(&fsr_state, &fsr, &peripherals, now_ms);
+    sample_battery(now_ms);
+    int16_t pressure_pa = 0;
+    uint32_t pressure_sample_ms = 0;
+    const bool pressure_available = bsp_sdp31_read(&pressure_pa, &pressure_sample_ms);
+    bsp_inputs_t input = {
+        .nose_pressed = pressed, .nose_down = button.stable != button.idle,
+        .battery = battery_percent, .squeeze = squeeze,
+        .pressure_pa = pressure_pa, .pressure_sample_ms = pressure_sample_ms, .pressure_available = pressure_available,
+        .airflow_active = digital_airflow && airflow.stable != airflow.idle, .airflow_unavailable = !digital_airflow,
+    };
+#ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
+    const toy_i2s_mic_airflow_metrics_t metrics = toy_i2s_mic_airflow_metrics();
+    input.mic_airflow_enabled = true;
+    input.mic_airflow_available = metrics.available &&
+        (uint32_t)(esp_timer_get_time() / 1000) - metrics.sample_ms <= MIC_AIRFLOW_MAX_AGE_MS;
+    input.mic_airflow_sequence = metrics.sequence;
+    input.mic_airflow_epoch = metrics.epoch;
+    input.mic_airflow_sample_ms = metrics.sample_ms;
+    input.mic_airflow_low = metrics.low;
+    input.mic_airflow_total = metrics.total;
+#endif
+    return input;
 }
 
 bsp_diagnostics_t bsp_read_diagnostics(void)
 {
     const toy_i2s_mic_stats_t mic = toy_i2s_mic_stats();
     return (bsp_diagnostics_t){
-        .mic_ready = mic_ready, .button_ready = true, .airflow_ready = true,
-        .airflow_raw = airflow.raw, .airflow_active = airflow.stable != airflow.idle,
+        .mic_ready = mic_ready, .button_ready = true, .airflow_ready = digital_airflow,
+        .airflow_raw = digital_airflow && airflow.raw, .airflow_active = digital_airflow && airflow.stable != airflow.idle,
         .button_raw = button.raw, .button_down = button.stable != button.idle,
         .mic_samples = mic.samples, .mic_nonzero = mic.nonzero, .mic_peak = mic.peak,
+        .mic_dma_overruns = mic.dma_overruns, .mic_fifo_overruns = mic.fifo_overruns,
+        .mic_read_errors = mic.read_errors, .mic_capture_fault = (uint8_t)mic.capture_fault,
         .button_presses = button_presses, .airflow_edges = airflow_edges,
     };
 }
 
 void bsp_write_outputs(const bsp_outputs_t *output)
 {
-    // This wiring profile has no light, motor or other output modules.
-    (void)output;
+    if (peripherals.motor_ready && output->motor != peripherals.motor_active) {
+        const esp_err_t result = toy_vibration_set(&vibration, output->motor);
+        if (result == ESP_OK) {
+            peripherals.motor_active = output->motor;
+        } else if (!motor_write_failed) {
+            ESP_LOGW(TAG, "Vibration output failed: %s", esp_err_to_name(result));
+        }
+        motor_write_failed = result != ESP_OK;
+    }
+    if (peripherals.led_ready && (output->red != applied_light.red || output->green != applied_light.green ||
+                                  output->blue != applied_light.blue || output->brightness != applied_light.brightness ||
+                                  (led_layout != BSP_LIGHT_UNIFORM && output->halo != applied_light.halo))) {
+        toy_ws2812_pixel_t pixels[TOY_WS2812_MAX_LEDS];
+        bsp_light_render(output, led_layout, led_ring_origin, ring.count, pixels);
+        const esp_err_t result = toy_ws2812_set_pixels(&ring, pixels, ring.count);
+        if (result == ESP_OK) {
+            applied_light = *output;
+        } else if (!led_write_failed) {
+            ESP_LOGW(TAG, "LED ring output failed: %s", esp_err_to_name(result));
+        }
+        led_write_failed = result != ESP_OK;
+    }
 }
+
+bsp_peripherals_t bsp_read_peripherals(void) { return peripherals; }
 
 esp_err_t bsp_mic_record_begin(size_t count) { return toy_i2s_mic_record_begin(count); }
 size_t bsp_mic_record_read(uint8_t *pcm, size_t capacity, uint32_t timeout_ms)

@@ -1,0 +1,438 @@
+"""Drive a guide from a BLE connection and verify its reported timing."""
+
+import asyncio
+from dataclasses import dataclass
+import sys
+from time import monotonic
+
+
+UUID_STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
+GATT_TIMEOUT = 8
+START_TIMEOUT = 3
+TIMING_TOLERANCE = 0.85
+MIC_STANDBY_FLAG = 0x80
+IDLE_ACTIVITY_FLAGS = 0x3A
+EXPECTED_STANDBY_SECONDS = 10
+STANDBY_WAIT_SECONDS = 13
+ACTIVE_OBSERVATION_SECONDS = 11
+IDLE, CALIBRATE, INHALE, HOLD, EXHALE, REST = 0, 1, 2, 3, 4, 6
+DIM_LEVEL, FULL_LEVEL = 20, 100
+PHASE_NAMES = {IDLE: "待机", CALIBRATE: "校准", INHALE: "吸气", HOLD: "屏息",
+               EXHALE: "呼气", 5: "旧版训练完成", REST: "呼气后停顿"}
+PRESETS = {
+    "default": (0, "默认 4–2–6", ((INHALE, 4), (HOLD, 2), (EXHALE, 6))),
+    "rectangle": (1, "矩形 4–6", ((INHALE, 4), (EXHALE, 6))),
+    "box": (2, "箱式 4–4–4–4", ((INHALE, 4), (HOLD, 4), (EXHALE, 4), (REST, 4))),
+}
+GUIDE_TEST_PRESETS = (*PRESETS, "all")
+
+
+class GuideCheckError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class State:
+    at: float
+    phase: int
+    count: int
+    remaining_ms: int
+    flags: int
+    brightness: int
+
+    @property
+    def motor(self):
+        return bool(self.flags & 1)
+
+    @property
+    def recording(self):
+        return bool(self.flags & 0x20)
+
+
+def read_state(at, data):
+    if len(data) != 17 or data[0] != 1:
+        raise GuideCheckError("设备状态包版本或长度无效")
+    if data[5] > FULL_LEVEL:
+        raise GuideCheckError("设备回传的亮度超过 100%")
+    return State(at, data[1], data[3], int.from_bytes(data[15:17], "little"), data[10], data[5])
+
+
+async def gatt(awaitable, label):
+    try:
+        return await asyncio.wait_for(awaitable, GATT_TIMEOUT)
+    except TimeoutError as error:
+        raise GuideCheckError(f"{label}超时") from error
+
+
+class GuideLink:
+    def __init__(self, client, service):
+        self.client = client
+        self.state = service.get_characteristic(f"{UUID_STEM}0002")
+        self.command = service.get_characteristic(f"{UUID_STEM}0001")
+        self.preset = service.get_characteristic(f"{UUID_STEM}000e")
+        if self.state is None or self.command is None:
+            raise GuideCheckError("设备缺少引导验收所需的 0001 或 0002 特征")
+        self.loop = asyncio.get_running_loop()
+        self.queue = asyncio.Queue()
+
+    def capture(self, _characteristic, data):
+        self.loop.call_soon_threadsafe(self.queue.put_nowait, (monotonic(), bytes(data)))
+
+    async def read_state(self):
+        data = await gatt(self.client.read_gatt_char(self.state, use_cached=False), "读取设备状态")
+        return read_state(monotonic(), data)
+
+    async def read_preset(self):
+        data = await gatt(self.client.read_gatt_char(self.preset, use_cached=False), "读取引导节拍")
+        if len(data) != 3 or data[0] != 1 or (data[2] != 255 and (data[2] > 7 or not data[1] & (1 << data[2]))):
+            raise GuideCheckError("引导节拍状态无效")
+        return data[1], data[2]
+
+    async def send(self, command):
+        await gatt(self.client.write_gatt_char(self.command, command, response=True), "写入引导命令")
+
+    async def next_state(self, deadline, label, since=0):
+        while True:
+            remaining = deadline - self.loop.time()
+            if remaining <= 0:
+                raise GuideCheckError(f"等待{label}通知超时")
+            try:
+                at, data = await asyncio.wait_for(self.queue.get(), remaining)
+            except TimeoutError as error:
+                raise GuideCheckError(f"等待{label}通知超时") from error
+            if at >= since:
+                return read_state(at, data)
+
+    async def ensure_idle(self, required_presets):
+        state = await self.read_state()
+        # Check both the read and any notifications delivered during the preflight.
+        if self.preset is None:
+            if required_presets != 1:
+                raise GuideCheckError("当前固件只支持默认 4–2–6，请升级后再验收其他节拍")
+        else:
+            mask, active = await self.read_preset()
+            if mask & required_presets != required_presets:
+                raise GuideCheckError("设备未报告支持所选节拍")
+            if active != 255:
+                raise GuideCheckError("设备正在进行一轮引导")
+
+        await asyncio.sleep(0)
+        states = (state, *self.pending_states())
+        for sample in states:
+            if sample.phase != IDLE or sample.recording or sample.flags & 0x08:
+                raise GuideCheckError("设备应处于待机且没有录音或提醒，验收才会开始")
+        return max(states, key=lambda sample: sample.at)
+
+    def pending_states(self):
+        while not self.queue.empty():
+            yield read_state(*self.queue.get_nowait())
+
+    async def active_preset(self, preset_id):
+        if self.preset is None:
+            return preset_id == 0
+        _, active = await self.read_preset()
+        return active == preset_id
+
+    async def start_state(self, since):
+        deadline = self.loop.time() + START_TIMEOUT
+        while True:
+            state = await self.next_state(deadline, "校准", since)
+            if state.phase != IDLE or state.recording:
+                return state
+
+    async def stop_state(self, since):
+        deadline = self.loop.time() + START_TIMEOUT
+        while True:
+            state = await self.next_state(deadline, "停止后的待机", since)
+            if state.phase == IDLE:
+                return state
+
+
+def check_state(state, phase, count, duration=None):
+    label = PHASE_NAMES[phase]
+    if state.phase != phase:
+        actual = PHASE_NAMES.get(state.phase, str(state.phase))
+        raise GuideCheckError(f"阶段顺序异常，预期{label}，实际{actual}")
+    if state.recording:
+        raise GuideCheckError(f"{label}时设备开始了录音")
+    if state.count != count:
+        raise GuideCheckError(f"{label}回传状态异常，预期第 {count} 口，实际第 {state.count} 口")
+    if duration is not None and state.remaining_ms > duration * 1000:
+        raise GuideCheckError(f"{label}回传的剩余时长超出设定时长")
+
+
+def check_brightness(state, duration=None, held_level=None):
+    expected = held_level
+    if state.phase in (INHALE, EXHALE) and duration is not None:
+        # Firmware computes both fields from the same device tick and rounds down to an integer percentage.
+        total_ms = duration * 1000
+        remaining_ms = state.remaining_ms
+        start_level, end_level = (DIM_LEVEL, FULL_LEVEL) if state.phase == INHALE else (FULL_LEVEL, DIM_LEVEL)
+        expected = (start_level * remaining_ms + end_level * (total_ms - remaining_ms)) // total_ms
+    elif state.phase == HOLD:
+        expected = FULL_LEVEL
+    elif state.phase == REST:
+        expected = DIM_LEVEL
+    if expected is not None and state.brightness != expected:
+        raise GuideCheckError(f"{PHASE_NAMES[state.phase]}亮度指令为 {state.brightness}%，预期 {expected}%")
+
+
+async def verify_phase(link, first, phase, duration, count, expected_pulses, held_level=None):
+    check_state(first, phase, count, duration)
+    label = PHASE_NAMES[phase]
+    total_ms = duration * 1000
+    if first.remaining_ms < total_ms - TIMING_TOLERANCE * 1000:
+        raise GuideCheckError(f"缺少{label}开始时的通知")
+    deadline = link.loop.time() + duration + TIMING_TOLERANCE
+    state = first
+    motor = False
+    remaining_ms = first.remaining_ms
+    pulses = 0
+    middle_sample = late_sample = False
+    while True:
+        check_state(state, phase, count, duration)
+        check_brightness(state, duration, held_level)
+        if state.remaining_ms > remaining_ms:
+            raise GuideCheckError(f"{label}回传的剩余时长增加，引导可能已经重启")
+        remaining_ms = state.remaining_ms
+        # Require evidence from the middle half and, for ramps, the final quarter of the actual phase.
+        middle_sample |= total_ms <= 4 * remaining_ms <= 3 * total_ms
+        late_sample |= 4 * remaining_ms < total_ms
+        pulses += state.motor and not motor
+        motor = state.motor
+        state = await link.next_state(deadline, f"{label}结束")
+        if state.phase != phase:
+            break
+    measured = state.at - first.at
+    if abs(measured - duration) > TIMING_TOLERANCE:
+        raise GuideCheckError(f"{label}通知间隔 {measured:.2f} 秒，预期 {duration:g} 秒")
+    if pulses != expected_pulses or motor:
+        raise GuideCheckError(f"{label}阶段应收到 {expected_pulses} 个完整马达脉冲，收到 {pulses} 个开启沿")
+    if not middle_sample:
+        raise GuideCheckError(f"{label}缺少中段亮度采样")
+    if phase in (INHALE, EXHALE) and not late_sample:
+        raise GuideCheckError(f"{label}缺少末段亮度采样")
+    return state, abs(measured - duration)
+
+
+async def verify_pulses(link, state, phase, count, expected, *, duration=None, held_level=None):
+    deadline = link.loop.time() + START_TIMEOUT
+    motor = state.motor
+    pulses = int(motor)
+    check_state(state, phase, count, duration)
+    check_brightness(state, duration, held_level)
+    while pulses < expected or motor:
+        state = await link.next_state(deadline, f"{PHASE_NAMES[phase]}马达脉冲")
+        check_state(state, phase, count, duration)
+        check_brightness(state, duration, held_level)
+        pulses += state.motor and not motor
+        motor = state.motor
+    for state in link.pending_states():
+        check_state(state, phase, count, duration)
+        check_brightness(state, duration, held_level)
+        if state.motor:
+            raise GuideCheckError(f"{PHASE_NAMES[phase]}收到多余的马达脉冲")
+
+
+def matches_start_time(state, issued, pattern):
+    elapsed = state.at - issued
+    cycle_duration = sum(duration for _, duration in pattern)
+    offset = 0
+    for phase, duration in ((CALIBRATE, 2), *pattern):
+        if phase == state.phase:
+            cycles = state.count - (phase == REST)
+            if cycles < 0 or (phase == CALIBRATE and cycles) or state.remaining_ms > duration * 1000:
+                return False
+            expected = offset + cycles * cycle_duration + duration - state.remaining_ms / 1000
+            return abs(elapsed - expected) <= TIMING_TOLERANCE
+        offset += duration
+    return False
+
+
+async def stop_if_owned(link, preset_id, issued, pattern, started, minimum_count):
+    try:
+        state = await link.read_state()
+        if state.phase == IDLE:
+            return
+        continuous_run = started and state.phase != CALIBRATE and state.count >= minimum_count
+        if (not state.recording and await link.active_preset(preset_id)
+                and (continuous_run or matches_start_time(state, issued, pattern))):
+            await link.send(bytes((1, 3)))
+            return
+        print("无法确认当前引导由验收启动，未发送停止命令。", file=sys.stderr, flush=True)
+    except Exception as error:
+        print(f"未能发送验收引导的停止命令。{error}", file=sys.stderr, flush=True)
+
+
+async def verify_one(link, preset_id, name, pattern, cycles, required_presets):
+    idle = await link.ensure_idle(required_presets)
+    started = False
+    stop_sent = False
+    minimum_count = 0
+    issued = monotonic()
+    try:
+        await link.send(bytes((1, 16, preset_id)) if preset_id else bytes((1, 2)))
+        state = await link.start_state(issued)
+        started = state.phase == CALIBRATE and not state.recording and matches_start_time(state, issued, pattern)
+        # A feed animation can change between the preflight read and the start command.
+        calibration_level = state.brightness if idle.flags & 0x10 else idle.brightness
+        state, max_error = await verify_phase(link, state, CALIBRATE, 2, 0, 0, calibration_level)
+        if not await link.active_preset(preset_id):
+            raise GuideCheckError("设备没有回传选定的引导节拍")
+        continuous_transition = pattern[-1][0] == EXHALE
+        for cycle in range(cycles):
+            for phase, duration in pattern:
+                count = cycle + (phase == REST)
+                pulses = 2 if phase == INHALE and cycle and continuous_transition else 1
+                state, error = await verify_phase(link, state, phase, duration, count, pulses)
+                minimum_count = count
+                max_error = max(max_error, error)
+
+        await verify_pulses(link, state, INHALE, cycles, 2 if continuous_transition else 1, duration=pattern[0][1])
+        stop_issued = monotonic()
+        await link.send(bytes((1, 3)))
+        stop_sent = True
+        state = await link.stop_state(stop_issued)
+        await verify_pulses(link, state, IDLE, cycles, 2, held_level=DIM_LEVEL)
+        print(f"引导验收  {name}，{cycles} 口，阶段通知最大时间偏差 {max_error:.2f} 秒，已收到阶段和停止的马达指令。",
+              flush=True)
+        print("阶段亮度与停止后的待机亮度指令符合预期。灯环实际出光需观察。", flush=True)
+    finally:
+        if not stop_sent and link.client.is_connected:
+            await stop_if_owned(link, preset_id, issued, pattern, started, minimum_count)
+
+
+async def verify_guide(client, service, preset_name, cycles):
+    if preset_name not in GUIDE_TEST_PRESETS or type(cycles) is not int or not 1 <= cycles <= 10:
+        raise GuideCheckError("请选择有效的节拍和 1–10 口验收次数")
+    link = GuideLink(client, service)
+    await gatt(client.start_notify(link.state, link.capture), "订阅引导状态")
+    check_failed = False
+    try:
+        presets = PRESETS.values() if preset_name == "all" else (PRESETS[preset_name],)
+        required_presets = sum(1 << preset for preset, _, _ in presets)
+        for preset, name, pattern in presets:
+            await verify_one(link, preset, name, pattern, cycles, required_presets)
+    except BaseException:
+        check_failed = True
+        raise
+    finally:
+        if client.is_connected:
+            try:
+                await gatt(client.stop_notify(link.state), "取消订阅引导状态")
+            except Exception as error:
+                if not check_failed:
+                    raise
+                print(f"未能取消订阅引导状态。{error}", file=sys.stderr, flush=True)
+
+
+def check_quiet_idle(state):
+    if state.phase != IDLE or state.flags & IDLE_ACTIVITY_FLAGS:
+        raise GuideCheckError("设备处于呼吸、录音或其他交互中，请结束操作后再验收待机。")
+
+
+async def wait_for_standby(link, state, *, stopped=False):
+    started = state.at
+    deadline = link.loop.time() + STANDBY_WAIT_SECONDS
+    while True:
+        check_quiet_idle(state)
+        if state.flags & MIC_STANDBY_FLAG:
+            elapsed = state.at - started
+            if stopped and elapsed < EXPECTED_STANDBY_SECONDS - TIMING_TOLERANCE:
+                raise GuideCheckError(f"停止引导后 {elapsed:.2f} 秒就进入待机，早于预期的 10 秒。")
+            if elapsed > STANDBY_WAIT_SECONDS:
+                raise GuideCheckError(f"等待麦克风待机超时，耗时 {elapsed:.2f} 秒。")
+            return state
+        state = await link.next_state(deadline, "麦克风待机")
+
+
+async def microphone_samples(link, characteristic):
+    raw = await gatt(link.client.read_gatt_char(characteristic, use_cached=False), "读取麦克风采样计数")
+    if len(raw) != 16 or raw[0] != 1 or not raw[1] & 1:
+        raise GuideCheckError("麦克风诊断尚未就绪，或 0004 数据格式无效。")
+    return int.from_bytes(raw[2:6], "little")
+
+
+async def wait_for_sleep_sample(link, after):
+    deadline = link.loop.time() + 5
+    while True:
+        state = await link.next_state(deadline, "稳定待机采样")
+        check_quiet_idle(state)
+        if not state.flags & MIC_STANDBY_FLAG:
+            raise GuideCheckError("麦克风在待机采样期间自行唤醒。")
+        if state.at >= after:
+            return
+
+
+async def check_sleep_samples(link, characteristic, state):
+    # Allow the cache to settle, then wait two seconds from the completion of the first read.
+    await wait_for_sleep_sample(link, state.at + 0.5)
+    initial = await microphone_samples(link, characteristic)
+    await wait_for_sleep_sample(link, monotonic() + 2.0)
+    if await microphone_samples(link, characteristic) != initial:
+        raise GuideCheckError("麦克风回传待机，但采样计数仍在递增。")
+
+
+async def verify_standby(client, service, *, report):
+    link = GuideLink(client, service)
+    diagnostic = service.get_characteristic(f"{UUID_STEM}0004")
+    if diagnostic is None:
+        raise GuideCheckError("固件缺少 0004 麦克风诊断特征。")
+    await gatt(client.start_notify(link.state, link.capture), "订阅待机状态")
+    issued = None
+    started = stopped = False
+    minimum_count = 0
+    pattern = PRESETS["default"][2]
+    try:
+        initial = await link.ensure_idle(1)
+        check_quiet_idle(initial)
+        report("保持玩具空闲，等待麦克风进入待机。")
+        await wait_for_standby(link, initial)
+        before = await microphone_samples(link, diagnostic)
+
+        issued = monotonic()
+        await link.send(bytes((1, 2)))
+        state = await link.start_state(issued)
+        started = state.phase == CALIBRATE and not state.recording and matches_start_time(state, issued, pattern)
+        if not started or not await link.active_preset(0):
+            raise GuideCheckError("未确认本次命令启动了默认呼吸引导。")
+        wake_deadline = link.loop.time() + START_TIMEOUT
+        while state.flags & MIC_STANDBY_FLAG:
+            if state.phase == IDLE or state.recording:
+                raise GuideCheckError("设备未保持本次呼吸引导。")
+            state = await link.next_state(wake_deadline, "引导唤醒麦克风")
+
+        report("已从待机唤醒，观察引导是否持续超过 10 秒。")
+        active_deadline = link.loop.time() + ACTIVE_OBSERVATION_SECONDS + START_TIMEOUT
+        active_samples = None
+        while True:
+            if state.phase == IDLE or state.recording or not matches_start_time(state, issued, pattern):
+                raise GuideCheckError("设备未保持本次呼吸引导。")
+            if state.flags & MIC_STANDBY_FLAG:
+                raise GuideCheckError("呼吸引导仍在运行时，麦克风提前进入待机。")
+            minimum_count = state.count
+            if state.at >= issued + ACTIVE_OBSERVATION_SECONDS:
+                break
+            if active_samples is None and state.at >= issued + ACTIVE_OBSERVATION_SECONDS - 3:
+                active_samples = await microphone_samples(link, diagnostic)
+            state = await link.next_state(active_deadline, "持续呼吸引导")
+        final_samples = await microphone_samples(link, diagnostic)
+        if final_samples == before or active_samples is None or final_samples == active_samples:
+            raise GuideCheckError("引导末段没有观察到麦克风采样继续增加。")
+
+        stop_at = monotonic()
+        await link.send(bytes((1, 3)))
+        idle = await link.stop_state(stop_at)
+        stopped = True
+        report("已停止引导，核对约 10 秒后的待机和采样暂停。")
+        asleep = await wait_for_standby(link, idle, stopped=True)
+        await check_sleep_samples(link, diagnostic, asleep)
+        report(f"待机验收通过。停止后 {asleep.at - idle.at:.2f} 秒进入麦克风待机，采样计数保持稳定。")
+    finally:
+        if issued is not None and not stopped and client.is_connected:
+            await stop_if_owned(link, 0, issued, pattern, started, minimum_count)
+        if client.is_connected:
+            try:
+                await gatt(client.stop_notify(link.state), "取消订阅待机状态")
+            except Exception as error:
+                print(f"未能取消订阅待机状态。{error}", file=sys.stderr, flush=True)

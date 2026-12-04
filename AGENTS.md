@@ -4,7 +4,7 @@
 
 ## 分层与依赖
 
-- `main/` 负责组装和启动。依次初始化 BSP、启动应用并完成启动自检，再启动 USB OTA 服务。
+- `main/` 负责组装和启动。依次初始化 BSP、启动应用并完成首次采样及回传，再带着启动检查结果启动 USB OTA。检查失败时由 USB OTA 处理回滚或有线恢复。
 - `components/app/` 放业务逻辑、设备行为和应用配置。通过 BSP 或服务的公共接口使用硬件和无线功能。
 - `components/bsp/` 放板级资源和初始化，包括引脚分配、总线实例、电源时序以及外设驱动的实例化。
 - `components/drivers/` 下每个外设模块单独作为一个 ESP-IDF 组件。驱动通过配置参数接收总线、地址、引脚等资源，依赖 ESP-IDF 和所需的底层组件。BSP 负责传入具体板级配置。
@@ -23,7 +23,7 @@ python .\tools\usb_ota.py --port COM9
 python .\tools\usb_ota.py --port COM9 --info
 ```
 
-保留现有 USB OTA 入口和分区布局。修改启动链路后，确认新镜像能启动并继续响应 USB OTA。引导程序或分区表维护的恢复步骤见 `README.md`。
+保留现有 USB OTA 入口和分区布局，包括 `0xa00000` 起始的 6 MiB 板载录音区。OTA 应用镜像必须能放入较小的 2 MiB 槽。修改启动链路后，确认新镜像能启动并继续响应 USB OTA。引导程序或分区表的维护步骤见 `README.md`。
 
 修改交互、状态机、BSP 接口或 BLE 包时，同步更新 `docs/功能框图.md`。当前默认使用已接线的 ESP32-S3 板级配置，`CONFIG_TOY_BSP_USE_MOCK` 可切换到 `toy_hw_mock`。网页测试台在 `web/`，通过项目 BLE 协议驱动固件并显示输入诊断。
 

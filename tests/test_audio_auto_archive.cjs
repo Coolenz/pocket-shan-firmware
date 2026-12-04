@@ -1,0 +1,1060 @@
+const assert = require('node:assert/strict');
+const { createHash, webcrypto } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const test = require('node:test');
+const { setTimeout: wait } = require('node:timers/promises');
+const { createContext, runInContext } = require('node:vm');
+
+const audioScript = readFileSync(join(__dirname, '../web/audio.js'), 'utf8');
+const memoScript = readFileSync(join(__dirname, '../web/memo.js'), 'utf8');
+const { createRecordingClip } = runInContext(`${memoScript}\nzhihuRecordingMemo`, createContext({}));
+const view = (buffer) => new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+
+function oggPage(body, sequence, flags) {
+  const segmentCount = Math.floor(body.length / 255) + 1;
+  const page = Buffer.alloc(27 + segmentCount + body.length);
+  page.write('OggS');
+  page[5] = flags;
+  page.writeUInt32LE(42, 14);
+  page.writeUInt32LE(sequence, 18);
+  page[26] = segmentCount;
+  page.fill(255, 27, 26 + segmentCount);
+  page[26 + segmentCount] = body.length % 255;
+  body.copy(page, 27 + segmentCount);
+  let crc = 0;
+  for (const byte of page) {
+    crc ^= byte << 24;
+    for (let i = 0; i < 8; ++i) crc = (crc << 1) ^ ((crc >>> 31) * 0x04c11db7);
+  }
+  page.writeUInt32LE(crc >>> 0, 22);
+  return page;
+}
+
+function recording(marker, stableLead = 0, markerOffset) {
+  const header = Buffer.alloc(19);
+  header.write('OpusHead');
+  const audio = Buffer.alloc(8855, markerOffset === undefined ? marker : 0x4d);
+  if (markerOffset !== undefined) audio[markerOffset] = marker;
+  return Buffer.concat([
+    oggPage(header, 0, 2),
+    oggPage(Buffer.from('OpusTags'), 1, 0),
+    ...(stableLead ? [oggPage(Buffer.alloc(stableLead, 0x4d), 2, 0)] : []),
+    oggPage(audio, stableLead ? 3 : 2, 4),
+  ]);
+}
+
+class Control {
+  value = '';
+  options = [];
+  listeners = new Map();
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  removeEventListener(type) { this.listeners.delete(type); }
+  emit(type) { return this.listeners.get(type)?.({ target: this }); }
+  replaceChildren(...options) {
+    this.options = options;
+    this.value = String(options[0]?.value ?? '');
+  }
+  removeAttribute(name) { delete this[name]; }
+  load() {}
+  async startNotifications() {}
+}
+
+async function until(condition, message) {
+  for (let attempt = 0; attempt < 200; ++attempt) {
+    if (condition()) return;
+    await wait(5);
+  }
+  assert.fail(message);
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function controlledTimers() {
+  const pending = new Map();
+  return {
+    pending,
+    set(callback, delay) { pending.set(callback, delay); return callback; },
+    clear(callback) { pending.delete(callback); },
+    fire(delay) {
+      const callback = [...pending].find(([, time]) => time === delay)?.[0];
+      assert.ok(callback, `no timer registered for ${delay} ms`);
+      pending.delete(callback);
+      callback();
+    },
+  };
+}
+
+function checkpointFixture({ failAppend = false } = {}) {
+  const saved = new Map();
+  const attempts = [];
+  const removals = [];
+  const keyFor = ({ deviceId, id, bytes }) => JSON.stringify([deviceId, id, bytes]);
+  return {
+    attempts, removals,
+    async get(key) { return saved.get(keyFor(key)); },
+    async append(key, token, offset, chunk) {
+      attempts.push({ token, offset, length: chunk.length });
+      if (failAppend) throw new Error('Checkpoint quota exceeded');
+      assert.equal(typeof token, 'string');
+      assert.ok(token);
+      assert.ok(chunk instanceof Uint8Array);
+      assert.ok(chunk.length && offset + chunk.length <= key.bytes);
+      const id = keyFor(key);
+      const previous = saved.get(id);
+      if (previous ? previous.token !== token || previous.received !== offset : offset !== 0) return false;
+      saved.set(id, { token, received: offset + chunk.length, blob: new Blob([previous?.blob ?? '', chunk]) });
+      return true;
+    },
+    async remove(key, token) {
+      const id = keyFor(key);
+      if (saved.get(id)?.token !== token) return false;
+      removals.push(token);
+      return saved.delete(id);
+    },
+  };
+}
+
+function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
+  checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers } = {}) {
+  const controls = new Map();
+  const el = (id) => {
+    if (!controls.has(id)) controls.set(id, new Control());
+    return controls.get(id);
+  };
+  el('audio-auto-receive').checked = true;
+  const files = new Map();
+  const colors = new Map();
+  const receipts = new Set();
+  const writes = [];
+  const commands = [];
+  const archive = [];
+  const windows = [];
+  const streamStops = [];
+  const reads = [];
+  const directoryReads = [];
+  const metadataReads = [];
+  const memoSelections = [];
+  const previews = new Map();
+  let gatt = Promise.resolve();
+  let status;
+  let nextUrl = 0;
+
+  const context = createContext({
+    ArrayBuffer, Blob, DataView, Uint8Array, setTimeout: timers?.set ?? setTimeout,
+    clearTimeout: timers?.clear ?? clearTimeout, el, crypto: webcrypto,
+    characteristic: (id) => id,
+    packet: (...fields) => Uint8Array.of(1, ...fields),
+    async send(packet) {
+      commands.push(Array.from(packet));
+      return true;
+    },
+    moods: ['焦虑', '开心', '平静', '疲惫'],
+    document: { createElement: () => new Control() },
+    localStorage: { getItem: () => autoReceive ? null : 'off' },
+    Option: class { constructor(_label, value) { this.value = value; } },
+    URL: {
+      createObjectURL(blob) {
+        const url = `blob:mock-${++nextUrl}`;
+        previews.set(url, blob);
+        return url;
+      },
+      revokeObjectURL(url) { previews.delete(url); },
+    },
+    enqueueGatt(operation) {
+      const queued = gatt.then(operation);
+      gatt = queued.catch(() => {});
+      return queued;
+    },
+    recordingMemo: {
+      createClip: createRecordingClip,
+      setRecording(clip) { memoSelections.push(clip); },
+      clearRecording() {},
+      recordingArchived(clip) { onArchived(clip, writes); },
+    },
+    audioLibrary: { refresh() {} },
+    audioCheckpoints: checkpoints,
+    audioArchive: {
+      async get(deviceId, id, digest) {
+        if (archiveUnavailable) throw new Error('IndexedDB unavailable');
+        return archive.find((entry) => entry.deviceId === deviceId && entry.id === id &&
+          (!digest || entry.digest === digest));
+      },
+      async list() { return [...archive]; },
+      async put(entry) {
+        writes.push(['ARCHIVE START', entry.id]);
+        if (archiveUnavailable) throw new Error('IndexedDB unavailable');
+        await saveToArchive(entry);
+        const stored = archive.findIndex((saved) => saved.deviceId === entry.deviceId && saved.id === entry.id &&
+          saved.digest === entry.digest);
+        if (stored === -1) archive.push(entry);
+        else archive[stored] = entry;
+        writes.push(['ARCHIVE COMMIT', entry.id]);
+      },
+    },
+  });
+  const panel = runInContext(`${audioScript}\naudioPanel`, context);
+
+  function snapshot(extraFlags = 0) {
+    const data = new DataView(new ArrayBuffer(16));
+    data.setUint8(0, 1);
+    data.setUint8(1, 1 | 8 | 16 | 32 | (recordingColors ? 64 : 0) | extraFlags);
+    data.setUint16(2, files.size, true);
+    data.setUint32(4, 1024 ** 2, true);
+    data.setUint32(8, Math.max(0, ...files.keys()), true);
+    return data;
+  }
+
+  function disconnect() {
+    panel.disconnect(true);
+    context.session = undefined;
+  }
+
+  async function connect({ interruptAt, legacy = false, failStreamSubscription = false,
+    failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
+    metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
+    blockUnavailable = () => false, directoryUnavailable = () => false } = {}) {
+    const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
+    const current = { device: { id: 'S3' }, command: {} };
+    context.session = current;
+    status = new Control();
+    status.readValue = async () => {
+      const initial = snapshot();
+      if (raceInitialStatus) {
+        status.value = snapshot();
+        status.emit('characteristicvaluechanged');
+        initial.setUint8(1, initial.getUint8(1) | 2);
+      }
+      return initial;
+    };
+    if (failStatusSubscription) status.startNotifications = async () => { throw new Error('Cannot subscribe to status'); };
+    const transfer = new Control();
+    let request;
+    transfer.writeValueWithResponse = async (bytes) => {
+      request = bytes instanceof DataView ? bytes : view(bytes);
+    };
+    transfer.readValue = async () => {
+      const code = request.getUint8(0);
+      if (code === 1) {
+        const skip = request.getUint16(1, true);
+        directoryReads.push(skip);
+        if (await directoryUnavailable(skip, directoryReads.length)) throw new Error('Directory temporarily unavailable');
+        const data = new DataView(new ArrayBuffer(8 * files.size));
+        let offset = 0;
+        for (const [id, file] of files) {
+          data.setUint32(offset, id, true);
+          data.setUint32(offset + 4, file.length, true);
+          offset += 8;
+        }
+        return data;
+      }
+      const id = request.getUint32(1, true);
+      if (code === 2) {
+        const offset = request.getUint32(5, true);
+        reads.push([id, offset]);
+        if (legacy && shouldInterrupt(offset, reads.length)) disconnect();
+        if (blockUnavailable(id, offset)) throw new Error('Audio block temporarily unavailable');
+        return view(files.get(id).subarray(offset, offset + 512));
+      }
+      if (code === 3 || code === 6) {
+        assert.equal(request.byteLength, 5);
+        assert.equal(code, recordingColors ? 6 : 3);
+        metadataReads.push([id, code]);
+        if (interruptMetadata) {
+          disconnect();
+          throw new Error('Metadata link disconnected');
+        }
+        if (metadataUnavailable(id)) throw new Error('Metadata read failed');
+        const color = colors.get(id);
+        if (color === null) return view(new Uint8Array(0));
+        const data = new DataView(new ArrayBuffer(code === 6 && color ? 12 : 9));
+        data.setUint32(0, 60000, true);
+        data.setUint32(4, 48000, true);
+        data.setUint8(8, 3);
+        if (data.byteLength === 12) {
+          color.forEach((channel, index) => data.setUint8(9 + index, channel));
+        }
+        return data;
+      }
+      if (code === 5) return view(Uint8Array.of(Number(receipts.has(id))));
+      assert.equal(code, 4);
+      assert.equal(request.getUint32(5, true), files.get(id).length);
+      writes.push(['ACK', id]);
+      if (typeof failReceipt === 'function' ? failReceipt(id) : failReceipt) throw new Error('No delivery acknowledgement');
+      receipts.add(id);
+      return view(Uint8Array.of(1));
+    };
+    const stream = new Control();
+    if (failStreamSubscription) stream.startNotifications = async () => { throw new Error('Cannot subscribe to stream'); };
+    stream.stopNotifications = async () => {
+      streamStops.push(true);
+      if (failStreamStop) throw new Error('Cannot unsubscribe from stream');
+    };
+    stream.writeValueWithResponse = async (request) => {
+      const id = request.getUint32(1, true);
+      const offset = request.getUint32(5, true);
+      const token = request.getUint16(9, true);
+      windows.push([id, offset]);
+      const page = files.get(id).subarray(offset, offset + 4096);
+      for (let cursor = 0; cursor < page.length; cursor += 180) {
+        if (cursor === 180 && missingStreamChunk(id, offset)) continue;
+        const payload = page.subarray(cursor, cursor + 180);
+        const bytes = new Uint8Array(payload.length + 4);
+        const response = view(bytes);
+        response.setUint16(0, token, true);
+        response.setUint16(2, cursor, true);
+        bytes.set(payload, 4);
+        stream.value = response;
+        stream.emit('characteristicvaluechanged');
+        if (shouldInterrupt(offset, windows.length)) {
+          disconnect();
+          break;
+        }
+      }
+    };
+    const characteristics = new Map([[5, status], [6, transfer], [9, new Control()]]);
+    if (!legacy) characteristics.set(7, stream);
+    await panel.connect({ getCharacteristic: async (id) => characteristics.get(id) }, current);
+  }
+
+  return {
+    archive, colors, commands, connect, disconnect, directoryReads, el, files, metadataReads, receipts,
+    memoSelections, reads, windows, streamStops, writes,
+    notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
+    hasStatusListener() { return status.listeners.has('characteristicvaluechanged'); },
+    preview() { return previews.get(el('audio-save').href); },
+  };
+}
+
+test('a transient directory read recovers on the same link without another status notification', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  panel.files.set(7, recording(0x44));
+  await panel.connect({ directoryUnavailable: (_, attempt) => attempt === 1 });
+  const status = panel.el('audio-directory-status');
+  await until(() => !status.hidden && timers.pending.size === 1, 'first directory failure did not schedule recovery');
+  assert.match(status.textContent, /正在重试/);
+  assert.equal(panel.el('audio-download').disabled, true);
+  assert.deepEqual(panel.directoryReads, [0]);
+  timers.fire(500);
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 7), 'directory retry did not resume receive');
+  assert.deepEqual(panel.directoryReads, [0, 0]);
+  assert.ok(status.hidden);
+  assert.ok(panel.el('audio-directory-retry').hidden);
+});
+
+test('bounded directory retries retain an old list and manual refresh resumes the queue', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  let unavailable = false;
+  panel.files.set(7, recording(0x44));
+  await panel.connect({ directoryUnavailable: () => unavailable });
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 7), 'initial directory was not received');
+  unavailable = true;
+  panel.files.set(8, recording(0x54));
+  panel.notify();
+  await until(() => [...timers.pending.values()].includes(500), 'first directory retry did not queue');
+  const clips = panel.el('audio-clips');
+  const status = panel.el('audio-directory-status');
+  const reload = panel.el('audio-directory-retry');
+  assert.deepEqual(clips.options.map(({ value }) => value), ['7']);
+  assert.ok(clips.disabled && panel.el('audio-download').disabled);
+  assert.match(status.textContent, /已保留上次列表/);
+  panel.notify();
+  assert.equal(panel.directoryReads.length, 2);
+  timers.fire(500);
+  await until(() => [...timers.pending.values()].includes(1500), 'second directory retry did not queue');
+  timers.fire(1500);
+  await until(() => !reload.disabled, 'failed directory did not offer manual refresh');
+  assert.match(status.textContent, /可以重试读取/);
+  panel.notify();
+  await wait(20);
+  assert.equal(panel.directoryReads.length, 4);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(panel.archive.length, 1);
+
+  unavailable = false;
+  reload.emit('click');
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 8), 'manual refresh did not continue receive');
+  assert.deepEqual(clips.options.map(({ value }) => value), ['8', '7']);
+  assert.ok(status.hidden && reload.hidden);
+});
+
+test('a delayed directory retry cannot act after the BLE link is disconnected', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  panel.files.set(2, recording(0x55));
+  await panel.connect({ directoryUnavailable: () => true });
+  await until(() => timers.pending.size === 1, 'directory retry did not queue');
+  const [oldCallback] = timers.pending.keys();
+  panel.disconnect();
+  assert.equal(timers.pending.size, 0);
+  oldCallback();
+  assert.deepEqual(panel.directoryReads, [0]);
+  await panel.connect();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 2), 'new connection did not recover');
+});
+
+test('an unavailable stream subscription falls back to queued block reads', async () => {
+  const panel = makePanel();
+  panel.files.set(1, recording(0x11));
+  await panel.connect({ failStreamSubscription: true });
+  await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'legacy reads did not complete');
+  assert.equal(panel.windows.length, 0);
+  assert.ok(panel.reads.length > 1);
+});
+
+test('failed streaming windows fall back from their complete prefix and retry stream on a new link', async () => {
+  const checkpoints = checkpointFixture();
+  const panel = makePanel({ checkpoints });
+  const first = recording(0x21);
+  const second = recording(0x22);
+  panel.files.set(7, first);
+  await panel.connect({ missingStreamChunk: (id, offset) => id === 7 && offset === 4096, failStreamStop: true });
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 7), 'block fallback did not finish');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 4096], [7, 4096]]);
+  assert.equal(panel.streamStops.length, 1);
+  assert.deepEqual(panel.reads[0], [7, 4096]);
+  assert.deepEqual(checkpoints.attempts.slice(0, 1).map(({ offset, length }) => [offset, length]), [[0, 4096]]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), first);
+
+  panel.files.set(8, second);
+  panel.notify();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 8), 'same link did not continue over block reads');
+  assert.equal(panel.windows.length, 4);
+  assert.equal(panel.streamStops.length, 1);
+  assert.deepEqual(panel.reads.find(([id]) => id === 8), [8, 0]);
+  assert.deepEqual(Buffer.from(await panel.archive.find(({ id }) => id === 8).blob.arrayBuffer()), second);
+
+  panel.disconnect();
+  panel.files.set(9, recording(0x23));
+  await panel.connect();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 9), 'new link did not restart streaming');
+  assert.deepEqual(panel.windows.slice(4), [[9, 0], [9, 4096], [9, 8192]]);
+});
+
+test('a newer recording status notification takes precedence over the initial read', async () => {
+  const panel = makePanel();
+  panel.files.set(2, recording(0x22));
+  await panel.connect({ raceInitialStatus: true });
+  await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'stale recording status blocked auto receive');
+});
+
+test('accepts only whole-second recording durations from 1 through 60 before sending BLE', async () => {
+  const panel = makePanel();
+  await panel.connect();
+  const duration = panel.el('audio-seconds');
+  const record = panel.el('audio-record');
+  await until(() => record.disabled === false, 'recording never became available');
+
+  duration.max = '600'; // A stale HTML page can keep the old limit until it reloads.
+  for (const value of [0, 1.5, 61, 600, NaN]) {
+    duration.valueAsNumber = value;
+    await record.emit('click');
+    assert.match(panel.el('audio-status').textContent, /1–60 秒的整数/);
+  }
+  assert.deepEqual(panel.commands, []);
+
+  for (const value of [1, 60]) {
+    duration.valueAsNumber = value;
+    await record.emit('click');
+  }
+  assert.deepEqual(panel.commands, [[1, 9, 1, 0], [1, 9, 60, 0]]);
+});
+
+test('USB microphone use blocks only new board recordings until the reservation ends', async () => {
+  const panel = makePanel({ autoReceive: false });
+  panel.files.set(7, recording(0x44));
+  await panel.connect();
+  const record = panel.el('audio-record');
+  const download = panel.el('audio-download');
+  const status = panel.el('audio-status');
+  await until(() => !record.disabled && !download.disabled, 'record controls and existing audio did not become ready');
+
+  panel.notify(128);
+  assert.equal(record.disabled, true);
+  assert.equal(download.disabled, false);
+  assert.match(status.textContent, /正在通过 USB 录制原声/);
+  await record.emit('click');
+  assert.deepEqual(panel.commands, []);
+
+  panel.notify();
+  assert.equal(record.disabled, false);
+  assert.equal(download.disabled, false);
+  assert.match(status.textContent, /1 段录音/);
+});
+
+test('failed setup removes its event listeners before a later connection', async () => {
+  const panel = makePanel();
+  await assert.rejects(panel.connect({ failStatusSubscription: true }), /Cannot subscribe to status/);
+  assert.equal(panel.hasStatusListener(), false);
+  assert.equal(panel.el('audio-storage').hidden, true);
+  panel.files.set(3, recording(0x33));
+  panel.notify();
+  assert.deepEqual(panel.reads, []);
+  await panel.connect();
+  await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'a failed link prevented reconnect');
+});
+
+test('receives initial and newly listed recordings, committing bytes before ACK', async () => {
+  const commit = deferred();
+  const panel = makePanel({ saveToArchive: () => commit.promise });
+  const original = recording(0xb2);
+  panel.files.set(7, original);
+  await panel.connect();
+  try {
+    await until(() => panel.writes.length > 0, 'initial recording never reached the archive');
+    assert.deepEqual(panel.writes, [['ARCHIVE START', 7]]);
+    assert.equal(panel.el('audio-delete').disabled, true);
+  } finally {
+    commit.resolve();
+  }
+  await until(() => panel.writes.length === 3, 'device was never acknowledged');
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  const [entry] = panel.archive;
+  assert.equal(entry.digest, createHash('sha256').update(original).digest('hex'));
+  assert.equal(entry.emotion, 3);
+  assert.equal(entry.emotionColor, undefined);
+  assert.ok(panel.metadataReads.some(([id, opcode]) => id === 7 && opcode === 3));
+  assert.deepEqual(Buffer.from(await entry.blob.arrayBuffer()), original);
+
+  panel.files.set(8, recording(0xa1));
+  panel.notify();
+  await until(() => panel.writes.length === 6, 'new recording never archived');
+  assert.deepEqual(panel.writes.slice(3), [['ARCHIVE START', 8], ['ARCHIVE COMMIT', 8], ['ACK', 8]]);
+  assert.equal(panel.windows.filter(([id, offset]) => id === 7 && offset === 0).length, 1);
+});
+
+test('archives the recording color and passes it to the memo without changing the audio', async () => {
+  const panel = makePanel({ recordingColors: true });
+  const original = recording(0x89);
+  panel.files.set(1, original);
+  panel.colors.set(1, [17, 170, 9]);
+  panel.files.set(2, recording(0x9a));
+  panel.colors.set(2, [0, 0, 0]);
+  panel.files.set(3, recording(0xab));
+  panel.files.set(4, recording(0xbc));
+  panel.colors.set(4, null);
+  await panel.connect();
+  await until(() => panel.writes.filter(([kind]) => kind === 'ACK').length === 4,
+    'not all recordings with current and historical metadata were archived');
+
+  const files = new Map(panel.archive.map((entry) => [entry.id, entry]));
+  assert.deepEqual([...files].sort(([a], [b]) => a - b).map(([id, entry]) => [id, entry.emotion, entry.emotionColor]),
+    [[1, 3, '11AA09'], [2, 3, '000000'], [3, 3, undefined], [4, undefined, undefined]]);
+  assert.equal(files.get(1).digest, createHash('sha256').update(original).digest('hex'));
+  assert.deepEqual(Buffer.from(await files.get(1).blob.arrayBuffer()), original);
+  assert.equal(new Map(panel.memoSelections.map(({ id, file }) => [id, file.emotionColor])).get(1), '11AA09');
+  assert.ok(panel.metadataReads.every(([, opcode]) => opcode === 6));
+  for (const id of files.keys()) {
+    assert.ok(panel.writes.findIndex(([kind, clip]) => kind === 'ARCHIVE COMMIT' && clip === id) <
+      panel.writes.findIndex(([kind, clip]) => kind === 'ACK' && clip === id));
+  }
+});
+
+test('repairs a previously acknowledged recording when its numeric mood becomes available without a color', async (t) => {
+  for (const recordingColors of [false, true]) {
+    await t.test(recordingColors ? 'color-capable device returns nine-byte metadata' : 'legacy mood metadata', async () => {
+      const emitted = [];
+      const panel = makePanel({ recordingColors, onArchived: (clip) => emitted.push(clip) });
+      const original = recording(0xbd);
+      const digest = createHash('sha256').update(original).digest('hex');
+      const id = 1;
+      panel.files.set(id, original);
+      panel.receipts.add(id);
+      panel.archive.push({ deviceId: 'S3', id, digest, bytes: original.length, blob: new Blob([original]) });
+
+      await panel.connect();
+      await until(() => emitted.length === 1, 'valid mood metadata did not update the archived recording');
+      assert.equal(panel.archive.length, 1);
+      assert.equal(panel.archive[0].digest, digest);
+      assert.equal(panel.archive[0].emotion, 3);
+      assert.equal(panel.archive[0].emotionColor, undefined);
+      assert.deepEqual({ ...emitted[0].file }, { emotion: 3, emotionColor: undefined });
+      assert.equal(emitted[0].key, JSON.stringify(['S3', id, digest, 3, null]));
+      assert.deepEqual(panel.writes, [['ARCHIVE START', id], ['ARCHIVE COMMIT', id]]);
+      panel.disconnect();
+    });
+  }
+});
+
+test('downloads the original profile when BLE disconnects during the first metadata read', async () => {
+  const panel = makePanel({ recordingColors: true });
+  panel.files.set(1, recording(0x5e));
+  panel.colors.set(1, [8, 151, 190]);
+  await panel.connect({ interruptMetadata: true });
+  await until(() => panel.metadataReads.length > 0, 'the first connection never requested the profile');
+  assert.deepEqual(panel.writes, []);
+  await panel.connect();
+  await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'reconnection never archived and acknowledged');
+  assert.deepEqual(panel.metadataReads[0], [1, 6]);
+  assert.ok(panel.metadataReads.length > 1);
+  assert.equal(panel.archive[0].emotionColor, '0897BE');
+  assert.equal(panel.memoSelections.at(-1).file.emotionColor, '0897BE');
+});
+
+test('receives the next clip while a completed clip waits for metadata, and retries without re-downloading', async () => {
+  const panel = makePanel({ recordingColors: true });
+  const original = recording(0xf4);
+  panel.files.set(1, original);
+  panel.colors.set(1, [40, 96, 200]);
+  let unavailable = true;
+  await panel.connect({ metadataUnavailable: (id) => id === 1 && unavailable });
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && download.textContent === '重试保存到本机',
+    'the downloaded recording never offered a retry');
+  assert.deepEqual(panel.writes, []);
+  assert.equal(panel.memoSelections.length, 0);
+  assert.deepEqual(Buffer.from(await panel.preview().arrayBuffer()), original);
+  const receivedWindows = [...panel.windows];
+
+  panel.files.set(2, recording(0xa2));
+  panel.notify();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 2),
+    'the next clip did not finish while the first clip waited for metadata');
+  assert.deepEqual(panel.archive.map(({ id }) => id), [2]);
+  const selectedClip = panel.el('audio-clips');
+  selectedClip.value = '1';
+  selectedClip.emit('change');
+  assert.equal(download.textContent, '重试保存到本机');
+  assert.deepEqual(Buffer.from(await panel.preview().arrayBuffer()), original);
+
+  unavailable = false;
+  await download.emit('click');
+  assert.ok(panel.writes.some(([kind, id]) => kind === 'ACK' && id === 1));
+  assert.deepEqual(panel.windows.filter(([id]) => id === 1), receivedWindows);
+  assert.equal(panel.archive.find(({ id }) => id === 1).emotionColor, '2860C8');
+});
+
+test('uses the stored recording color to look up, generate and save the memo', async () => {
+  const panel = makePanel({ recordingColors: true });
+  const original = recording(0x24);
+  panel.files.set(1, original);
+  panel.colors.set(1, [0, 0, 0]);
+  await panel.connect();
+  await until(() => panel.archive.length === 1, 'recording was not archived before opening the memo');
+  const [clip] = panel.memoSelections;
+  const requests = [];
+  const json = (status, body) => ({ status, ok: status < 400, async json() { return body; } });
+  const context = createContext({
+    el: panel.el,
+    location: { hostname: 'localhost', pathname: '/s3/' },
+    window: new Control(),
+    URLSearchParams,
+    async fetch(path, options) {
+      const url = new URL(path, 'http://localhost');
+      requests.push({ url, options });
+      if (url.pathname === '/api/memos/by-recording') return json(404);
+      if (url.pathname === '/api/memo') {
+        if (options.method === 'POST') return json(200, { markdown: '# 录音纪要' });
+        return json(200, { available: true, library: true, recording_memos: true, recording_emotion_color: true });
+      }
+      assert.equal(url.pathname, '/api/memos');
+      return json(201, { memo: { ...JSON.parse(options.body), id: 'saved-clip' } });
+    },
+  });
+  const memo = runInContext(`${memoScript}\nrecordingMemo`, context);
+  memo.setRecording(clip);
+  const generate = panel.el('audio-memo-generate');
+  await until(() => generate.hidden === false && generate.disabled === false, 'memo generation did not become available');
+  await generate.emit('click');
+  await until(() => requests.some(({ url }) => url.pathname === '/api/memos'), 'the generated memo was not saved');
+
+  const lookups = requests.filter(({ url }) => url.pathname === '/api/memos/by-recording');
+  assert.ok(lookups.length);
+  for (const { url } of lookups) {
+    assert.equal(url.searchParams.get('sha256'), clip.digest);
+    assert.equal(url.searchParams.get('emotion'), '3');
+    assert.equal(url.searchParams.get('emotion_color'), '000000');
+  }
+  const generated = requests.find(({ url, options }) => url.pathname === '/api/memo' && options.method === 'POST');
+  assert.equal(generated.url.searchParams.get('emotion_color'), '000000');
+  assert.deepEqual(Buffer.from(await generated.options.body.arrayBuffer()), original);
+  const saved = requests.find(({ url }) => url.pathname === '/api/memos');
+  assert.equal(JSON.parse(saved.options.body).emotion_color, '000000');
+});
+
+test('resumes an interrupted automatic receive from a complete verified window', async () => {
+  const panel = makePanel();
+  const original = recording(0xad);
+  panel.files.set(7, original);
+  await panel.connect({ interruptAt: 4096 });
+  await until(() => panel.windows.length === 2, 'download did not reach the interruption');
+  assert.equal(panel.el('audio-progress').value, 4096);
+  assert.deepEqual(panel.writes, []);
+  assert.deepEqual(panel.reads, []);
+  assert.deepEqual(panel.streamStops, []);
+  await panel.connect();
+  await until(() => panel.writes.length === 3, 'reconnect did not archive and acknowledge');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 4096], [7, 8192]]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+});
+
+test('a partial same-link read failure lets subsequent clips archive and preserves manual resume', async (t) => {
+  for (const failAppend of [false, true]) {
+    await t.test(failAppend ? 'in-memory fallback' : 'durable checkpoint', async () => {
+      const checkpoints = checkpointFixture({ failAppend });
+      const panel = makePanel({ checkpoints });
+      const original = recording(0x72);
+      let unavailable = true;
+      panel.files.set(7, original);
+      await panel.connect({ legacy: true, blockUnavailable: (id, offset) => unavailable && id === 7 && offset === 4096 });
+      const download = panel.el('audio-download');
+      await until(() => !download.disabled && download.textContent === '继续下载', 'partial recording did not offer resume');
+      const key = { deviceId: 'S3', id: 7, bytes: original.length };
+      assert.equal((await checkpoints.get(key))?.received, failAppend ? undefined : 4096);
+      const reads = panel.reads.filter(([id]) => id === 7).length;
+
+      panel.files.set(8, recording(0x98));
+      panel.notify();
+      await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 8),
+        'newly listed clip did not finish on the same link');
+      const automatic = panel.el('audio-auto-receive');
+      automatic.emit('change');
+      await until(() => !download.disabled, 'automatic scans did not settle');
+      assert.equal(panel.reads.filter(([id]) => id === 7).length, reads, 'paused clip must not be retried automatically');
+      assert.deepEqual(panel.archive.map(({ id }) => id), [8]);
+
+      const selectedClip = panel.el('audio-clips');
+      selectedClip.value = '7';
+      selectedClip.emit('change');
+      assert.equal(download.textContent, '继续下载');
+      assert.equal(panel.el('audio-progress').value, 4096);
+      unavailable = false;
+      await download.emit('click');
+      const resumed = panel.reads.filter(([id]) => id === 7).slice(reads);
+      assert.deepEqual(resumed.slice(0, 3), [[7, 0], [7, 3584], [7, 4096]]);
+      assert.deepEqual(panel.writes.filter(([kind]) => kind === 'ACK'), [['ACK', 8], ['ACK', 7]]);
+      assert.deepEqual(Buffer.from(await panel.archive.find(({ id }) => id === 7).blob.arrayBuffer()), original);
+      assert.equal(await checkpoints.get(key), undefined);
+    });
+  }
+});
+
+test('a fresh page resumes after the last persisted complete window', async () => {
+  const checkpoints = checkpointFixture();
+  const original = recording(0x35);
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  const abandoned = makePanel({ checkpoints });
+  abandoned.files.set(7, original);
+  await abandoned.connect({ interruptAt: 4096 });
+  await until(() => abandoned.windows.length === 2, 'the first page did not receive the interrupted window');
+  const saved = await checkpoints.get(key);
+  assert.equal(saved?.received, 4096);
+  assert.deepEqual(Buffer.from(await saved.blob.arrayBuffer()), original.subarray(0, 4096));
+  assert.deepEqual(checkpoints.attempts.map(({ offset, length }) => [offset, length]), [[0, 4096]]);
+  assert.deepEqual(abandoned.writes, []);
+
+  const reopened = makePanel({ checkpoints });
+  reopened.files.set(7, original);
+  await reopened.connect();
+  await until(() => reopened.writes.length === 3 && checkpoints.removals.length, 'the fresh page did not finish the saved download');
+  assert.ok(reopened.reads.some(([id, offset]) => id === 7 && offset === 0));
+  assert.ok(reopened.reads.some(([id, offset]) => id === 7 && offset > 0 && offset + 512 >= 4096));
+  assert.deepEqual(reopened.windows, [[7, 4096], [7, 8192]]);
+  assert.deepEqual(reopened.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(Buffer.from(await reopened.archive[0].blob.arrayBuffer()), original);
+  assert.equal(reopened.el('audio-delete').disabled, true);
+  assert.equal(await checkpoints.get(key), undefined);
+  assert.deepEqual(checkpoints.removals, [saved.token]);
+});
+
+test('a mismatched cached tail restarts the reused device recording ID from the beginning', async () => {
+  const checkpoints = checkpointFixture();
+  const original = recording(0x31, 3500);
+  const replacement = recording(0x32, 3500);
+  assert.equal(original.length, replacement.length);
+  assert.deepEqual(original.subarray(0, 512), replacement.subarray(0, 512));
+  assert.notDeepEqual(original.subarray(4064, 4096), replacement.subarray(4064, 4096));
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  const abandoned = makePanel({ checkpoints });
+  abandoned.files.set(7, original);
+  await abandoned.connect({ interruptAt: 4096 });
+  await until(() => abandoned.windows.length === 2, 'the original checkpoint was not reached');
+  const previous = await checkpoints.get(key);
+  assert.equal(previous?.received, 4096);
+
+  const reopened = makePanel({ checkpoints });
+  reopened.files.set(7, replacement);
+  await reopened.connect();
+  await until(() => reopened.writes.length === 3 && checkpoints.removals.length >= 2,
+    'the replacement clip was not archived and acknowledged');
+  assert.deepEqual(reopened.windows[0], [7, 0]);
+  assert.equal(checkpoints.removals[0], previous.token);
+  assert.notEqual(checkpoints.attempts[1].token, previous.token);
+  assert.deepEqual(Buffer.from(await reopened.archive[0].blob.arrayBuffer()), replacement);
+  assert.equal(await checkpoints.get(key), undefined);
+});
+
+test('manual downloads from legacy GATT transfer accumulate and resume a checkpoint', async () => {
+  const checkpoints = checkpointFixture();
+  const original = recording(0x39);
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  const abandoned = makePanel({ checkpoints, autoReceive: false });
+  abandoned.files.set(7, original);
+  await abandoned.connect({ legacy: true, interruptAt: 4096 });
+  await until(() => !abandoned.el('audio-download').disabled, 'legacy manual download was not available');
+  await abandoned.el('audio-download').emit('click');
+  assert.equal((await checkpoints.get(key))?.received, 4096);
+  assert.deepEqual(checkpoints.attempts.map(({ offset, length }) => [offset, length]), [[0, 4096]]);
+
+  const reopened = makePanel({ checkpoints, autoReceive: false });
+  reopened.files.set(7, original);
+  await reopened.connect({ legacy: true });
+  await until(() => !reopened.el('audio-download').disabled, 'legacy manual resume was not available');
+  assert.deepEqual(reopened.reads, []);
+  await reopened.el('audio-download').emit('click');
+  assert.deepEqual(reopened.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.equal(reopened.reads[0][1], 0);
+  assert.ok(reopened.reads[1][1] > 0 && reopened.reads[1][1] < 4096);
+  assert.ok(reopened.reads.slice(2).every(([id, offset]) => id === 7 && offset >= 4096));
+  assert.deepEqual(Buffer.from(await reopened.archive[0].blob.arrayBuffer()), original);
+});
+
+test('checkpoint write failure still permits verified archive and acknowledgement', async () => {
+  const checkpoints = checkpointFixture({ failAppend: true });
+  const panel = makePanel({ checkpoints });
+  const original = recording(0x99);
+  panel.files.set(7, original);
+  await panel.connect();
+  await until(() => panel.writes.length === 3, 'checkpoint quota failure interrupted a normal download');
+  assert.ok(checkpoints.attempts.length);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+  assert.equal(await checkpoints.get({ deviceId: 'S3', id: 7, bytes: original.length }), undefined);
+});
+
+test('a bad combined Ogg file restarts once and records a new checkpoint', async () => {
+  const checkpoints = checkpointFixture();
+  const original = recording(0x61, 1000, 4550);
+  const replacement = recording(0x62, 1000, 4550);
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  assert.equal(original.length, replacement.length);
+  assert.deepEqual(original.subarray(0, 512), replacement.subarray(0, 512));
+  assert.deepEqual(original.subarray(3584, 4096), replacement.subarray(3584, 4096));
+  assert.notDeepEqual(original.subarray(512, 3584), replacement.subarray(512, 3584));
+  const abandoned = makePanel({ checkpoints });
+  abandoned.files.set(7, original);
+  await abandoned.connect({ interruptAt: 4096 });
+  await until(() => abandoned.windows.length === 2, 'initial download did not reach its first checkpoint');
+  const previous = await checkpoints.get(key);
+  assert.equal(previous?.received, 4096);
+
+  const retries = makePanel({ checkpoints });
+  retries.files.set(7, replacement);
+  await retries.connect({ interruptAt: (offset, request) => offset === 4096 && request >= 4 });
+  await until(() => retries.windows.length === 4, 'checkpoint became unusable without a retry');
+  assert.deepEqual(retries.windows, [[7, 4096], [7, 8192], [7, 0], [7, 4096]]);
+  assert.deepEqual(retries.writes, []);
+  const recovered = await checkpoints.get(key);
+  assert.equal(recovered?.received, 4096);
+  assert.notEqual(recovered?.token, previous.token);
+  assert.deepEqual(checkpoints.removals, [previous.token]);
+  assert.deepEqual(Buffer.from(await recovered.blob.arrayBuffer()), replacement.subarray(0, 4096));
+
+  const completed = makePanel({ checkpoints });
+  completed.files.set(7, replacement);
+  await completed.connect();
+  await until(() => completed.writes.length === 3, 'the corrected checkpoint did not finish');
+  assert.deepEqual(completed.windows, [[7, 4096], [7, 8192]]);
+  assert.deepEqual(Buffer.from(await completed.archive[0].blob.arrayBuffer()), replacement);
+});
+
+test('a fresh page archives a complete checkpoint without requesting a data window', async () => {
+  const checkpoints = checkpointFixture();
+  const original = recording(0x42);
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  const abandoned = makePanel({ checkpoints, saveToArchive: async () => { throw new Error('Archive quota exceeded'); } });
+  abandoned.files.set(7, original);
+  await abandoned.connect();
+  await until(() => abandoned.writes.length === 1 && !abandoned.el('audio-download').disabled,
+    'the archive failure did not preserve the completed file');
+  const saved = await checkpoints.get(key);
+  assert.equal(saved?.received, original.length);
+  assert.deepEqual(Buffer.from(await saved.blob.arrayBuffer()), original);
+  assert.deepEqual(abandoned.writes, [['ARCHIVE START', 7]]);
+
+  const reopened = makePanel({ checkpoints });
+  reopened.files.set(7, original);
+  await reopened.connect();
+  await until(() => reopened.writes.length === 3 && checkpoints.removals.length, 'completed checkpoint was not archived');
+  assert.deepEqual(reopened.windows, []);
+  assert.deepEqual(reopened.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(Buffer.from(await reopened.archive[0].blob.arrayBuffer()), original);
+  assert.equal(await checkpoints.get(key), undefined);
+});
+
+test('storage and acknowledgement failures both leave a manual export', async () => {
+  for (const failure of ['storage', 'receipt']) {
+    const panel = makePanel(failure === 'storage'
+      ? { saveToArchive: async () => { throw new Error('Quota exceeded'); } }
+      : { failReceipt: true });
+    const original = recording(0xcc);
+    panel.files.set(7, original);
+    await panel.connect();
+    await until(() => panel.writes.length > 0 && !panel.el('audio-download').disabled,
+      `${failure} did not end with a manual retry`);
+    assert.deepEqual(panel.writes, failure === 'storage'
+      ? [['ARCHIVE START', 7]] : [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+    assert.equal(panel.el('audio-delete').disabled, true);
+    assert.equal(panel.el('audio-save').hidden, false);
+    assert.deepEqual(Buffer.from(await panel.preview().arrayBuffer()), original);
+  }
+});
+
+test('reports the exact archived clip only after commit even when the BLE link has closed', async () => {
+  const committing = deferred();
+  const release = deferred();
+  const emitted = [];
+  const original = recording(0x83);
+  const panel = makePanel({
+    async saveToArchive() {
+      committing.resolve();
+      await release.promise;
+    },
+    onArchived(clip, writes) { emitted.push({ clip, writes: [...writes] }); },
+  });
+  panel.files.set(9, original);
+  await panel.connect();
+  await committing.promise;
+  assert.deepEqual(emitted, []);
+  panel.disconnect();
+  release.resolve();
+  await until(() => emitted.length === 1, 'the committed archive did not report its memo input');
+  const { clip, writes } = emitted[0];
+  assert.deepEqual(writes, [['ARCHIVE START', 9], ['ARCHIVE COMMIT', 9]]);
+  assert.equal(clip.deviceId, 'S3');
+  assert.equal(clip.id, 9);
+  assert.equal(clip.digest, createHash('sha256').update(original).digest('hex'));
+  assert.equal(clip.archiveKey, JSON.stringify(['S3', 9, clip.digest]));
+  assert.equal(clip.key, JSON.stringify(['S3', 9, clip.digest, 3, null]));
+  assert.deepEqual(Buffer.from(await clip.blob.arrayBuffer()), original);
+});
+
+test('one failed acknowledgement does not block new or older clips and remains retryable without downloading again', async () => {
+  let fail = true;
+  const panel = makePanel({ failReceipt: (id) => id === 8 && fail });
+  panel.files.set(7, recording(0xa1));
+  panel.files.set(8, recording(0xa2));
+  await panel.connect();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 8), 'initial ACK did not run');
+  panel.files.set(9, recording(0xa3));
+  panel.notify();
+  await until(() => panel.writes.some(([kind, id]) => kind === 'ACK' && id === 9) &&
+    panel.writes.some(([kind, id]) => kind === 'ACK' && id === 7) && !panel.el('audio-download').disabled,
+  'the failed ACK blocked other recordings');
+  assert.deepEqual(panel.archive.map(({ id }) => id).sort(), [7, 8, 9]);
+  assert.equal(panel.writes.filter(([kind, id]) => kind === 'ACK' && id === 8).length, 1);
+  const select = panel.el('audio-clips');
+  const failedOption = select.options.find(({ value }) => Number(value) === 8);
+  assert.match(failedOption.textContent, /待设备确认/);
+  select.value = '8';
+  select.emit('change');
+  await until(() => /待设备确认/.test(panel.el('audio-clip-info').textContent), 'retry state was not shown');
+  assert.equal(panel.el('audio-download').textContent, '重试设备确认');
+  assert.equal(panel.el('audio-delete').disabled, true);
+
+  const windows = panel.windows.length;
+  const reads = panel.reads.length;
+  fail = false;
+  await panel.el('audio-download').emit('click');
+  assert.equal(panel.windows.length, windows);
+  assert.equal(panel.reads.length, reads);
+  assert.deepEqual(panel.writes.at(-1), ['ACK', 8]);
+  assert.doesNotMatch(failedOption.textContent, /待设备确认/);
+  assert.equal(panel.el('audio-delete').disabled, false);
+});
+
+test('a reconnect verifies an unacknowledged recording again before retrying the device receipt', async () => {
+  let fail = true;
+  const panel = makePanel({ failReceipt: () => fail });
+  panel.files.set(7, recording(0xbb));
+  await panel.connect();
+  await until(() => panel.el('audio-download').textContent === '重试设备确认' &&
+    !panel.el('audio-download').disabled, 'failed ACK was not marked');
+  assert.equal(panel.el('audio-delete').disabled, true);
+  panel.disconnect();
+  fail = false;
+  await panel.connect();
+  await until(() => !panel.el('audio-delete').disabled, 'reconnect did not revalidate and acknowledge the saved clip');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 8192], [7, 0], [7, 4096], [7, 8192]]);
+  assert.equal(panel.writes.filter(([kind]) => kind === 'ACK').length, 2);
+});
+
+test('a pending acknowledgement cannot be retried after its local file is removed', async () => {
+  const panel = makePanel({ failReceipt: true });
+  panel.files.set(7, recording(0xbb));
+  await panel.connect();
+  await until(() => panel.el('audio-download').textContent === '重试设备确认' &&
+    !panel.el('audio-download').disabled, 'failed ACK was not marked');
+  panel.archive.length = 0;
+  await panel.el('audio-download').emit('click');
+  assert.equal(panel.writes.filter(([kind]) => kind === 'ACK').length, 1);
+  assert.equal(panel.el('audio-download').textContent, '蓝牙下载');
+  assert.match(panel.el('audio-transfer-status').textContent, /请重新下载/);
+  assert.equal(panel.el('audio-delete').disabled, true);
+});
+
+test('unavailable IndexedDB stops automatic receive and permits manual export without ACK', async () => {
+  const panel = makePanel({ archiveUnavailable: true });
+  const original = recording(0xbc);
+  panel.files.set(7, original);
+  await panel.connect();
+  await until(() => /录音库不可用/.test(panel.el('audio-transfer-status').textContent),
+    'an unavailable archive did not stop automatic receive');
+  assert.deepEqual(panel.windows, []);
+  assert.deepEqual(panel.writes, []);
+  assert.equal(panel.el('audio-download').disabled, false);
+
+  await panel.el('audio-download').emit('click');
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7]]);
+  assert.equal(panel.el('audio-delete').disabled, true);
+  assert.deepEqual(Buffer.from(await panel.preview().arrayBuffer()), original);
+});
+
+test('serializes pending clips even when the directory changes during an archive commit', async () => {
+  const commit = deferred();
+  const panel = makePanel({ saveToArchive: (entry) => entry.id === 8 ? commit.promise : undefined });
+  panel.files.set(7, recording(0xa1));
+  panel.files.set(8, recording(0xa2));
+  await panel.connect();
+  try {
+    await until(() => panel.writes.length > 0, 'the newest recording never reached the archive');
+    assert.deepEqual(panel.writes, [['ARCHIVE START', 8]]);
+    panel.files.set(9, recording(0xa3));
+    panel.notify();
+    await until(() => panel.el('audio-status').textContent.startsWith('3 段'), 'directory notification was not processed');
+    assert.deepEqual(panel.writes, [['ARCHIVE START', 8]]);
+    assert.deepEqual(panel.windows.map(([id]) => id), [8, 8, 8]);
+  } finally {
+    commit.resolve();
+  }
+  await until(() => panel.writes.length >= 9, 'some pending clips did not finish');
+  assert.deepEqual(panel.writes, [8, 9, 7].flatMap((id) => [['ARCHIVE START', id], ['ARCHIVE COMMIT', id], ['ACK', id]]));
+  assert.deepEqual(panel.windows.filter(([, offset]) => offset === 0).map(([id]) => id), [8, 9, 7]);
+});
+
+test('an older link receipt and cached copy never authorize deletion on reconnect', async () => {
+  const panel = makePanel();
+  const original = recording(0xdd);
+  panel.files.set(7, original);
+  await panel.connect();
+  await until(() => !panel.el('audio-delete').disabled, 'the initial recording never became removable');
+
+  panel.disconnect();
+  await panel.connect();
+  await until(() => panel.reads.length === 2 && !panel.el('audio-download').disabled,
+    'reconnect did not finish checking the cached copy');
+  assert.deepEqual(panel.reads, [[7, 0], [7, original.length - 32]]);
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 8192]]);
+  assert.equal(panel.el('audio-delete').disabled, true);
+
+  await panel.el('audio-download').emit('click');
+  assert.deepEqual(panel.windows.slice(3), [[7, 0], [7, 4096], [7, 8192]]);
+  assert.equal(panel.el('audio-delete').disabled, false);
+  assert.equal(panel.archive.length, 1);
+});

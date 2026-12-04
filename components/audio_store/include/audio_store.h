@@ -1,0 +1,50 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+enum { AUDIO_STORE_MAX_SECONDS = 60 };
+
+typedef struct {
+    bool ready;
+    bool recording;  // Reserved from the start request through file commit or error cleanup.
+    bool capturing;  // The encoder has received audio and capture is ongoing.
+    bool stopping;  // An active recording has been asked to stop or is being saved.
+    bool usb_capture;  // USB holds the microphone for an uncompressed recording.
+    uint16_t count;
+    uint32_t free_bytes, latest_id;
+    esp_err_t last_error;
+} audio_store_status_t;
+
+typedef struct { uint32_t id, bytes; } audio_store_clip_t;
+typedef struct {
+    uint32_t sample_count;
+    uint8_t emotion;
+    bool has_color;
+    uint8_t rgb[3];
+} audio_store_metadata_t;
+
+esp_err_t audio_store_init(void);
+esp_err_t audio_store_record(unsigned seconds, uint8_t emotion);
+// Copies the optional RGB value before starting asynchronous capture.
+esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3]);
+esp_err_t audio_store_stop(void);
+// Reserve the microphone before the USB capture starts, even on boards without the audio partition.
+bool audio_store_reserve_usb_capture(void);
+void audio_store_release_usb_capture(void);
+// Reserve firmware update access and prevent a new recording until the reservation is released.
+bool audio_store_reserve_update(void);
+void audio_store_release_update(void);
+audio_store_status_t audio_store_status(void);
+esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count);
+// Returns ESP_ERR_NOT_FOUND for older clips that have no associated metadata.
+esp_err_t audio_store_metadata(uint32_t id, audio_store_metadata_t *metadata);
+esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count);
+// Confirms receipt of the complete file. The clip and its recording metadata stay on the board.
+esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes);
+esp_err_t audio_store_sync_state(uint32_t id, bool *synced);
+// Delete an individually acknowledged clip while the recorder is idle.
+esp_err_t audio_store_delete(uint32_t id);
