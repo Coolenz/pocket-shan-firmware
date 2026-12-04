@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bootloader_common.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
@@ -18,7 +19,10 @@
 #define BEGIN_LARGE "UOTA BEGIN 4100 " TEST_HASH "\n"
 #define BEGIN_SHORT "UOTA BEGIN 4 " TEST_HASH "\n"
 
-enum { SMALL_IMAGE_BYTES = 304, LARGE_IMAGE_BYTES = 4100, FIRST_BLOCK_BYTES = 4096 };
+enum { SMALL_IMAGE_BYTES = 304, LARGE_IMAGE_BYTES = 4100, FIRST_BLOCK_BYTES = 4096, CHIP_REVISION = 102 };
+
+_Static_assert(offsetof(esp_image_header_t, min_chip_rev_full) == 15 &&
+               offsetof(esp_image_header_t, max_chip_rev_full) == 17, "ESP-IDF revision field offsets");
 
 static const esp_partition_t running = { .label = "ota_0", .address = 0x10000, .size = 0x7f0000 };
 static const esp_partition_t target = { .label = "ota_1", .address = 0x800000, .size = 0x200000 };
@@ -41,9 +45,9 @@ static struct {
     char output[256];
     size_t logged;
     unsigned reserve_calls, release_calls, begin_calls, abort_calls, write_calls, boot_calls;
-    unsigned partition_reads, next_target_lookups;
+    unsigned partition_reads, next_target_lookups, chip_validation_calls;
     bool recording, reserved, restarted, recovery, fail_boot_selection;
-    bool legacy_layout, target_missing, fragment_reads, corrupt_digest;
+    bool legacy_layout, target_missing, fragment_reads, corrupt_digest, ignore_max_revision;
 } serial;
 
 static struct {
@@ -167,8 +171,21 @@ esp_err_t esp_ota_begin(const esp_partition_t *partition, size_t image_size, esp
     assert(serial.recovery || serial.reserved);
     assert(serial.binary_received == SMALL_IMAGE_BYTES || serial.binary_received == FIRST_BLOCK_BYTES);
     assert(serial.image_written == 0 && strstr(serial.output, "UOTA READY\n"));
+    assert(serial.chip_validation_calls == 1);
     ++serial.begin_calls;
     *handle = 1;
+    return ESP_OK;
+}
+
+esp_err_t bootloader_common_check_chip_validity(const esp_image_header_t *header, esp_image_type type)
+{
+    assert(header && type == ESP_IMAGE_APPLICATION && !serial.begin_calls && !serial.write_calls);
+    ++serial.chip_validation_calls;
+    const uint16_t maximum = header->max_chip_rev_full;
+    if (header->chip_id != ESP_CHIP_ID_ESP32S3 || CHIP_REVISION < header->min_chip_rev_full ||
+        (maximum != 0 && maximum != UINT16_MAX && CHIP_REVISION > maximum && !serial.ignore_max_revision)) {
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
@@ -389,6 +406,46 @@ static void check_backup_preserved(const char *command, const uint8_t *data, siz
     assert(!serial.begin_calls && !serial.write_calls && !serial.abort_calls && !serial.boot_calls && !serial.restarted);
 }
 
+static void check_chip_revision_preflight(void)
+{
+    static const struct {
+        uint16_t minimum, maximum;
+        bool ignore_maximum, recovery, accepted;
+    } cases[] = {
+        { CHIP_REVISION + 1, 0, false, false, false },
+        { 0, CHIP_REVISION - 1, false, false, false },
+        { CHIP_REVISION + 1, 0, true, true, false },
+        { CHIP_REVISION, CHIP_REVISION, false, false, true },
+        { 0, UINT16_MAX, false, false, true },
+        { 0, CHIP_REVISION - 1, true, false, true },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint8_t image[SMALL_IMAGE_BYTES];
+        make_image(image, sizeof(image));
+        esp_image_header_t header;
+        memcpy(&header, image, sizeof(header));
+        header.min_chip_rev_full = cases[i].minimum;
+        header.max_chip_rev_full = cases[i].maximum;
+        memcpy(image, &header, sizeof(header));
+
+        memset(&serial, 0, sizeof(serial));
+        serial.ignore_max_revision = cases[i].ignore_maximum;
+        serial.recovery = cases[i].recovery;
+        drive_bytes(BEGIN_SMALL, image, sizeof(image));
+        assert(serial.chip_validation_calls == 1);
+        assert(serial.reserve_calls == (serial.recovery ? 0u : 1u));
+        if (cases[i].accepted) {
+            assert(strcmp(serial.output, "UOTA READY\nUOTA DONE\n") == 0);
+            assert(serial.begin_calls == 1 && serial.write_calls == 1 && serial.boot_calls == 1 && serial.restarted);
+            assert(!serial.release_calls);
+        } else {
+            assert(strcmp(serial.output, "UOTA READY\nUOTA ERROR ESP_ERR_OTA_VALIDATE_FAILED\n") == 0);
+            assert(!serial.begin_calls && !serial.write_calls && !serial.abort_calls && !serial.boot_calls);
+            assert(!serial.restarted && serial.release_calls == serial.reserve_calls && !serial.reserved);
+        }
+    }
+}
+
 static void check_invalid_prefixes(void)
 {
     const char invalid[] = "UOTA READY\nUOTA ERROR ESP_ERR_OTA_VALIDATE_FAILED\n";
@@ -527,6 +584,7 @@ int main(void)
     assert(serial.reserve_calls == 1 && !serial.begin_calls && !serial.release_calls && !serial.restarted);
 
     check_invalid_prefixes();
+    check_chip_revision_preflight();
     uint8_t small[SMALL_IMAGE_BYTES], large[LARGE_IMAGE_BYTES];
     make_image(small, sizeof(small));
     make_image(large, sizeof(large));
@@ -566,6 +624,7 @@ int main(void)
     assert(!serial.reserve_calls && !serial.release_calls && serial.restarted && serial.boot_calls == 1);
     puts("USB OTA guard passed: refuse before flash, release after transfer errors, hold through reboot, bypass in recovery");
     puts("USB OTA preflight passed: missing, partial and malformed first blocks preserve the backup; valid blocks stream");
+    puts("USB OTA chip revision passed: application bounds and SDK maximum override checked before touching the backup");
 
     check_layout(false, false, false, "UOTA LAYOUT 1 65536 8323072 8388608 2097152 10485760 6291456\n");
     check_layout(false, true, false, "UOTA LAYOUT 1 65536 8323072 8388608 8323072 0 0\n");

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bootloader_common.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
@@ -113,8 +114,8 @@ static bool valid_app_prefix(size_t first_count, size_t image_size)
     memcpy(&first_segment, chunk + sizeof(header), sizeof(first_segment));
     memcpy(&descriptor_magic, chunk + descriptor_offset, sizeof(descriptor_magic));
 
-    if (header.magic != ESP_IMAGE_HEADER_MAGIC || header.chip_id != ESP_CHIP_ID_ESP32S3 ||
-        header.segment_count == 0 || header.segment_count > ESP_IMAGE_MAX_SEGMENTS || header.hash_appended > 1 ||
+    if (header.magic != ESP_IMAGE_HEADER_MAGIC || header.segment_count == 0 ||
+        header.segment_count > ESP_IMAGE_MAX_SEGMENTS || header.hash_appended > 1 ||
         first_segment.data_len < sizeof(esp_app_desc_t) || first_segment.data_len % 4 != 0 ||
         first_segment.data_len > image_size - descriptor_offset || descriptor_magic != ESP_APP_DESC_MAGIC_WORD) {
         return false;
@@ -124,7 +125,8 @@ static bool valid_app_prefix(size_t first_count, size_t image_size)
     const size_t segment_end = descriptor_offset + first_segment.data_len +
                                (header.segment_count - 1) * sizeof(esp_image_segment_header_t);
     const size_t checksum_end = (segment_end + 16) & ~(size_t)15;
-    return checksum_end + (header.hash_appended ? SHA256_SIZE : 0) <= image_size;
+    return checksum_end + (header.hash_appended ? SHA256_SIZE : 0) <= image_size &&
+           bootloader_common_check_chip_validity(&header, ESP_IMAGE_APPLICATION) == ESP_OK;
 }
 
 static esp_err_t receive_image(const esp_partition_t *target, size_t size,
