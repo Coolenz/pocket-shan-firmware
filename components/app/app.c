@@ -768,7 +768,7 @@ static void run_toy(void *arg)
         } else if (click == NOSE_DOUBLE_CLICK) {
             start_recording(&toy, AUDIO_STORE_MAX_SECONDS, now);
         }
-        nose_set_mode(&nose, nose_mode(&toy));
+        nose_set_mode_after_input(&nose, nose_mode(&toy), click);
         // Complete a physical recording gesture before applying a queued feed result in this tick.
         for (unsigned i = 0; i < feed_count; ++i) {
             interaction |= handle_command(&toy, &feed_commands[i], now, &last_mode, &poll, &stopped);

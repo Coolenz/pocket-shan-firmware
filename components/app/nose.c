@@ -10,6 +10,16 @@ void nose_set_mode(nose_t *nose, nose_mode_t mode)
     }
 }
 
+void nose_set_mode_after_input(nose_t *nose, nose_mode_t mode, nose_click_t click)
+{
+    if (click == NOSE_SINGLE_CLICK) {
+        // A pending press retained after a single click starts a separate gesture in the new mode.
+        nose->mode = mode;
+    } else {
+        nose_set_mode(nose, mode);
+    }
+}
+
 void nose_cancel_guide_click(nose_t *nose)
 {
     if (nose->mode == NOSE_GUIDING && nose->pending) {

@@ -19,10 +19,12 @@ static bool board_record_end_edge;
 static bool board_short_capture_succeeded;
 static uint32_t board_capture_sequence;
 static uint32_t board_next_guide_at;
+static bool board_starts_guiding, board_skips_click_deadline;
+static uint32_t board_guide_started_at, board_guide_stopped_at;
 static uint8_t board_flags, board_mode, board_mood;
 typedef enum {
     BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
-    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN,
+    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY,
 } board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
@@ -193,7 +195,14 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
     assert(board_running && period == pdMS_TO_TICKS(20));
     board_ms += 20;
     *wake += period;
-    if (board_scenario == BOARD_FEED) {
+    if (board_scenario == BOARD_CLICK_BOUNDARY) {
+        if (board_skips_click_deadline && board_ms == 420) {
+            // Model a late app poll at the boundary while the hardware still sees the next press.
+            board_ms += 20;
+            *wake += period;
+        }
+        if (board_ms == 920) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_FEED) {
         if (board_ms == 60) {
             assert(enqueue_feed(CMD_FEED_APPLY, 80, TOY_HAPPY) == ESP_OK);
         }
@@ -231,6 +240,9 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
     }
     if (board_scenario == BOARD_FEED) {
         return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 60 };
+    }
+    if (board_scenario == BOARD_CLICK_BOUNDARY) {
+        return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 440 || (board_starts_guiding && now == 500) };
     }
     if (board_scenario == BOARD_RECORD_END) {
         const bool pressed = board_record_end_edge ? now == 200 || now == 600 || now == 620 : now == 220;
@@ -347,7 +359,16 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         return;
     }
     assert(board_running);
-    if (channel == CONNECTIVITY_BLE_STATE) board_flags = packet[10] & (16 | 32);
+    if (channel == CONNECTIVITY_BLE_STATE) {
+        board_flags = packet[10] & (16 | 32);
+        if (board_scenario == BOARD_CLICK_BOUNDARY) {
+            if (packet[1] == TOY_CALIBRATE && board_guide_started_at == UINT32_MAX) {
+                board_guide_started_at = board_ms;
+            } else if (packet[1] == TOY_IDLE && board_guide_started_at != UINT32_MAX && board_guide_stopped_at == UINT32_MAX) {
+                board_guide_stopped_at = board_ms;
+            }
+        }
+    }
     if (channel == CONNECTIVITY_BLE_EMOTION_PROFILE) {
         board_mode = packet[2];
         board_mood = packet[1];
@@ -610,6 +631,33 @@ static void check_capture_between_polls(bool captured)
     board_running = false;
 }
 
+static void check_nose_press_after_click_boundary(bool starts_guiding, bool late_poll)
+{
+    board_scenario = BOARD_CLICK_BOUNDARY;
+    board_starts_guiding = starts_guiding;
+    board_skips_click_deadline = late_poll;
+    board_guide_started_at = board_guide_stopped_at = UINT32_MAX;
+    board_ms = 0;
+    ++current_session;
+    board_running = true;
+    board_recording = false;
+    board_breath_reports = board_observations = 0;
+    const unsigned previous_starts = record_starts, previous_stops = record_stops;
+    if (starts_guiding) {
+        const uint8_t start[] = {WIRE_VERSION, CMD_START};
+        assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
+    }
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+
+    const uint32_t first_click_at = late_poll ? 440 : 420;
+    assert(board_ms == 920 && !queued && board_breath_reports == 0 && board_observations == 0);
+    assert(board_guide_started_at == (starts_guiding ? 0 : first_click_at));
+    assert(board_guide_stopped_at == (starts_guiding ? first_click_at : 840));
+    assert(board_recording == starts_guiding && board_mode == (starts_guiding ? MODE_RECORD : MODE_IDLE));
+    assert(record_starts == previous_starts + starts_guiding && record_stops == previous_stops);
+    board_running = false;
+}
+
 static void check_audio_metadata_transfer(void)
 {
     const uint8_t legacy[] = {TRANSFER_METADATA, 42, 0, 0, 0};
@@ -709,6 +757,10 @@ int main(void)
     check_nose_press_at_recording_end(false);
     check_capture_between_polls(true);
     check_capture_between_polls(false);
+    check_nose_press_after_click_boundary(true, false);
+    check_nose_press_after_click_boundary(true, true);
+    check_nose_press_after_click_boundary(false, false);
+    check_nose_press_after_click_boundary(false, true);
     check_archive_startup();
     check_restart_finishes_current_breath();
     check_audio_metadata_transfer();
@@ -719,6 +771,7 @@ int main(void)
     puts("Guide disconnect passed: stale stops never sample early, an interrupted stop leaves guiding active");
     puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
+    puts("Nose boundary passed: a later independent press follows the new mode even when the deadline poll is late");
     puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");
     puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");
     return 0;
