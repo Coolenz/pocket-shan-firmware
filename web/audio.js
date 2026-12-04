@@ -181,9 +181,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     clips.disabled = !canManageFiles || !directoryCurrent || !connection.files.length;
     const file = selectedFile(connection);
     const paused = pausedTransfer(connection, file);
+    const receiptAction = connection?.usbCapture ? '检查 USB 录音状态' : '重试设备确认';
     download.disabled = clips.disabled || !file?.bytes;
     download.textContent = canRetryArchive(connection, file) || paused?.blob ? '重试保存到本机' :
-      pendingReceipt(connection, file) ? '重试设备确认' :
+      pendingReceipt(connection, file) ? receiptAction :
       canResume(connection, file) || paused ? '继续下载' : '蓝牙下载';
     deleteClip.hidden = !connection?.supportsDeletion || !connection.deletionStatus;
     deleteClip.disabled = deleteClip.hidden || clips.disabled || Boolean(deletion) || guiding || !file?.acknowledged ||
@@ -385,9 +386,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   }
 
-  function exchange(current, request, writeSettled) {
+  function exchange(current, request, writeSettled, canWrite) {
     return enqueueGatt(async () => {
       check(current);
+      if (canWrite && !canWrite()) return;
       try {
         await current.transfer.writeValueWithResponse(request);
       } finally {
@@ -440,9 +442,22 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     clipInfo.hidden = !clipInfo.textContent;
   }
 
+  function receiptStatus(current, file, label) {
+    const selected = selectedFile(current);
+    if (selected?.id === file.id && selected.bytes === file.bytes) transferStatus(label);
+  }
+
+  function waitForUsbReceipt(current, file, receipt) {
+    if (!current.usbCapture) return false;
+    receipt.waitingForUsb = true;
+    receiptStatus(current, file, '已存入本机录音库。USB 原声录音结束后将自动确认。');
+    return true;
+  }
+
   async function acknowledgeDelivery(current, file) {
     const receipt = pendingReceipt(current, file);
-    if (!receipt) return;
+    if (!receipt || !isConnection(current) || waitForUsbReceipt(current, file, receipt)) return;
+    receipt.waitingForUsb = false;
     const deviceId = current.session.device.id;
     let reply;
     try {
@@ -454,20 +469,25 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
           clearLocalCopy(current, file, receipt.digest);
           const selected = selectedFile(current);
-          if (selected?.id === file.id) renderClipInfo(selected);
-          transferStatus('无法确认本机录音，请重新下载。');
+          if (selected?.id === file.id && selected.bytes === file.bytes) renderClipInfo(selected);
+          receiptStatus(current, file, '无法确认本机录音，请重新下载。');
           return;
         }
         let finishWrite;
         const write = new Promise((resolve) => { finishWrite = resolve; });
         // The board records the receipt on write. A stalled read must not keep the copy locked.
-        reply = exchange(current, clipRequest(4, file, true), finishWrite);
+        reply = exchange(current, clipRequest(4, file, true), finishWrite, () =>
+          pendingReceipt(current, file) === receipt &&
+          current.files?.some(({ id, bytes }) => id === file.id && bytes === file.bytes) &&
+          !waitForUsbReceipt(current, file, receipt));
         await Promise.race([write, reply]);
       });
       if (!reply) return;
       const response = await reply;
+      if (!response) return;
       if (response.byteLength !== 1 || response.getUint8(0) !== 1) throw new Error('设备未返回下载确认');
       check(current);
+      if (pendingReceipt(current, file) !== receipt) return;
       setPendingReceipt(current, file);
       file.acknowledged = true;
       const selected = selectedFile(current);
@@ -475,13 +495,13 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         selected.acknowledged = true;
         renderClipInfo(selected);
       }
-      transferStatus('已存入本机录音库，设备已确认。');
+      receiptStatus(current, file, '已存入本机录音库，设备已确认。');
     } catch (error) {
-      if (connection === current) {
+      if (isConnection(current) && pendingReceipt(current, file) === receipt && !waitForUsbReceipt(current, file, receipt)) {
         if (error?.name === 'RecordingRemovalBusyError') {
-          transferStatus('这段录音正在另一个操作中处理。稍后可重试设备确认。');
+          receiptStatus(current, file, '这段录音正在另一个操作中处理。稍后可重试设备确认。');
         } else {
-          transferStatus(reply ? '已存入本机录音库。设备确认未完成，可以重试。' :
+          receiptStatus(current, file, reply ? '已存入本机录音库。设备确认未完成，可以重试。' :
             '暂时无法核对本机录音，可以重试。');
         }
       }
@@ -1154,8 +1174,27 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       !pendingDeletion(current) && hasCurrentDirectory(current);
   }
 
+  async function retryDeferredReceipt(current, file) {
+    current.working = true;
+    controls();
+    try {
+      await acknowledgeDelivery(current, file);
+    } finally {
+      if (isConnection(current)) {
+        current.working = false;
+        controls();
+        maybeTransfer(current);
+      }
+    }
+  }
+
   function maybeTransfer(current) {
     if (!canTransfer(current)) return;
+    const deferred = !current.usbCapture && current.files.find((file) => pendingReceipt(current, file)?.waitingForUsb);
+    if (deferred) {
+      void retryDeferredReceipt(current, deferred);
+      return;
+    }
     const selected = selectedFile(current);
     if (matchesFile(current, selected)) {
       const active = downloadState;
@@ -1410,6 +1449,17 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
       if (pendingReceipt(current, file)) {
         controls();
+        if (current.usbCapture) {
+          try {
+            await enqueueGatt(() => {
+              check(current);
+              return readStatus(current);
+            }, current.link);
+          } catch {
+            if (isConnection(current)) transferStatus('暂时无法读取 USB 原声录音状态，可以重试。');
+            return;
+          }
+        }
         await acknowledgeDelivery(current, file);
         return;
       }

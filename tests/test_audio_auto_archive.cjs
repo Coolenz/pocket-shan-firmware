@@ -134,7 +134,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
   beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2,
-  hashRecording } = {}) {
+  hashRecording, usbCapture = () => false } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -145,6 +145,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const files = new Map();
   const colors = new Map();
   const receipts = new Set();
+  const receiptCommands = [];
   const writes = [];
   const commands = [];
   const archive = [];
@@ -260,7 +261,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   function snapshot(extraFlags = 0) {
     const data = new DataView(new ArrayBuffer(16));
     data.setUint8(0, 1);
-    data.setUint8(1, 1 | 8 | 16 | 32 | (recordingColors ? 64 : 0) | extraFlags);
+    data.setUint8(1, 1 | 8 | 16 | 32 | (recordingColors ? 64 : 0) | (usbCapture() ? 128 : 0) | extraFlags);
     data.setUint16(2, files.size, true);
     data.setUint32(4, getFreeBytes(), true);
     data.setUint32(8, Math.max(0, ...files.keys()), true);
@@ -303,6 +304,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     let request;
     transfer.writeValueWithResponse = async (bytes) => {
       request = bytes instanceof DataView ? bytes : view(bytes);
+      if (request.getUint8(0) === 4) receiptCommands.push(request.getUint32(1, true));
       if (request.getUint8(0) === 7) {
         assert.equal(request.byteLength, 5);
         digestQueries.push(request.getUint32(1, true));
@@ -404,7 +406,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
 
   return {
     archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, digestQueries, directoryReads, el, enqueueGatt, files,
-    metadataReads, receipts,
+    metadataReads, receipts, receiptCommands,
     markRemoved: (...key) => removalMarkers.add(removalKey(...key)),
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
     withRemovalLock: context.audioArchive.withRemovalLock,
@@ -2125,6 +2127,134 @@ test('one failed acknowledgement does not block new or older clips and remains r
   assert.deepEqual(panel.writes.at(-1), ['ACK', 8]);
   assert.doesNotMatch(failedOption.textContent, /待设备确认/);
   assert.equal(panel.el('audio-delete').disabled, false);
+});
+
+test('USB capture defers every pending receipt and confirms them when 0005 reports idle', async () => {
+  let busy = true;
+  const panel = makePanel({ usbCapture: () => busy });
+  const recordings = new Map([[7, recording(0x31)], [8, recording(0x32)]]);
+  for (const [id, bytes] of recordings) panel.files.set(id, bytes);
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => panel.archive.length === 2 && !download.disabled, 'BLE did not finish both downloads during USB capture');
+  assert.deepEqual(panel.receiptCommands, [], 'no receipt write during active USB capture');
+  assert.match(panel.el('audio-transfer-status').textContent, /USB.*结束后/);
+  assert.equal(download.textContent, '检查 USB 录音状态');
+  assert.equal(panel.el('audio-delete').disabled, true);
+  for (const { id, blob } of panel.archive) {
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()), recordings.get(id));
+  }
+  const windows = panel.windows.slice();
+  const reads = panel.reads.slice();
+
+  // Receipt recovery must finish already archived recordings even with automatic receive disabled.
+  const automatic = panel.el('audio-auto-receive');
+  automatic.checked = false;
+  automatic.emit('change');
+  busy = false;
+  panel.notify();
+  panel.notify();
+  await until(() => panel.receipts.size === 2 && !download.disabled, 'the released USB capture did not flush the receipts');
+  assert.deepEqual(panel.receiptCommands.slice().sort(), [7, 8]);
+  assert.deepEqual(panel.windows, windows);
+  assert.deepEqual(panel.reads, reads);
+  assert.equal(panel.archive.length, 2);
+});
+
+test('the pending receipt button reads status when the USB completion notification is missing', async () => {
+  let busy = true;
+  const panel = makePanel({ usbCapture: () => busy });
+  panel.files.set(7, recording(0x36));
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && panel.archive.length === 1, 'archived USB-period clip was not available');
+  const windows = panel.windows.slice();
+  const statusReads = panel.statusReads;
+
+  await download.emit('click');
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.equal(panel.statusReads, statusReads + 1);
+  assert.equal(download.textContent, '检查 USB 录音状态');
+  busy = false;
+  await download.emit('click');
+  assert.equal(panel.statusReads, statusReads + 2);
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.deepEqual(panel.windows, windows);
+  assert.equal(panel.receipts.has(7), true);
+});
+
+test('a failed USB-deferred receipt is left for manual retry on the same connection', async () => {
+  let busy = true;
+  let fail = true;
+  const panel = makePanel({ usbCapture: () => busy, failReceipt: (id) => id === 7 && fail });
+  panel.files.set(7, recording(0x37));
+  panel.files.set(8, recording(0x47));
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && panel.archive.length === 2, 'recordings were not saved during USB capture');
+  const clips = panel.el('audio-clips');
+  clips.value = '7';
+  clips.emit('change');
+  const windows = panel.windows.slice();
+  busy = false;
+  panel.notify();
+  await until(() => panel.receiptCommands.length === 2 && !download.disabled, 'each deferred receipt did not try once');
+  panel.notify();
+  panel.notify();
+  await panel.enqueueGatt(async () => {});
+  assert.deepEqual(panel.receiptCommands.slice().sort(), [7, 8]);
+  assert.equal(panel.receipts.has(8), true);
+  assert.match(panel.el('audio-transfer-status').textContent, /设备确认未完成/);
+  assert.equal(download.textContent, '重试设备确认');
+  fail = false;
+  await download.emit('click');
+  assert.deepEqual(panel.receiptCommands.slice().sort(), [7, 7, 8]);
+  assert.deepEqual(panel.windows, windows);
+  assert.equal(panel.receipts.has(7), true);
+});
+
+test('USB completion does not acknowledge a recording removed from the local archive while waiting', async () => {
+  let busy = true;
+  const panel = makePanel({ usbCapture: () => busy });
+  panel.files.set(7, recording(0x38));
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && panel.archive.length === 1, 'recording was not saved during USB capture');
+  const windows = panel.windows.slice();
+  const [{ deviceId, id, digest }] = panel.archive.splice(0);
+  panel.markRemoved(deviceId, id, digest);
+  busy = false;
+  panel.notify();
+  await until(() => download.textContent === '蓝牙下载' && !download.disabled, 'missing local copy remained pending');
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.deepEqual(panel.windows, windows);
+  assert.equal(panel.el('audio-delete').disabled, true);
+});
+
+test('a USB capture starting during local receipt verification still defers the write', async () => {
+  let busy = false;
+  let verifying = false;
+  const release = deferred();
+  const panel = makePanel({ usbCapture: () => busy, beforeArchiveRead: async (_deviceId, _id, digest) => {
+    if (!digest || verifying) return;
+    verifying = true;
+    await release.promise;
+  } });
+  panel.files.set(7, recording(0x39));
+  await panel.connect();
+  await until(() => verifying, 'download never reached the local verification');
+  busy = true;
+  panel.notify();
+  release.resolve();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled, 'waiting receipt should leave the panel usable');
+  assert.deepEqual(panel.receiptCommands, []);
+  const windows = panel.windows.slice();
+  busy = false;
+  panel.notify();
+  await until(() => panel.receipts.has(7), 'receipt did not resume after USB capture');
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.deepEqual(panel.windows, windows);
 });
 
 test('a reconnect verifies an unacknowledged recording again before retrying the device receipt', async () => {
