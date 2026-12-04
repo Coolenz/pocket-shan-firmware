@@ -1,11 +1,12 @@
 """Exercise USB recording over an in-memory serial transport."""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import errno
 from io import BytesIO, StringIO
 from pathlib import Path
 import struct
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -263,6 +264,105 @@ class UsbRecordTest(unittest.TestCase):
         for response in (b"", AUDIO_HEADER + b"\x00\x00"):
             with self.subTest(response=response):
                 self.assert_record_fails(response + b"UOTA ERROR ESP_ERR_TIMEOUT\n", "ESP_ERR_TIMEOUT")
+
+    def test_cli_removes_partial_wav_after_write_failure(self):
+        def broken_write(file, recording):
+            file.write(b"RIFF partial")
+            self.assertFalse(self.output.exists())
+            raise OSError("disk write failed")
+
+        with patch.object(usb_record, "write_wav", side_effect=broken_write):
+            self.assert_save_fails(error="disk write failed")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_cli_removes_partial_wav_after_close_failure(self):
+        with patch.object(usb_record, "NamedTemporaryFile", self.staged_wav(close_error=True)):
+            self.assert_save_fails(error="disk close failed")
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_cli_preserves_existing_and_newly_claimed_destinations(self):
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"existing WAV")
+        record = self.assert_save_fails(error="录音文件已存在")
+        record.assert_not_called()
+        self.assertEqual(self.output.read_bytes(), b"existing WAV")
+
+        self.output.unlink()
+
+        def competing_capture(port):
+            self.output.write_bytes(b"concurrent WAV")
+            return 48000, 3, b"\x40\x00\x80"
+
+        record = self.assert_save_fails(error=f"录音文件已存在：{self.output}", during_record=competing_capture)
+        record.assert_called_once_with(PORT)
+        self.assertEqual(self.output.read_bytes(), b"concurrent WAV")
+
+    def test_cli_preserves_a_destination_created_between_close_and_publication(self):
+        def competing_write():
+            self.output.write_bytes(b"independent WAV")
+
+        for close_error in (False, True):
+            with self.subTest(close_error=close_error):
+                self.output.unlink(missing_ok=True)
+                error = "disk close failed" if close_error else f"录音文件已存在：{self.output}"
+                with patch.object(usb_record, "NamedTemporaryFile", self.staged_wav(competing_write, close_error)):
+                    self.assert_save_fails(error=error)
+                self.assertEqual(self.output.read_bytes(), b"independent WAV")
+                self.assertEqual(list(self.output.parent.iterdir()), [self.output])
+
+    def test_posix_fallback_for_unsupported_links_saves_and_preserves_existing_wav(self):
+        self.output.parent.mkdir()
+        staged = self.output.parent / "stage.tmp"
+        staged.touch()
+        recording = (48000, 3, b"\x40\x00\x80")
+        with patch.object(Path, "hardlink_to", side_effect=OSError(errno.EOPNOTSUPP, "link unsupported")):
+            usb_record.publish_posix_wav(staged, self.output, recording)
+            with self.assertRaises(FileExistsError):
+                usb_record.publish_posix_wav(staged, self.output, (48000, 3, b"replacement"))
+        with wave.open(str(self.output), "rb") as wav:
+            self.assertEqual(wav.getparams()[:5], (1, 3, 48000, 1, "NONE"))
+            self.assertEqual(wav.readframes(1), recording[2])
+
+    def test_cli_reports_when_the_staged_wav_cannot_be_removed(self):
+        with (patch.object(usb_record, "NamedTemporaryFile", self.staged_wav(close_error=True)),
+              patch.object(Path, "unlink", side_effect=PermissionError("access denied"))):
+            self.assert_save_fails(error="disk close failed。清理暂存文件")
+        self.assertIn("access denied", self.stderr.getvalue())
+        self.assertFalse(self.output.exists())
+        self.assertEqual(len(list(self.output.parent.glob(".usb-record-*.tmp"))), 1)
+
+    def staged_wav(self, after_close=None, close_error=False):
+        class Staged:
+            def __init__(self, file):
+                self.file = file
+
+            def __enter__(self):
+                return self.file
+
+            def __exit__(self, *_):
+                self.file.close()
+                if after_close is not None:
+                    after_close()
+                if close_error:
+                    raise OSError("disk close failed")
+
+        def open_file(**kwargs):
+            return Staged(NamedTemporaryFile(**kwargs))
+
+        return open_file
+
+    def assert_save_fails(self, *, error, during_record=None):
+        self.stderr = StringIO()
+        recording = (48000, 3, b"\x40\x00\x80")
+        with (patch.object(usb_record, "record", return_value=recording, side_effect=during_record) as record,
+              patch.object(sys, "argv", ["usb_record.py", "--port", PORT, str(self.output)]),
+              redirect_stderr(self.stderr), self.assertRaises(SystemExit) as exit_error):
+            usb_record.main()
+        self.assertEqual(exit_error.exception.code, 1)
+        self.assertIn(error, self.stderr.getvalue())
+        return record
 
     def test_microphone_busy_and_legacy_errors_explain_the_next_action(self):
         for code, message in (

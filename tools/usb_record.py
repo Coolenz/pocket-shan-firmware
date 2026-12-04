@@ -1,9 +1,13 @@
 """Record ten seconds of PCM from the ESP32-S3 microphone over USB."""
 
 import argparse
+import errno
 from io import BytesIO
+import os
 from pathlib import Path
 import re
+import sys
+from tempfile import NamedTemporaryFile
 import time
 import wave
 
@@ -120,6 +124,64 @@ def write_wav(output, recording):
         wav.writeframes(samples)
 
 
+def write_exclusive_wav(output, recording):
+    pending = output.open("xb")
+    created = None
+    try:
+        with pending as file:
+            created = os.fstat(file.fileno())
+            write_wav(file, recording)
+    except BaseException as error:
+        try:
+            if created is not None and os.path.samestat(created, output.lstat()):
+                output.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup:
+            raise OtaError(f"无法保存 WAV {output}：{error}。清理不完整文件失败：{cleanup}") from error
+        raise
+
+
+def publish_posix_wav(staged, output, recording):
+    try:
+        output.hardlink_to(staged)
+    except OSError as error:
+        if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS}:
+            raise
+        # Preserve support for filesystems that cannot create hard links.
+        write_exclusive_wav(output, recording)
+
+
+def save_wav(output, recording):
+    staged = None
+    try:
+        with NamedTemporaryFile(mode="wb", prefix=".usb-record-", suffix=".tmp", dir=output.parent, delete=False) as file:
+            staged = Path(file.name)
+            write_wav(file, recording)
+        if os.name == "nt":
+            # Windows rename does not replace an existing path and also works on FAT/exFAT.
+            staged.rename(output)
+            staged = None
+        else:
+            publish_posix_wav(staged, output, recording)
+    except BaseException as error:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError as cleanup:
+                raise OtaError(f"无法保存 WAV {output}：{error}。清理暂存文件 {staged} 失败：{cleanup}") from error
+        if isinstance(error, FileExistsError):
+            raise FileExistsError(f"录音文件已存在：{output}") from error
+        if isinstance(error, (OSError, wave.Error)):
+            raise OtaError(f"无法保存 WAV {output}：{error}") from error
+        raise
+    if staged is not None:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError as cleanup:
+            print(f"录音已保存。清理暂存文件 {staged} 失败：{cleanup}", file=sys.stderr)
+
+
 def record_wav(port):
     locator = OtaPort(port)
     if not locator.has_usb_serial:
@@ -141,8 +203,7 @@ def main():
             raise FileExistsError(f"录音文件已存在：{args.output}")
         recording = record(args.port)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        with args.output.open("xb") as file:
-            write_wav(file, recording)
+        save_wav(args.output, recording)
         print(f"录音已保存：{args.output.resolve()}")
     except (OtaError, OSError) as error:
         parser.exit(1, f"录音失败：{error}\n")
