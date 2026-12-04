@@ -607,6 +607,26 @@ static void check_recording_start(void)
     puts("Audio store passed: preparation failures stay unconfirmed and an immediate stop still saves captured audio");
 }
 
+static void check_low_recording_space(void)
+{
+    enum { SECONDS = 3, FRAMES = SECONDS * 1000 / FRAME_MS };
+    assert(audio_store_status().free_bytes == 17599);
+    check_recording(1, 3, LONG_FRAMES);
+    check_receipt(1, true);
+    assert(audio_store_record(SECONDS + 1, 1) == ESP_ERR_NO_MEM && !pending_task);
+    assert(audio_store_record_available(1, recording_color) == ESP_OK);
+    finish_task();
+    check_idle(2, 2, ESP_OK);
+    check_recording(2, 1, FRAMES);
+    check_color(2, recording_color);
+    check_recording(1, 3, LONG_FRAMES);
+    assert(audio_store_delete(1) == ESP_OK);
+    assert(audio_store_record(SECONDS + 1, 3) == ESP_OK);
+    finish_task();
+    check_idle(2, 3, ESP_OK);
+    check_recording(3, 3, (SECONDS + 1) * 1000 / FRAME_MS);
+}
+
 static void check_ota_mutation_guard(void)
 {
     assert(audio_store_record(1, 3) == ESP_OK);
@@ -959,6 +979,16 @@ int main(int argc, char **argv)
     finish_task();
     if (strcmp(argv[1], "record") == 0) {
         record();
+    } else if (strcmp(argv[1], "seed-low-space") == 0) {
+        assert(audio_store_record_available(3, NULL) == ESP_OK);
+        finish_task();
+        assert(audio_store_acknowledge(1, check_recording(1, 3, LONG_FRAMES)) == ESP_OK);
+    } else if (strcmp(argv[1], "low-space") == 0) {
+        check_low_recording_space();
+    } else if (strcmp(argv[1], "no-space") == 0) {
+        assert(audio_store_status().free_bytes == 4399);
+        assert(audio_store_record_available(1, recording_color) == ESP_ERR_NO_MEM && !pending_task);
+        check_idle(0, 0, ESP_ERR_NO_MEM);
     } else if (strcmp(argv[1], "start") == 0) {
         check_recording_start();
     } else if (strcmp(argv[1], "ota-mutations") == 0) {

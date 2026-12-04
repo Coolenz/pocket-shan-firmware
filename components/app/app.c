@@ -288,7 +288,10 @@ static void start_recording(toy_t *toy, unsigned seconds, uint32_t now)
         return;
     }
     record_request_error = ESP_OK;
-    if (audio_store_record_with_color(seconds, toy->emotion, toy->color_target.channel) == ESP_OK) {
+    // A nose gesture has no requested duration. Use what fits in the recording partition.
+    const esp_err_t result = seconds ? audio_store_record_with_color(seconds, toy->emotion, toy->color_target.channel)
+                                     : audio_store_record_available(toy->emotion, toy->color_target.channel);
+    if (result == ESP_OK) {
         toy_set_recording(toy, true, false, now);
     }
 }
@@ -766,7 +769,7 @@ static void run_toy(void *arg)
                 toy_start(&toy, now);
             }
         } else if (click == NOSE_DOUBLE_CLICK) {
-            start_recording(&toy, AUDIO_STORE_MAX_SECONDS, now);
+            start_recording(&toy, 0, now);
         }
         nose_set_mode_after_input(&nose, nose_mode(&toy), click);
         // Complete a physical recording gesture before applying a queued feed result in this tick.

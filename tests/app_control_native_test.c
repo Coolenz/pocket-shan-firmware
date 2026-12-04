@@ -8,7 +8,7 @@
 static uint32_t current_session;
 static command_t pending;
 static bool queued;
-static unsigned record_starts, record_stops;
+static unsigned record_starts, available_record_starts, record_stops;
 static unsigned metadata_color_reads;
 static esp_err_t metadata_color_result;
 static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
@@ -69,6 +69,12 @@ esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const
     }
     ++record_starts;
     return ESP_OK;
+}
+
+esp_err_t audio_store_record_available(uint8_t emotion, const uint8_t rgb[3])
+{
+    ++available_record_starts;
+    return audio_store_record_with_color(AUDIO_STORE_MAX_SECONDS, emotion, rgb);
 }
 
 esp_err_t audio_store_stop(void)
@@ -500,8 +506,10 @@ static void check_nose_recording_precedes_queued_feed(void)
     board_running = true;
     assert(enqueue_feed(CMD_FEED_START, 80, 0) == ESP_OK);
     const unsigned previous_starts = record_starts;
+    const unsigned previous_available_starts = available_record_starts;
     if (setjmp(board_done) == 0) run_toy(&ready_storage);
     assert(board_ms == 80 && !queued && board_recording && record_starts == previous_starts + 1);
+    assert(available_record_starts == previous_available_starts + 1);
     expect_feed(FEED_ENDED, 80);
     assert(board_mood == TOY_CALM && board_mode == MODE_RECORD);
     board_running = false;

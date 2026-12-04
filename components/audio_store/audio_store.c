@@ -1026,16 +1026,8 @@ static void recorder(void *arg)
     vTaskDelete(NULL);
 }
 
-esp_err_t audio_store_record(unsigned seconds, uint8_t emotion)
+static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t emotion, const uint8_t rgb[3])
 {
-    return audio_store_record_with_color(seconds, emotion, NULL);
-}
-
-esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3])
-{
-    if (seconds == 0 || seconds > AUDIO_STORE_MAX_SECONDS) {
-        return ESP_ERR_INVALID_ARG;
-    }
     xSemaphoreTake(lock, portMAX_DELAY);
     if (status.usb_capture) {
         xSemaphoreGive(lock);
@@ -1043,11 +1035,15 @@ esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const
     }
     esp_err_t result = ESP_OK;
     const uint32_t high_water = status.latest_id > deleted_id ? status.latest_id : deleted_id;
+    const unsigned available_seconds = status.free_bytes / SPACE_PER_SECOND;
+    if (fit_available && seconds > available_seconds) {
+        seconds = available_seconds;
+    }
     if (!status.ready || mounting || status.recording || update_reserved || recovery_pending) {
         result = ESP_ERR_INVALID_STATE;
     } else if (sequence_error != ESP_OK) {
         result = sequence_error;
-    } else if (status.free_bytes < seconds * SPACE_PER_SECOND) {
+    } else if (!seconds || seconds > available_seconds) {
         result = ESP_ERR_NO_MEM;
     } else if (high_water == UINT32_MAX) {
         result = ESP_ERR_INVALID_STATE;
@@ -1076,6 +1072,24 @@ esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const
     status.last_error = ESP_ERR_NO_MEM;
     xSemaphoreGive(lock);
     return ESP_ERR_NO_MEM;
+}
+
+esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3])
+{
+    if (seconds == 0 || seconds > AUDIO_STORE_MAX_SECONDS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return start_recording(seconds, false, emotion, rgb);
+}
+
+esp_err_t audio_store_record(unsigned seconds, uint8_t emotion)
+{
+    return audio_store_record_with_color(seconds, emotion, NULL);
+}
+
+esp_err_t audio_store_record_available(uint8_t emotion, const uint8_t rgb[3])
+{
+    return start_recording(AUDIO_STORE_MAX_SECONDS, true, emotion, rgb);
 }
 
 esp_err_t audio_store_stop(void)

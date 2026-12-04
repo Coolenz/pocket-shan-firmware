@@ -32,6 +32,8 @@ esp_err_t audio_store_init(void);
 esp_err_t audio_store_record(unsigned seconds, uint8_t emotion);
 // Copies the optional RGB value before starting asynchronous capture.
 esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3]);
+// Start the longest whole-second recording allowed by available space, up to AUDIO_STORE_MAX_SECONDS.
+esp_err_t audio_store_record_available(uint8_t emotion, const uint8_t rgb[3]);
 esp_err_t audio_store_stop(void);
 // Reserve the microphone before the USB capture starts, even on boards without the audio partition.
 bool audio_store_reserve_usb_capture(void);

@@ -82,6 +82,20 @@ class AudioStoreNativeTests(unittest.TestCase):
                 (audio / "capture.tmp").rename(audio / "recording.tmp")
                 (audio / "capture.intent").unlink()
 
+            low_space = seeded_store("low-space", "seed-low-space")
+            audio = low_space / "audio"
+            budget = 6 * 1024 * 1024 * 3 // 4 - 65536
+            used = sum(file.stat().st_size for file in audio.iterdir())
+            with (audio / "filler.bin").open("wb") as filler:
+                filler.truncate(budget - used - 17599)
+            run(low_space, "low-space")
+
+            no_space = output / "no-space"
+            (no_space / "audio").mkdir(parents=True)
+            with (no_space / "audio" / "filler.bin").open("wb") as filler:
+                filler.truncate(budget - 4399)
+            run(no_space, "no-space")
+
             def check_preserved(directory, scenario, *, fault=""):
                 audio = directory / "audio"
                 capture = audio / "capture.tmp"
