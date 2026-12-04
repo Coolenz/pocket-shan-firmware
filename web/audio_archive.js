@@ -1,7 +1,15 @@
 const audioArchive = (() => {
   const databaseName = 'liukanshan-audio';
   const storeName = 'recordings';
+  const localRemovalLocks = new Set();
   let opening;
+
+  class RecordingRemovalBusyError extends Error {
+    constructor() {
+      super('这段录音正在执行清理，请稍后再试。');
+      this.name = 'RecordingRemovalBusyError';
+    }
+  }
 
   function openDatabase() {
     if (!opening) {
@@ -100,7 +108,31 @@ const audioArchive = (() => {
     return entry;
   }
 
-  return { get, list, put };
+  async function withRemovalLock(deviceId, id, digest, operation) {
+    const key = [...recordingKey(deviceId, id), checkedDigest(digest)];
+    const name = `${databaseName}:${storeName}:removal:${JSON.stringify(key)}`;
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request === 'function') {
+      return locks.request(name, { mode: 'exclusive', ifAvailable: true }, (lock) => {
+        if (!lock) throw new RecordingRemovalBusyError();
+        return operation();
+      });
+    }
+
+    if (localRemovalLocks.has(name)) throw new RecordingRemovalBusyError();
+    localRemovalLocks.add(name);
+    try {
+      return await operation();
+    } finally {
+      localRemovalLocks.delete(name);
+    }
+  }
+
+  async function remove(deviceId, id, digest) {
+    return withRemovalLock(deviceId, id, digest, () => transact('readwrite', (store) => store.delete([deviceId, id, digest])));
+  }
+
+  return { get, list, put, remove, withRemovalLock };
 })();
 
 const audioCheckpoints = (() => {

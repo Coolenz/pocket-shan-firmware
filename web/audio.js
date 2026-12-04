@@ -34,6 +34,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const recordingConfirmationTimeout = 2500;
   const recordingStatusReadDelays = [150, ...audioRetryDelays];
   const recordingHintReadDelays = [250, ...audioRetryDelays];
+  const deletionResultWindow = 18000; // The board allows the final nose release before 15 seconds.
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
@@ -182,7 +183,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       pendingReceipt(connection, file) ? '重试设备确认' :
       canResume(connection, file) || paused ? '继续下载' : '蓝牙下载';
     deleteClip.hidden = !connection?.supportsDeletion || !connection.deletionStatus;
-    deleteClip.disabled = deleteClip.hidden || clips.disabled || guiding || !file?.acknowledged ||
+    deleteClip.disabled = deleteClip.hidden || clips.disabled || Boolean(deletion) || guiding || !file?.acknowledged ||
       !currentCopy(connection, file);
     cancelDeletion.hidden = !pending?.waiting;
     cancelDeletion.disabled = cancelDeletion.hidden || pending.canceling;
@@ -204,21 +205,25 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   function finishDeletion(request, label) {
+    if (deletion !== request) return;
     clearTimeout(request.timer);
+    clearTimeout(request.finalReadTimer);
     clearDeletionPoll(request);
     deletion = undefined;
-    deletionStatus(label);
+    request.resolve();
+    deletionStatus(!connection || connection.session.device.id === request.deviceId ? label : '');
     controls();
     maybeTransfer(connection);
   }
 
   function receiveDeletion(current, data) {
     const request = pendingDeletion(current);
-    if (!isConnection(current) || !request || data.byteLength !== 14 || data.getUint8(0) !== 1 ||
+    if (!isConnection(current) || !request?.sent || data?.byteLength !== 14 || data.getUint8(0) !== 1 ||
         data.getUint32(2, true) !== request.id || data.getUint32(6, true) !== request.token) return;
     const state = data.getUint8(1);
     if (state === 1) {
       if (request.source !== current.copySession) return;
+      confirmDeletionDelivery(request);
       clearDeletionPoll(request);
       request.waiting = true;
       deletionStatus(`删除录音 ${request.id}。请先松开鼻键，再长按 2 秒后松开，在 15 秒内完成确认。`);
@@ -245,16 +250,14 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     try {
       await enqueueGatt(async () => {
         check(current);
-        receiveDeletion(current, await current.deletionStatus.readValue());
+        if (deletion !== request) return;
+        const data = await current.deletionStatus.readValue();
+        if (deletion === request) receiveDeletion(current, data);
       }, current.link);
     } catch {
       // A transient read failure can leave the device's status available for the next check.
     }
     if (!isConnection(current) || deletion !== request) return;
-    if (Date.now() >= request.deadline) {
-      finishDeletion(request, '设备未返回删除结果，请查看录音列表。');
-      return;
-    }
     const delay = audioRetryDelays[nextRetry];
     if (request.source !== current.copySession || request.waiting || delay === undefined) return;
     request.pollTimer = setTimeout(() => {
@@ -265,12 +268,42 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }, delay);
   }
 
-  function scheduleDeletionCheck(request) {
+  function scheduleDeletionExpiry(request) {
     clearTimeout(request.timer);
-    request.timer = setTimeout(() => {
-      const current = connection;
-      if (pendingDeletion(current) === request) void checkDeletion(current, request);
-    }, Math.max(0, request.deadline - Date.now()));
+    clearTimeout(request.finalReadTimer);
+    request.timer = setTimeout(() => expireDeletion(request), deletionResultWindow);
+    if (request.sent) {
+      request.finalReadTimer = setTimeout(() => {
+        const current = connection;
+        if (pendingDeletion(current) === request && current.deletionStatus) void checkDeletion(current, request);
+      }, deletionResultWindow - 500);
+    }
+  }
+
+  function confirmDeletionDelivery(request) {
+    if (request.delivered) return;
+    request.delivered = true;
+    scheduleDeletionExpiry(request);
+  }
+
+  function expireDeletion(request) {
+    if (deletion !== request) return;
+    const current = connection;
+    if (request.sent && !request.delivered && request.source === current?.copySession && isConnection(current)) {
+      // A write may still be in flight. Disconnect its link before making the local copy removable.
+      const gatt = current.session.device.gatt;
+      try {
+        if (gatt.connected) gatt.disconnect();
+      } catch { /* Keep the lock if the browser could not close the link. */ }
+      if (gatt?.connected !== false) {
+        request.disconnectRequired = true;
+        deletionStatus('无法确认删除请求，请断开蓝牙连接以取消等待。');
+        return;
+      }
+      finishDeletion(request, '删除请求未获设备回应，已断开蓝牙。请重连查看录音列表。');
+      return;
+    }
+    finishDeletion(request, request.sent ? '设备未返回删除结果，请查看录音列表。' : '删除请求未发送，可以重试。');
   }
 
   function clearTransfer() {
@@ -844,58 +877,93 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   clips.addEventListener('change', () => {
     const file = selectedFile(connection);
+    const request = pendingDeletion(connection);
     if (!downloadState?.keepLocal && !matchesFile(connection, file)) {
       if (pausedTransfer(connection, file)) selectPausedTransfer(connection, file);
       else clearTransfer();
     }
-    controls();
+    if (request && !request.sent && file?.id !== request.id) {
+      finishDeletion(request, '所选录音已更改，请重新选择后清理。');
+    } else {
+      controls();
+    }
     void refreshMetadata(connection);
   });
 
-  deleteClip.addEventListener('click', async () => {
-    const current = connection;
-    const file = selectedFile(current);
-    const copy = currentCopy(current, file);
-    if (deleteClip.disabled || !copy) return;
-    current.working = true;
-    controls();
-    try {
-      const saved = await audioArchive.get(current.session.device.id, file.id, copy.digest);
-      check(current);
-      if (!saved || saved.bytes !== file.bytes) throw new Error('录音库中找不到完整录音');
-    } catch {
-      if (connection === current) {
-        current.copies.delete(file.id);
-        renderClipInfo(file);
-        deletionStatus('无法确认本机录音，请重新下载后再清理。');
-      }
+  async function submitDeletion(current, file, copy, request) {
+    const canSubmit = () => deletion === request && isConnection(current) && hasCurrentDirectory(current) &&
+      selectedFile(current) === file && currentCopy(current, file) === copy && file.acknowledged &&
+      current.initialized && current.ready && !current.working && !current.startRequest &&
+      !current.recording && !current.stopping && !guiding;
+    const selectionChanged = '录音或设备状态已更改，请重新核对后清理。';
+    if (!canSubmit()) {
+      finishDeletion(request, selectionChanged);
       return;
-    } finally {
-      current.working = false;
-      controls();
     }
-    if (deleteClip.disabled) return;
-    const token = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
-    const request = { deviceId: current.session.device.id, id: file.id, token,
-      source: current.copySession, deadline: Date.now() + 18000 };
-    if (matchesFile(current, file) && downloadState.blob) downloadState.keepLocal = true;
-    deletion = request;
-    deletionStatus('正在发送删除请求。');
-    controls();
-    scheduleDeletionCheck(request);
+    const saved = await audioArchive.get(request.deviceId, file.id, copy.digest).catch(() => undefined);
+    if (!canSubmit()) {
+      finishDeletion(request, selectionChanged);
+      return;
+    }
+    if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
+      current.copies.delete(file.id);
+      renderClipInfo(file);
+      finishDeletion(request, '无法确认本机录音，请重新下载后再清理。');
+      return;
+    }
     const command = packet(14, 0, 0, 0, 0, 0, 0, 0, 0);
     const fields = new DataView(command.buffer);
     fields.setUint32(2, file.id, true);
-    fields.setUint32(6, token, true);
-    const accepted = await send(command);
-    if (deletion !== request || connection !== current) return;
-    if (!accepted && !request.waiting) {
-      finishDeletion(request, '未能发送删除请求。');
-      return;
+    fields.setUint32(6, request.token, true);
+    try {
+      await enqueueGatt(() => {
+        if (!canSubmit()) return;
+        if (matchesFile(current, file) && downloadState.blob) downloadState.keepLocal = true;
+        request.sent = true;
+        deletionStatus('正在发送删除请求。');
+        scheduleDeletionExpiry(request);
+        return current.session.command.writeValueWithResponse(command);
+      }, current.link);
+      if (deletion === request && request.sent && isConnection(current)) confirmDeletionDelivery(request);
+    } catch {
+      // A transport failure can leave a valid request on the board.
+      if (deletion === request && request.sent && isConnection(current) && !request.waiting) {
+        deletionStatus('未收到删除请求的回应，正在核对设备结果。');
+      }
     }
-    request.deadline = Date.now() + 18000;
-    scheduleDeletionCheck(request);
-    if (!request.waiting) void checkDeletion(current, request, 0);
+    if (!request.sent) finishDeletion(request, selectionChanged);
+    else if (deletion === request && isConnection(current) && !request.waiting) void checkDeletion(current, request, 0);
+  }
+
+  async function holdDeletionLock(current, file, copy, request, finished) {
+    try {
+      await audioArchive.withRemovalLock(request.deviceId, file.id, copy.digest, async () => {
+        if (deletion !== request) return;
+        // Wait for the bounded result even if a browser storage or BLE operation stops responding.
+        void submitDeletion(current, file, copy, request).catch(() => {
+          if (!request.sent) finishDeletion(request, '无法确认本机录音，请重新下载后再清理。');
+        });
+        await finished;
+      });
+    } catch (error) {
+      finishDeletion(request, error?.name === 'RecordingRemovalBusyError' ?
+        '这段录音正在本机录音库或另一个页面中处理，请稍后再试。' : '无法锁定本机录音，请重试清理。');
+    }
+  }
+
+  deleteClip.addEventListener('click', () => {
+    const current = connection;
+    const file = selectedFile(current);
+    const copy = currentCopy(current, file);
+    if (deleteClip.disabled || deletion || !copy) return;
+    const token = crypto.getRandomValues(new Uint32Array(1))[0] || 1;
+    const request = { deviceId: current.session.device.id, id: file.id, token, source: current.copySession };
+    const finished = new Promise((resolve) => { request.resolve = resolve; });
+    deletion = request;
+    deletionStatus('正在核对本机录音。');
+    controls();
+    scheduleDeletionExpiry(request);
+    void holdDeletionLock(current, file, copy, request, finished);
   });
 
   cancelDeletion.addEventListener('click', async () => {
@@ -906,15 +974,20 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     controls();
     const command = packet(15, 0, 0, 0, 0);
     new DataView(command.buffer).setUint32(2, request.token, true);
-    const accepted = await send(command);
-    if (deletion !== request || connection !== current) return;
-    if (accepted) {
-      void checkDeletion(current, request);
-      return;
+    try {
+      await enqueueGatt(() => {
+        if (isConnection(current) && deletion === request && request.source === current.copySession && request.waiting) {
+          return current.session.command.writeValueWithResponse(command);
+        }
+      }, current.link);
+    } catch {
+      if (deletion === request && isConnection(current)) {
+        request.canceling = false;
+        deletionStatus('未能取消删除，请勿长按鼻键。');
+        controls();
+      }
     }
-    request.canceling = false;
-    deletionStatus('未能取消删除，请勿长按鼻键。');
-    controls();
+    if (deletion === request && isConnection(current)) void checkDeletion(current, request);
   });
 
   async function readBlock(current, file, offset) {
@@ -1413,7 +1486,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         const request = pendingDeletion(current);
         if (request) {
           if (current.deletionStatus) void checkDeletion(current, request);
-          else finishDeletion(request, '无法读取删除结果，请查看录音列表。');
+          else deletionStatus('无法读取删除结果，请查看录音列表。');
         }
         maybeTransfer(current);
       } catch (error) {
@@ -1447,9 +1520,15 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
       const request = pendingDeletion(current);
       if (request) {
-        clearDeletionPoll(request);
-        request.waiting = false;
-        deletionStatus('蓝牙已断开，重连后查看删除结果。');
+        if (request.disconnectRequired && !request.delivered) {
+          finishDeletion(request, '蓝牙已断开，重连后查看删除结果。');
+        } else if (request.sent) {
+          clearDeletionPoll(request);
+          request.waiting = false;
+          deletionStatus('蓝牙已断开，重连后查看删除结果。');
+        } else {
+          finishDeletion(request, '蓝牙已断开，删除请求未发送。');
+        }
       }
       controls();
       if (!section.hidden) message.textContent = '蓝牙已断开';

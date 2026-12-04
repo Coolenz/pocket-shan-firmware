@@ -142,7 +142,7 @@
           </div>
         </section>
         <section aria-labelledby="audio-library-title">
-          <h2 id="audio-library-title">本地录音</h2>
+          <h2 id="audio-library-title" tabindex="-1">本地录音</h2>
           <p id="audio-library-status" class="audio-status" role="status">正在读取本地录音…</p>
           <div id="audio-library-files" class="audio-library-files" hidden>
             <label>选择录音<select id="audio-library-select"></select></label>
@@ -151,8 +151,22 @@
             <div class="actions audio-saved-actions">
               <a id="audio-library-save" class="audio-save">保存到电脑</a>
               <button id="audio-library-use-memo" class="audio-save" type="button" hidden>用所选录音写纪要</button>
+              <button id="audio-library-remove" class="audio-save" type="button" aria-haspopup="dialog">删除本地录音</button>
             </div>
           </div>
+          <p id="audio-library-remove-result" class="audio-status audio-library-remove-feedback" role="status"></p>
+          <dialog id="audio-library-remove-dialog" class="audio-library-remove-dialog"
+                  aria-labelledby="audio-library-remove-title"
+                  aria-describedby="audio-library-remove-name audio-library-remove-description">
+            <h2 id="audio-library-remove-title">删除本地录音？</h2>
+            <p id="audio-library-remove-name" class="audio-library-remove-name"></p>
+            <p id="audio-library-remove-description">这会从此浏览器删除所选录音。需要保留音频时，可先保存到电脑。</p>
+            <p id="audio-library-remove-feedback" class="audio-library-remove-feedback" role="status"></p>
+            <div class="actions">
+              <button id="audio-library-remove-cancel" type="button" autofocus>取消</button>
+              <button id="audio-library-remove-confirm" type="button">确认删除</button>
+            </div>
+          </dialog>
         </section>
         <section id="audio-memo-panel" aria-labelledby="audio-memo-title" hidden>
           <h2 id="audio-memo-title">录音纪要</h2>

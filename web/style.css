@@ -67,6 +67,19 @@ dd { font-weight: 700; }
 .audio-auto-receive input { accent-color: var(--green); }
 .audio-library-files { margin-top: 10px; }
 .audio-library-files select { width: 100%; min-width: 0; }
+.audio-library-remove-dialog {
+  inline-size: min(26rem, calc(100% - 2rem)); padding: 1.2rem;
+  color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: 12px;
+}
+.audio-library-remove-dialog::backdrop { background: rgb(25 40 34 / 48%); }
+.audio-library-remove-dialog h2 { margin: 0 0 .55rem; font-size: 1.12rem; }
+.audio-library-remove-name { font-weight: 600; margin-bottom: .35rem; overflow-wrap: anywhere; }
+.audio-library-remove-dialog .actions { justify-content: flex-end; margin-top: 1rem; }
+.audio-library-remove-feedback:not(:empty) { margin-top: .65rem; overflow-wrap: anywhere; }
+.audio-library-remove-feedback:empty { margin: 0; }
+#audio-library-remove, #audio-library-remove-feedback { color: #8b3027; }
+#audio-library-remove-confirm { color: #fff; border-color: #8b3027; background: #8b3027; }
+#audio-library-remove-confirm:not(:disabled):hover { background: #70251d; }
 #audio-memo-generate, #audio-memo-status { margin-top: 10px; }
 .audio-memo-result { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
 .audio-memo-result label { color: var(--muted); font-size: .88rem; }

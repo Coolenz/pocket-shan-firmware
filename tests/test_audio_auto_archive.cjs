@@ -121,7 +121,8 @@ function checkpointFixture({ failAppend = false } = {}) {
 
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
-  onCommand = async () => {}, readDeletion = async () => undefined, getFreeBytes = () => 1024 ** 2 } = {}) {
+  onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
+  getFreeBytes = () => 1024 ** 2 } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -135,11 +136,16 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const writes = [];
   const commands = [];
   const archive = [];
+  const archiveReads = [];
+  const removalLocks = new Set();
+  const removalKey = (deviceId, id, digest) => JSON.stringify([deviceId, id, digest]);
   const windows = [];
   const streamStops = [];
   const reads = [];
   const setupLookups = [];
   let statusReads = 0;
+  let forcedDisconnects = 0;
+  let deletionStatus;
   const directoryReads = [];
   const metadataReads = [];
   const memoSelections = [];
@@ -192,11 +198,23 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     audioCheckpoints: checkpoints,
     audioArchive: {
       async get(deviceId, id, digest) {
+        archiveReads.push([deviceId, id, digest]);
+        await beforeArchiveRead(deviceId, id, digest);
         if (archiveUnavailable) throw new Error('IndexedDB unavailable');
         return archive.find((entry) => entry.deviceId === deviceId && entry.id === id &&
           (!digest || entry.digest === digest));
       },
       async list() { return [...archive]; },
+      async withRemovalLock(deviceId, id, digest, operation) {
+        const key = removalKey(deviceId, id, digest);
+        if (removalLocks.has(key)) throw Object.assign(new Error('Recording is locked'), { name: 'RecordingRemovalBusyError' });
+        removalLocks.add(key);
+        try {
+          return await operation();
+        } finally {
+          removalLocks.delete(key);
+        }
+      },
       async put(entry) {
         writes.push(['ARCHIVE START', entry.id]);
         if (archiveUnavailable) throw new Error('IndexedDB unavailable');
@@ -222,6 +240,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   function disconnect() {
+    if (context.session) context.session.device.gatt.connected = false;
     panel.disconnect(true);
     context.session = undefined;
   }
@@ -232,7 +251,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     blockUnavailable = () => false, directoryUnavailable = () => false,
     lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
-    const current = { device: { id: 'S3' }, command: { writeValueWithResponse: writeCommand } };
+    const gatt = { connected: true, disconnect() { ++forcedDisconnects; disconnect(); } };
+    const current = { device: { id: 'S3', gatt }, command: { writeValueWithResponse: writeCommand } };
     context.session = current;
     status = new Control();
     status.readValue = async () => {
@@ -337,6 +357,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     };
     const deletion = new Control();
     deletion.readValue = readDeletion;
+    deletionStatus = deletion;
     const characteristics = new Map([[5, status], [6, transfer], [9, deletion]]);
     if (!legacy) characteristics.set(7, stream);
     await panel.connect({ async getCharacteristic(id) {
@@ -348,10 +369,14 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   return {
-    archive, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files, metadataReads, receipts,
+    archive, archiveReads, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files, metadataReads, receipts,
+    withRemovalLock: context.audioArchive.withRemovalLock,
+    isRemovalLocked: (...key) => removalLocks.has(removalKey(...key)),
     memoSelections, reads, setupLookups, windows, streamStops, writes,
     get statusReads() { return statusReads; },
+    get forcedDisconnects() { return forcedDisconnects; },
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
+    notifyDeletion(value) { deletionStatus.value = value; deletionStatus.emit('characteristicvaluechanged'); },
     hint(recording) { panel.setRecordingHint(recording); },
     hasStatusListener() { return status.listeners.has('characteristicvaluechanged'); },
     preview() { return previews.get(el('audio-save').href); },
@@ -1648,10 +1673,15 @@ test('cleanup readback opens physical confirmation after its waiting notificatio
   assert.equal(reads, 3);
   assert.match(panel.el('audio-delete-status').textContent, /15 秒内完成确认/);
   assert.deepEqual(panel.commands.map((packet) => packet[1]), [14]);
+  const key = ['S3', 7, panel.archive[0].digest];
+  await remove.emit('click');
+  await assert.rejects(panel.withRemovalLock(...key, async () => {}), { name: 'RecordingRemovalBusyError' });
+  assert.deepEqual(panel.commands.map((packet) => packet[1]), [14]);
 
   report = deletionReport(3, 7, token);
   await cancel.emit('click');
   await until(() => panel.el('audio-delete-status').textContent === '已取消删除。', 'cancellation should finish');
+  assert.equal(await panel.withRemovalLock(...key, async () => 'available'), 'available');
   assert.deepEqual(panel.commands.map((packet) => packet[1]), [14, 15]);
   assert.equal(timers.pending.size, 0);
   assert.equal(panel.archive[0].id, 7);
@@ -1678,4 +1708,135 @@ test('cleanup polling stops on disconnect and cannot prompt confirmation on the 
   assert.match(panel.el('audio-delete-status').textContent, /重连后查看删除结果/);
   assert.equal([...timers.pending.values()].includes(500), false);
   assert.deepEqual(panel.commands.map((packet) => packet[1]), [14]);
+});
+
+test('board cleanup skips verification and the command when another page holds the recording lock', async () => {
+  const panel = makePanel({ timers: controlledTimers() });
+  panel.files.set(7, recording(0xe1));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+  const count = panel.archiveReads.length;
+  await panel.withRemovalLock('S3', 7, panel.archive[0].digest, async () => {
+    await remove.emit('click');
+    await until(() => /另一个页面/.test(panel.el('audio-delete-status').textContent), 'busy result must reach the UI');
+  });
+  assert.equal(panel.archiveReads.length, count);
+  assert.deepEqual(panel.commands, []);
+  assert.equal(remove.disabled, false);
+});
+
+test('changing selection during local verification releases the cleanup lock and prevents the board write', async () => {
+  const blocked = deferred();
+  let verify = false;
+  let checking = false;
+  const panel = makePanel({ timers: controlledTimers(), beforeArchiveRead() {
+    if (verify) {
+      checking = true;
+      return blocked.promise;
+    }
+  } });
+  panel.files.set(7, recording(0xe2));
+  panel.files.set(8, recording(0xe3));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  const clips = panel.el('audio-clips');
+  await until(() => !remove.disabled && panel.archive.length === 2, 'both recordings must be saved');
+  const id = Number(clips.value);
+  const key = ['S3', id, panel.archive.find((entry) => entry.id === id).digest];
+  verify = true;
+  await remove.emit('click');
+  await until(() => checking, 'cleanup must verify while locked');
+  await assert.rejects(panel.withRemovalLock(...key, async () => {}), { name: 'RecordingRemovalBusyError' });
+  clips.value = String(id === 7 ? 8 : 7);
+  await clips.emit('change');
+  await until(() => !panel.isRemovalLocked(...key), 'selection change must release the lock');
+  assert.equal(await panel.withRemovalLock(...key, async () => 'available'), 'available');
+  blocked.resolve();
+  await panel.enqueueGatt(() => {});
+  assert.deepEqual(panel.commands, []);
+});
+
+test('a disconnected cleanup whose BLE status read never settles releases the lock at expiry', async () => {
+  const timers = controlledTimers();
+  const queued = deferred();
+  const blocked = deferred();
+  let reading = false;
+  const panel = makePanel({ timers, readDeletion() { reading = true; return blocked.promise; } });
+  panel.files.set(7, recording(0xe4));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+  void panel.enqueueGatt(() => queued.promise);
+  await remove.emit('click');
+  const initialTimer = [...timers.pending].find(([, delay]) => delay === 18000)?.[0];
+  assert.ok(initialTimer);
+  assert.equal([...timers.pending.values()].includes(17500), false);
+  queued.resolve();
+  await until(() => reading, 'board result read must be pending');
+  assert.equal(timers.pending.has(initialTimer), false, 'the confirmation window starts with the actual write');
+  const key = ['S3', 7, panel.archive[0].digest];
+  panel.disconnect();
+  await assert.rejects(panel.withRemovalLock(...key, async () => {}), { name: 'RecordingRemovalBusyError' });
+  timers.fire(17500);
+  timers.fire(18000);
+  await until(() => !panel.isRemovalLocked(...key), 'expiry must release the lock');
+  assert.equal(await panel.withRemovalLock(...key, async () => 'available'), 'available');
+  assert.match(panel.el('audio-delete-status').textContent, /设备未返回删除结果/);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(panel.forcedDisconnects, 0);
+  blocked.resolve(deletionReport(0));
+});
+
+test('a cleanup queued on the old link releases its lock without writing after reconnect', async () => {
+  const timers = controlledTimers();
+  const queued = deferred();
+  const panel = makePanel({ timers });
+  panel.files.set(7, recording(0xe5));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+  const key = ['S3', 7, panel.archive[0].digest];
+  const readCount = panel.archiveReads.length;
+  void panel.enqueueGatt(() => queued.promise);
+  await remove.emit('click');
+  await until(() => panel.archiveReads.length > readCount, 'cleanup must check the local recording');
+  panel.disconnect();
+  const reconnect = panel.connect();
+  queued.resolve();
+  await reconnect;
+  await until(() => !panel.isRemovalLocked(...key), 'the unsent request must release its lock');
+  assert.deepEqual(panel.commands, []);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('cleanup expiry closes the original link only if the write was never confirmed delivered', async (t) => {
+  for (const proof of ['none', 'waiting notification', 'write acknowledgment']) {
+    await t.test(proof, async () => {
+      const timers = controlledTimers();
+      const pendingWrite = deferred();
+      const pendingRead = deferred();
+      const panel = makePanel({ timers, onCommand: () => proof === 'write acknowledgment' ? undefined : pendingWrite.promise,
+        readDeletion: () => pendingRead.promise });
+      panel.files.set(7, recording(0xe6));
+      await panel.connect();
+      const remove = panel.el('audio-delete');
+      await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+      const key = ['S3', 7, panel.archive[0].digest];
+      await remove.emit('click');
+      await until(() => panel.commands.length === 1, 'the board write must start');
+      if (proof === 'waiting notification') {
+        const token = view(Uint8Array.from(panel.commands[0])).getUint32(6, true);
+        panel.notifyDeletion(deletionReport(1, 7, token));
+      }
+      await assert.rejects(panel.withRemovalLock(...key, async () => {}), { name: 'RecordingRemovalBusyError' });
+      timers.fire(17500);
+      timers.fire(18000);
+      await until(() => !panel.isRemovalLocked(...key), 'expiry must release the lock');
+      assert.equal(panel.forcedDisconnects, Number(proof === 'none'));
+      assert.equal(timers.pending.size, 0);
+      pendingWrite.resolve();
+      pendingRead.resolve(deletionReport(0));
+    });
+  }
 });

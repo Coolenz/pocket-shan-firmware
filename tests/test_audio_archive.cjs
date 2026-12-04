@@ -7,11 +7,11 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'web', 'audio_archive.js'), 'utf8');
 
-function openArchive(indexedDB) {
-  return vm.runInNewContext(source + '\naudioArchive', { indexedDB, Blob });
+function openArchive(indexedDB, locks) {
+  return vm.runInNewContext(source + '\naudioArchive', { indexedDB, Blob, navigator: locks && { locks } });
 }
 
-function storageFixture() {
+function storageFixture(locks) {
   let rows = [];
   let finishWrite;
   const nextWrite = () => new Promise((resolve) => { finishWrite = resolve; });
@@ -41,23 +41,33 @@ function storageFixture() {
             getAll: ([deviceId, id]) => ({ result: rows.filter((row) => row.deviceId === deviceId && row.id === id) }),
           }),
           put(row) {
-            const request = {};
-            finishWrite({
-              request,
-              commit() {
-                rows = rows.filter((item) => item.deviceId !== row.deviceId || item.id !== row.id || item.digest !== row.digest);
-                rows.push(structuredClone(row));
-                tx.oncomplete();
-              },
-              abort(error) {
-                tx.error = error;
-                tx.onabort();
-              },
+            return write(() => {
+              rows = rows.filter((item) => item.deviceId !== row.deviceId || item.id !== row.id || item.digest !== row.digest);
+              rows.push(structuredClone(row));
             });
-            return request;
+          },
+          delete([deviceId, id, digest]) {
+            return write(() => {
+              rows = rows.filter((row) => row.deviceId !== deviceId || row.id !== id || row.digest !== digest);
+            });
           },
         }),
       };
+      function write(apply) {
+        const request = {};
+        finishWrite({
+          request,
+          commit() {
+            apply();
+            tx.oncomplete();
+          },
+          abort(error) {
+            tx.error = error;
+            tx.onabort();
+          },
+        });
+        return request;
+      }
       if (mode === 'readonly') queueMicrotask(() => tx.oncomplete());
       return tx;
     },
@@ -72,7 +82,7 @@ function storageFixture() {
       return request;
     },
   };
-  return { archive: openArchive(indexedDB), nextWrite };
+  return { archive: openArchive(indexedDB, locks), indexedDB, nextWrite };
 }
 
 function entry(deviceId, digest, savedAt) {
@@ -117,6 +127,112 @@ test('keeps different content with the same device and clip ID and rejects inval
   await assert.rejects(archive.put({ ...first, digest: first.digest.toUpperCase() }), /校验值无效/);
   await assert.rejects(archive.put({ ...first, digest: `${first.digest}\n` }), /校验值无效/);
   await assert.rejects(openArchive().list());
+});
+
+test('removes only the exact recording after commit and accepts repeated removal', async () => {
+  const { archive, nextWrite } = storageFixture();
+  const target = entry('s3', 'a'.repeat(64), 10);
+  const sameClip = entry('s3', 'b'.repeat(64), 20);
+  const otherDevice = entry('other', target.digest, 30);
+  const otherId = { ...target, id: 8, savedAt: 40 };
+  for (const clip of [target, sameClip, otherDevice, otherId]) {
+    const pending = nextWrite();
+    const saving = archive.put(clip);
+    (await pending).commit();
+    await saving;
+  }
+
+  await assert.rejects(archive.remove(target.deviceId, target.id), /校验值无效/);
+  await assert.rejects(archive.remove(target.deviceId, target.id, target.digest.toUpperCase()), /校验值无效/);
+  await assert.rejects(archive.remove(target.deviceId, 0, target.digest), /标识无效/);
+  await assert.rejects(archive.remove('', target.id, target.digest), /标识无效/);
+
+  const write = nextWrite();
+  let completed = false;
+  const removing = archive.remove(target.deviceId, target.id, target.digest).then((result) => {
+    completed = true;
+    return result;
+  });
+  const transaction = await write;
+  transaction.request.onsuccess?.();
+  await settle();
+  assert.equal(completed, false);
+  assert.equal((await archive.get(target.deviceId, target.id, target.digest)).savedAt, 10);
+  transaction.commit();
+  assert.equal(await removing, undefined);
+  assert.equal(await archive.get(target.deviceId, target.id, target.digest), undefined);
+  assert.deepEqual(Array.from(await archive.list(), ({ savedAt }) => savedAt), [40, 30, 20]);
+
+  const repeat = nextWrite();
+  const alreadyAbsent = archive.remove(target.deviceId, target.id, target.digest);
+  (await repeat).commit();
+  assert.equal(await alreadyAbsent, undefined);
+  assert.equal((await archive.get(target.deviceId, target.id)).digest, sameClip.digest);
+});
+
+test('an aborted recording removal keeps the original recording', async () => {
+  const { archive, nextWrite } = storageFixture();
+  const clip = entry('s3', 'c'.repeat(64), 10);
+  const savingWrite = nextWrite();
+  const saving = archive.put(clip);
+  (await savingWrite).commit();
+  await saving;
+
+  const pending = nextWrite();
+  const removing = archive.remove(clip.deviceId, clip.id, clip.digest);
+  const rejected = assert.rejects(removing, { name: 'AbortError' });
+  (await pending).abort(new DOMException('Transaction aborted', 'AbortError'));
+  await rejected;
+  assert.equal(await (await archive.get(clip.deviceId, clip.id, clip.digest)).blob.text(), clip.digest);
+});
+
+test('serializes removal of the exact recording through confirmation and transaction commit', async (t) => {
+  for (const shared of [false, true]) {
+    await t.test(shared ? 'same origin pages with Web Locks' : 'same page fallback', async () => {
+      const held = new Set();
+      const locks = shared ? {
+        async request(name, options, operation) {
+          assert.equal(options.mode, 'exclusive');
+          assert.equal(options.ifAvailable, true);
+          if (held.has(name)) return operation(null);
+          held.add(name);
+          try {
+            return await operation({ name });
+          } finally {
+            held.delete(name);
+          }
+        },
+      } : undefined;
+      const { archive, indexedDB, nextWrite } = storageFixture(locks);
+      const sibling = shared ? openArchive(indexedDB, locks) : archive;
+      const digest = 'a'.repeat(64);
+      const key = ['s3', 7, digest];
+      const busy = { name: 'RecordingRemovalBusyError' };
+      let release;
+      const confirmation = new Promise((resolve) => { release = resolve; });
+      const waiting = archive.withRemovalLock(...key, () => confirmation);
+
+      await assert.rejects(sibling.remove(...key), busy);
+      await assert.rejects(sibling.withRemovalLock(...key, () => assert.fail('busy callback must not run')), busy);
+      for (const other of [['other', 7, digest], ['s3', 8, digest], ['s3', 7, 'b'.repeat(64)]]) {
+        assert.equal(await sibling.withRemovalLock(...other, async () => 'available'), 'available');
+      }
+      release('confirmed');
+      assert.equal(await waiting, 'confirmed');
+
+      const pending = nextWrite();
+      const removing = sibling.remove(...key);
+      const transaction = await pending;
+      transaction.request.onsuccess?.();
+      await assert.rejects(archive.withRemovalLock(...key, () => assert.fail('delete must hold lock until commit')), busy);
+      transaction.commit();
+      assert.equal(await removing, undefined);
+
+      const failure = new Error('confirmation canceled');
+      await assert.rejects(archive.withRemovalLock(...key, async () => { throw failure; }), failure);
+      assert.equal(await sibling.withRemovalLock(...key, async () => 'released'), 'released');
+    });
+  }
 });
 
 test('keeps optional recording colors intact in the browser archive', async () => {
