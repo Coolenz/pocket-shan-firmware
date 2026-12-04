@@ -121,7 +121,7 @@ function checkpointFixture({ failAppend = false } = {}) {
 
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
-  onCommand = async () => {}, readDeletion = async () => undefined } = {}) {
+  onCommand = async () => {}, readDeletion = async () => undefined, getFreeBytes = () => 1024 ** 2 } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -216,7 +216,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     data.setUint8(0, 1);
     data.setUint8(1, 1 | 8 | 16 | 32 | (recordingColors ? 64 : 0) | extraFlags);
     data.setUint16(2, files.size, true);
-    data.setUint32(4, 1024 ** 2, true);
+    data.setUint32(4, getFreeBytes(), true);
     data.setUint32(8, Math.max(0, ...files.keys()), true);
     return data;
   }
@@ -690,6 +690,47 @@ test('accepts only whole-second recording durations from 1 through 60 before sen
     await record.emit('click');
   }
   assert.deepEqual(panel.commands, [[1, 9, 1, 0], [1, 9, 60, 0]]);
+});
+
+test('current board capacity limits recording duration without blocking download and cleanup', async () => {
+  let freeBytes = 8800;
+  const panel = makePanel({ autoReceive: false, getFreeBytes: () => freeBytes });
+  panel.files.set(7, recording(0x43));
+  await panel.connect();
+  const duration = panel.el('audio-seconds');
+  const record = panel.el('audio-record');
+  const download = panel.el('audio-download');
+  const status = panel.el('audio-status');
+  await until(() => !download.disabled, 'existing audio did not become ready');
+
+  duration.value = '10';
+  duration.valueAsNumber = 10;
+  assert.equal(duration.max, '2');
+  assert.match(status.textContent, /最多可录 2 秒/);
+  await record.emit('click');
+  assert.deepEqual(panel.commands, []);
+  assert.match(status.textContent, /请缩短时长/);
+  assert.equal(duration.value, '10');
+
+  duration.value = '2';
+  duration.valueAsNumber = 2;
+  await record.emit('click');
+  assert.deepEqual(panel.commands, [[1, 9, 2, 0]]);
+  freeBytes = 4399;
+  panel.notify();
+  assert.equal(record.disabled, true);
+  assert.equal(duration.disabled, false);
+  assert.match(status.textContent, /剩余空间不足 1 秒/);
+  assert.equal(download.disabled, false);
+  await download.emit('click');
+  assert.equal(panel.el('audio-delete').disabled, false);
+  assert.equal(panel.archive[0].id, 7);
+
+  freeBytes = 264000;
+  panel.notify();
+  assert.equal(duration.max, '60');
+  assert.equal(duration.value, '2');
+  assert.equal(record.disabled, false);
 });
 
 test('USB microphone use blocks only new board recordings until the reservation ends', async () => {

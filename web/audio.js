@@ -30,6 +30,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const audioRetryDelays = [500, 1500];
   const maxClipBytes = 6 * 1024 * 1024;
   const maxRecordingSeconds = 60;
+  const recordingBytesPerSecond = 4400; // Board-side recording budget for audio status version 1.
   const stopConfirmationTimeout = 2500;
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
@@ -158,8 +159,12 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const pending = pendingDeletion(connection);
     const busy = !connection?.initialized || !connection.ready || connection.stopping || connection.working;
     const canManageFiles = !busy && !connection.recording && !pending;
-    record.disabled = !canManageFiles || connection.usbCapture || (guiding && connection.supportsRecordingControl);
-    seconds.disabled = record.disabled;
+    const canSetDuration = canManageFiles && !connection.usbCapture && !(guiding && connection.supportsRecordingControl);
+    const recordingLimit = connection?.recordingLimit ?? maxRecordingSeconds;
+    const inputLimit = String(recordingLimit || maxRecordingSeconds);
+    if (seconds.max !== inputLimit) seconds.max = inputLimit;
+    seconds.disabled = !canSetDuration;
+    record.disabled = !canSetDuration || !recordingLimit;
     stop.hidden = !connection?.supportsRecordingControl;
     stop.disabled = stop.hidden || !connection.initialized || !connection.ready || !connection.recording ||
       connection.stopping || Boolean(connection.stopRequest);
@@ -594,6 +599,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.count = count;
     current.latestId = latestId;
     const free = data.getUint32(4, true);
+    current.recordingLimit = Math.min(maxRecordingSeconds, Math.floor(free / recordingBytesPerSecond));
     const error = data.getUint32(12, true);
     if (current.usbCapture) {
       message.textContent = '正在通过 USB 录制原声。录完后可开始板载录音。';
@@ -605,7 +611,11 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       if (!current.stopRequest) message.textContent = '正在板上录音…';
     } else {
       const capacity = `${count} 段录音 · 可用 ${(free / 1048576).toFixed(2)} MiB`;
-      message.textContent = error ? `${capacity} · 上次录音错误 0x${error.toString(16)}` : capacity;
+      const limit = current.recordingLimit;
+      const fitting = limit ? `最多可录 ${limit} 秒` : '剩余空间不足 1 秒';
+      const cleanup = limit < maxRecordingSeconds && current.supportsDeletion && count ? '可下载并清理板上录音释放空间' : '';
+      message.textContent = [capacity, fitting, cleanup, error && `上次录音错误 0x${error.toString(16)}`]
+        .filter(Boolean).join(' · ');
     }
     refreshDirectory(current);
     controls();
@@ -666,6 +676,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const duration = seconds.valueAsNumber;
     if (!Number.isInteger(duration) || duration < 1 || duration > maxRecordingSeconds) {
       message.textContent = `录音时长应为 1–${maxRecordingSeconds} 秒的整数。`;
+      return;
+    }
+    if (duration > current.recordingLimit) {
+      message.textContent = `当前空间最多可录 ${current.recordingLimit} 秒，请缩短时长。`;
       return;
     }
     const statusRevision = current.statusRevision;
