@@ -29,6 +29,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const directoryRetryDelays = [500, 1500];
   const maxClipBytes = 6 * 1024 * 1024;
   const maxRecordingSeconds = 60;
+  const stopConfirmationTimeout = 2500;
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
@@ -159,7 +160,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     record.disabled = !canManageFiles || connection.usbCapture || (guiding && connection.supportsRecordingControl);
     seconds.disabled = record.disabled;
     stop.hidden = !connection?.supportsRecordingControl;
-    stop.disabled = busy || !connection?.recording;
+    stop.disabled = stop.hidden || !connection.initialized || !connection.ready || !connection.recording ||
+      connection.stopping || Boolean(connection.stopRequest);
     const directoryCurrent = hasCurrentDirectory(connection);
     showDirectoryState(connection, canManageFiles);
     if (!directoryCurrent) clipInfo.hidden = true;
@@ -531,6 +533,11 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.usbCapture = Boolean(flags & 128);
     const count = data.getUint16(2, true);
     const latestId = data.getUint32(8, true);
+    // A new saved clip also marks the end if we missed the intervening status notifications.
+    const savedRecording = current.latestId !== undefined && latestId > current.latestId;
+    if (!current.ready || !current.recording || current.stopping || !current.supportsRecordingControl || savedRecording) {
+      clearStopRequest(current);
+    }
     if (count !== current.count || latestId !== current.latestId) resetDirectoryRetry(current);
     current.count = count;
     current.latestId = latestId;
@@ -543,7 +550,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     } else if (current.stopping) {
       message.textContent = '正在保存录音…';
     } else if (current.recording) {
-      message.textContent = '正在板上录音…';
+      if (!current.stopRequest) message.textContent = '正在板上录音…';
     } else {
       const capacity = `${count} 段录音 · 可用 ${(free / 1048576).toFixed(2)} MiB`;
       message.textContent = error ? `${capacity} · 上次录音错误 0x${error.toString(16)}` : capacity;
@@ -623,20 +630,41 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   });
 
+  function clearStopRequest(current) {
+    clearTimeout(current.stopRequest?.timer);
+    current.stopRequest = undefined;
+  }
+
   stop.addEventListener('click', async () => {
     const current = connection;
     if (stop.hidden || stop.disabled) return;
-    current.working = true;
+    const request = {};
+    current.stopRequest = request;
+    message.textContent = '正在发送停止录音请求…';
     controls();
     try {
-      if (await send(packet(13)) && connection === current && current.recording && !current.stopping) {
-        message.textContent = '已请求停止录音…';
+      await enqueueGatt(async () => {
+        // A queued write may reach the front after the device already ended this recording.
+        if (isConnection(current) && current.stopRequest === request) {
+          await current.session.command.writeValueWithResponse(packet(13));
+        }
+      }, current.link);
+    } catch (error) {
+      if (isConnection(current) && current.stopRequest === request) {
+        clearStopRequest(current);
+        message.textContent = `停止录音指令未送达。${error.message}`;
+        controls();
       }
-    } finally {
-      current.working = false;
-      controls();
-      maybeTransfer(current);
+      return;
     }
+    if (!isConnection(current) || current.stopRequest !== request) return;
+    message.textContent = '已请求停止录音…';
+    request.timer = setTimeout(() => {
+      if (!isConnection(current) || current.stopRequest !== request) return;
+      clearStopRequest(current);
+      message.textContent = '设备未确认停止录音。可以重试。';
+      controls();
+    }, stopConfirmationTimeout);
   });
 
   clips.addEventListener('change', () => {
@@ -1092,6 +1120,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function removeListeners(current) {
     clearDirectoryTimer(current);
+    clearStopRequest(current);
     current.status.removeEventListener('characteristicvaluechanged', current.notify);
     current.stream?.removeEventListener('characteristicvaluechanged', current.onChunk);
     current.deletionReports?.removeEventListener('characteristicvaluechanged', current.onDeletion);

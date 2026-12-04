@@ -120,7 +120,8 @@ function checkpointFixture({ failAppend = false } = {}) {
 }
 
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
-  checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers } = {}) {
+  checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
+  onCommand = async () => {} } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -144,13 +145,25 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   let status;
   let nextUrl = 0;
 
+  function enqueueGatt(operation) {
+    const queued = gatt.then(operation);
+    gatt = queued.catch(() => {});
+    return queued;
+  }
+
+  async function writeCommand(packet) {
+    const fields = Array.from(packet);
+    commands.push(fields);
+    await onCommand(fields);
+  }
+
   const context = createContext({
     ArrayBuffer, Blob, DataView, Uint8Array, setTimeout: timers?.set ?? setTimeout,
     clearTimeout: timers?.clear ?? clearTimeout, el, crypto: webcrypto,
     characteristic: (id) => id,
     packet: (...fields) => Uint8Array.of(1, ...fields),
     async send(packet) {
-      commands.push(Array.from(packet));
+      await enqueueGatt(() => writeCommand(packet));
       return true;
     },
     moods: ['焦虑', '开心', '平静', '疲惫'],
@@ -165,11 +178,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
       },
       revokeObjectURL(url) { previews.delete(url); },
     },
-    enqueueGatt(operation) {
-      const queued = gatt.then(operation);
-      gatt = queued.catch(() => {});
-      return queued;
-    },
+    enqueueGatt,
     recordingMemo: {
       createClip: createRecordingClip,
       setRecording(clip) { memoSelections.push(clip); },
@@ -219,7 +228,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
     blockUnavailable = () => false, directoryUnavailable = () => false } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
-    const current = { device: { id: 'S3' }, command: {} };
+    const current = { device: { id: 'S3' }, command: { writeValueWithResponse: writeCommand } };
     context.session = current;
     status = new Control();
     status.readValue = async () => {
@@ -322,13 +331,120 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   return {
-    archive, colors, commands, connect, disconnect, directoryReads, el, files, metadataReads, receipts,
+    archive, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files, metadataReads, receipts,
     memoSelections, reads, windows, streamStops, writes,
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
     hasStatusListener() { return status.listeners.has('characteristicvaluechanged'); },
     preview() { return previews.get(el('audio-save').href); },
   };
 }
+
+test('stop works during an older download and an old write cannot affect the next recording', async () => {
+  const archiveGate = deferred();
+  const stopAck = deferred();
+  const timers = controlledTimers();
+  const panel = makePanel({ timers, saveToArchive: (entry) => entry.id === 1 ? archiveGate.promise : undefined,
+    onCommand: async ([, opcode]) => { if (opcode === 13) await stopAck.promise; } });
+  const first = recording(0x31);
+  const second = recording(0x63);
+  panel.files.set(1, first);
+  await panel.connect();
+  await until(() => panel.writes.some(([event]) => event === 'ARCHIVE START'), 'older clip did not reach storage');
+
+  const stop = panel.el('audio-stop');
+  const record = panel.el('audio-record');
+  const status = panel.el('audio-status');
+  panel.notify(2);
+  assert.equal(stop.disabled, false, 'old clip storage blocked stop for the active recording');
+  const oldStop = stop.emit('click');
+  await until(() => panel.commands.length === 1, 'the stop command did not reach the device');
+  panel.notify(2);
+  assert.equal(stop.disabled, true);
+  await stop.emit('click');
+  assert.deepEqual(panel.commands, [[1, 13]]);
+
+  panel.notify(2 | 4);
+  panel.notify();
+  assert.equal(record.disabled, true, 'finishing the stop released the older transfer lock');
+  panel.notify(2);
+  assert.equal(stop.disabled, false);
+  stopAck.resolve();
+  await oldStop;
+  assert.equal(status.textContent, '正在板上录音…');
+  assert.equal(stop.disabled, false);
+  assert.equal(timers.pending.size, 0);
+
+  await stop.emit('click');
+  panel.notify(2);
+  assert.equal(stop.disabled, true);
+  await stop.emit('click');
+  assert.deepEqual(panel.commands, [[1, 13], [1, 13]]);
+  timers.fire(2500);
+  assert.equal(stop.disabled, false);
+  assert.match(status.textContent, /未确认停止录音/);
+  await stop.emit('click');
+  assert.equal(stop.disabled, true);
+  assert.deepEqual(panel.commands, [[1, 13], [1, 13], [1, 13]]);
+  panel.notify(2 | 4);
+  assert.equal(stop.disabled, true);
+  assert.equal(timers.pending.size, 0);
+
+  panel.files.set(2, second);
+  panel.notify();
+  assert.equal(record.disabled, true, 'the old download must own the lock until it actually finishes');
+  archiveGate.resolve();
+  await until(() => panel.receipts.has(1) && panel.receipts.has(2), 'both clips did not archive and acknowledge');
+  for (const [id, original] of [[1, first], [2, second]]) {
+    assert.deepEqual(Buffer.from(await panel.archive.find((entry) => entry.id === id).blob.arrayBuffer()), original);
+  }
+  panel.el('audio-seconds').valueAsNumber = 10;
+  await until(() => !record.disabled, 'ordinary recording controls did not recover');
+  await record.emit('click');
+  panel.notify(2);
+  await stop.emit('click');
+  panel.notify();
+  assert.deepEqual(panel.commands.slice(-2), [[1, 9, 10, 0], [1, 13]]);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('a queued stop is discarded if device status ends that recording before the write', async () => {
+  const panel = makePanel({ timers: controlledTimers() });
+  await panel.connect();
+  const gatt = deferred();
+  const heldOperation = panel.enqueueGatt(() => gatt.promise);
+  panel.notify(2);
+  const stop = panel.el('audio-stop');
+  const oldStop = stop.emit('click');
+  panel.notify(2 | 4);
+  panel.notify();
+  panel.notify(2);
+  gatt.resolve();
+  await Promise.all([heldOperation, oldStop]);
+  assert.deepEqual(panel.commands, []);
+  assert.equal(stop.disabled, false);
+  await stop.emit('click');
+  assert.deepEqual(panel.commands, [[1, 13]]);
+  panel.disconnect();
+});
+
+test('a newer saved recording cancels a queued stop when the intermediate status was missed', async () => {
+  const panel = makePanel({ timers: controlledTimers() });
+  await panel.connect();
+  const gatt = deferred();
+  const heldOperation = panel.enqueueGatt(() => gatt.promise);
+  panel.notify(2);
+  const stop = panel.el('audio-stop');
+  const oldStop = stop.emit('click');
+  panel.files.set(1, recording(0x31));
+  panel.notify(2);
+  gatt.resolve();
+  await Promise.all([heldOperation, oldStop]);
+  assert.deepEqual(panel.commands, []);
+  assert.equal(stop.disabled, false);
+  await stop.emit('click');
+  assert.deepEqual(panel.commands, [[1, 13]]);
+  panel.disconnect();
+});
 
 test('a transient directory read recovers on the same link without another status notification', async () => {
   const timers = controlledTimers();

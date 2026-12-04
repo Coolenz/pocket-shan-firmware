@@ -81,7 +81,7 @@ python .\tools\usb_ota.py --port COM9
 
 运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
 
-从待机一键验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具启动一段板载录音，经 BLE 完整下载并校验 Ogg 页 CRC、结束页和样本数，随后保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
+从待机验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具经 BLE 完整下载录音，核对 Ogg 页 CRC、结束页和容器样本数。有可用 FFmpeg 时，还会解码并核对 48 kHz 单声道的实际样本数。FFmpeg 默认从 `PATH` 查找，也可用 `--ffmpeg` 指定可执行文件路径。系统找不到 FFmpeg 时，输出会标明只完成传输和容器校验。通过本次检查后才保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
 
 验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。
 

@@ -1,12 +1,20 @@
 """Record and verify a new board Opus file over one BLE connection."""
 
 import asyncio
+import io
+from pathlib import Path
+import shutil
 import struct
+import subprocess
+import wave
 
 
 SAMPLE_RATE = 48_000
 MAX_CLIP_BYTES = 6 * 1024 * 1024
 GATT_TIMEOUT = 8
+DECODE_TIMEOUT = 20
+PCM_SAMPLE_BYTES = 2
+WAV_OUTPUT_MARGIN = 64 * 1024
 STATUS_AVAILABLE = 1
 STATUS_BUSY = 2 | 4
 
@@ -30,7 +38,8 @@ OGG_CRC_TABLE = ogg_crc_table()
 
 def verify_ogg(content, samples):
     page = offset = 0
-    stream = final_samples = None
+    stream = final_granule = None
+    pre_skip = 0
     while offset < len(content):
         if len(content) - offset < 27 or content[offset:offset + 5] != b"OggS\x00":
             raise RecordingCheckError("Ogg 页头不完整或格式有误")
@@ -43,12 +52,13 @@ def verify_ogg(content, samples):
             stream = serial
             if end - payload < 19 or content[payload:payload + 8] != b"OpusHead" or content[payload + 9] != 1:
                 raise RecordingCheckError("缺少单声道 Opus 标头")
+            pre_skip, = struct.unpack_from("<H", content, payload + 10)
         if sequence != page or serial != stream or bool(flags & 2) != (page == 0):
             raise RecordingCheckError("Ogg 页序号或流标识有误")
         if flags & 4:
             if end != len(content):
                 raise RecordingCheckError("Ogg 结束页之后仍有数据")
-            final_samples = granule
+            final_granule = granule
         crc = 0
         for index in range(offset, end):
             byte = 0 if offset + 22 <= index < offset + 26 else content[index]
@@ -57,8 +67,48 @@ def verify_ogg(content, samples):
             raise RecordingCheckError(f"Ogg 第 {page + 1} 页 CRC 不匹配")
         offset = end
         page += 1
-    if page < 3 or final_samples != samples:
+    if page < 3 or final_granule != samples + pre_skip:
         raise RecordingCheckError("Ogg 缺少完整结束页或末页样本数与录音时长不符")
+
+
+def find_ffmpeg(override=None):
+    executable = shutil.which(str(override) if override is not None else "ffmpeg")
+    if executable:
+        executable = Path(executable).resolve()
+        try:
+            identification = subprocess.run([str(executable), "-version"], stdin=subprocess.DEVNULL,
+                                            capture_output=True, check=True, timeout=3)
+            if identification.stdout.startswith(b"ffmpeg version "):
+                return executable
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if override is not None:
+        raise RecordingCheckError(f"指定的 FFmpeg 无法运行：{override}")
+    return None
+
+
+def verify_decoded_audio(ffmpeg, content, samples):
+    output_limit = samples * PCM_SAMPLE_BYTES + WAV_OUTPUT_MARGIN
+    # A WAV output header exposes the original decoded rate and channel count.
+    command = [str(ffmpeg), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-f", "ogg",
+               "-i", "pipe:0", "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "wav", "-fs", str(output_limit), "pipe:1"]
+    try:
+        result = subprocess.run(command, input=content, capture_output=True, check=True, timeout=DECODE_TIMEOUT)
+    except subprocess.TimeoutExpired as error:
+        raise RecordingCheckError("FFmpeg 解码超时") from error
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RecordingCheckError("FFmpeg 无法解码板载 Opus 录音") from error
+    if len(result.stdout) >= output_limit:
+        raise RecordingCheckError("FFmpeg 解码输出超过验收上限")
+    try:
+        with wave.open(io.BytesIO(result.stdout), "rb") as decoded:
+            if (decoded.getnchannels(), decoded.getframerate(), decoded.getsampwidth()) != (1, SAMPLE_RATE, PCM_SAMPLE_BYTES):
+                raise RecordingCheckError("解码后的音频不是 48 kHz 单声道 16 位 PCM")
+            byte_count = len(decoded.readframes(len(result.stdout) // PCM_SAMPLE_BYTES))
+    except (wave.Error, EOFError) as error:
+        raise RecordingCheckError("FFmpeg 返回的 PCM 数据无效") from error
+    if byte_count != samples * PCM_SAMPLE_BYTES:
+        raise RecordingCheckError(f"实际解码样本数不符（{byte_count // PCM_SAMPLE_BYTES:,}，预期 {samples:,}）")
 
 
 async def gatt(awaitable, label):
@@ -102,7 +152,7 @@ async def find_clip_size(exchange, count, clip_id):
     raise RecordingCheckError(f"录音目录找不到刚保存的编号 {clip_id}")
 
 
-async def verify_recording(client, service, uuid_stem, seconds, output, *, report=print):
+async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, report=print):
     control, state, status, transfer = (
         service.get_characteristic(f"{uuid_stem}{number:04x}") for number in (1, 2, 5, 6)
     )
@@ -148,6 +198,8 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, repor
             raise RecordingCheckError("录音数据块长度异常")
         content.extend(block)
     verify_ogg(content, samples)
+    if ffmpeg is not None:
+        await asyncio.to_thread(verify_decoded_audio, ffmpeg, content, samples)
     output.parent.mkdir(parents=True, exist_ok=True)
     file = output.open("xb")
     try:
@@ -156,4 +208,8 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, repor
     except OSError:
         output.unlink(missing_ok=True)
         raise
-    report(f"已核对 Ogg CRC、结束页及 {samples:,} 个样本，文件已保存到 {output.resolve()}。")
+    if ffmpeg is not None:
+        report(f"已核对 Ogg CRC、结束页并经 FFmpeg 解码确认 {samples:,} 个实际样本。")
+    else:
+        report(f"已核对 Ogg CRC、结束页及容器声明的 {samples:,} 个样本。未找到可用 FFmpeg，仅验收传输与容器。")
+    report(f"文件已保存到 {output.resolve()}。")

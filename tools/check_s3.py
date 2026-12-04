@@ -9,11 +9,11 @@ from datetime import datetime
 from pathlib import Path
 
 if __package__:
-    from .check_s3_audio import RecordingCheckError, verify_recording
+    from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from .check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
     from .check_s3_inputs import InputCheckError, verify_inputs
 else:
-    from check_s3_audio import RecordingCheckError, verify_recording
+    from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from check_s3_guide import GUIDE_TEST_PRESETS, GuideCheckError, verify_guide, verify_standby
     from check_s3_inputs import InputCheckError, verify_inputs
 
@@ -309,7 +309,7 @@ async def read_telemetry(client, characteristics):
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, record_test=None, output=None,
-                    input_test=False, standby_test=False):
+                    input_test=False, standby_test=False, ffmpeg=None):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -349,7 +349,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
                 return
             if record_test:
                 try:
-                    await verify_recording(client, service, UUID_STEM, record_test, output,
+                    await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
                     raise CheckError(str(error)) from error
@@ -448,6 +448,7 @@ def main(argv=None):
     mode.add_argument("--standby-test", action="store_true",
                       help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
     parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
+    parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
                         help="每种节拍验收的完整呼吸轮数，默认 1")
     args = parser.parse_args(argv)
@@ -467,8 +468,14 @@ def main(argv=None):
         parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
     if bool(args.record_test) != bool(args.output):
         parser.error("--record-test 和 --output 必须同时提供")
+    if args.ffmpeg is not None and not args.record_test:
+        parser.error("--ffmpeg 需要 --record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
+    try:
+        ffmpeg = find_ffmpeg(args.ffmpeg) if args.record_test else None
+    except RecordingCheckError as error:
+        parser.error(str(error))
 
     failed = False
     if args.port:
@@ -481,7 +488,7 @@ def main(argv=None):
         try:
             asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=args.guide_cycles or 1,
                                   address=args.address, record_test=args.record_test, output=args.output,
-                                  input_test=args.input_test, standby_test=args.standby_test))
+                                  input_test=args.input_test, standby_test=args.standby_test, ffmpeg=ffmpeg))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True
