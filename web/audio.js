@@ -33,6 +33,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const recordingBytesPerSecond = 4400; // Board-side recording budget for audio status version 1.
   const recordingConfirmationTimeout = 2500;
   const recordingStatusReadDelays = [150, ...audioRetryDelays];
+  const recordingHintReadDelays = [250, ...audioRetryDelays];
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
@@ -593,6 +594,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const count = data.getUint16(2, true);
     const latestId = data.getUint32(8, true);
     const error = data.getUint32(12, true);
+    const recovery = current.recordingStatusRecovery;
+    if (recovery && (!current.ready || recovery.recording === (current.recording || current.stopping))) {
+      clearRecordingStatusRecovery(current);
+    }
     // A new saved clip also marks the end if we missed the intervening status notifications.
     const savedRecording = current.latestId !== undefined && latestId > current.latestId;
     if (current.startRequest && (!current.ready || current.recording || current.stopping || current.usbCapture ||
@@ -662,6 +667,38 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
     }
     if (current.statusRevision === revision && isExpected()) receiveStatus(current, data);
+  }
+
+  function clearRecordingStatusRecovery(current) {
+    clearTimeout(current.recordingStatusRecovery?.timer);
+    current.recordingStatusRecovery = undefined;
+  }
+
+  function recoverRecordingStatus(current, checkCatalog = false) {
+    const recording = current.recordingHint;
+    if (recording === undefined || current.recordingStatusRecovery ||
+        (!checkCatalog && recording === (current.recording || current.stopping))) return;
+    const request = current.recordingStatusRecovery = { recording };
+    const isExpected = () => isConnection(current) && current.recordingStatusRecovery === request;
+    function scheduleRead(attempt) {
+      if (!isExpected()) return;
+      const delay = recordingHintReadDelays[attempt];
+      if (delay === undefined) {
+        clearRecordingStatusRecovery(current);
+        return;
+      }
+      request.timer = setTimeout(async () => {
+        try {
+          await enqueueGatt(async () => {
+            if (isExpected()) await readStatus(current, isExpected);
+          }, current.link);
+        } catch {
+          // The next bounded attempt can recover a stale or unavailable status.
+        }
+        scheduleRead(attempt + 1);
+      }, delay);
+    }
+    scheduleRead(0);
   }
 
   function receiveChunk(current, data) {
@@ -1260,6 +1297,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function removeListeners(current) {
     clearDirectoryTimer(current);
+    clearRecordingStatusRecovery(current);
     clearRecordingRequest(current, 'startRequest');
     clearRecordingRequest(current, 'stopRequest');
     for (const timer of current.statusReadEvents?.values() ?? []) clearTimeout(timer);
@@ -1275,6 +1313,20 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         guiding = active;
         controls();
       }
+    },
+    setRecordingHint(recording) {
+      if (typeof recording !== 'boolean') return;
+      const current = connection;
+      if (!current || !isConnection(current)) {
+        if (setup && isCurrentSetup(setup)) setup.recordingHint = recording;
+        return;
+      }
+      if (recording === current.recordingHint) return;
+      // A short recording may end before 0005 ever showed it active. Read its final catalog too.
+      const checkCatalog = current.recordingHint === true && !recording;
+      current.recordingHint = recording;
+      clearRecordingStatusRecovery(current);
+      recoverRecordingStatus(current, checkCatalog);
     },
     async connect(primary, currentSession, link) {
       if (!isSession(currentSession, link)) return;
@@ -1301,7 +1353,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         if (!isCurrentSetup(attempt)) return;
         const deleteReports = await enqueueGatt(() => lookup(9), link).catch(() => undefined);
         if (!isCurrentSetup(attempt)) return;
-        current = { session: currentSession, link, status, transfer, stream,
+        current = { session: currentSession, link, status, transfer, stream, recordingHint: attempt.recordingHint,
           transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), copies: new Map(), copySession: Symbol() };
         connection = current;
         current.notify = (event) => statusChanged(current, event.target.value);
@@ -1356,6 +1408,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         check(current);
         current.initialized = true;
         section.hidden = false;
+        recoverRecordingStatus(current);
         controls();
         const request = pendingDeletion(current);
         if (request) {

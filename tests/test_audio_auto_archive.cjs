@@ -352,10 +352,122 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     memoSelections, reads, setupLookups, windows, streamStops, writes,
     get statusReads() { return statusReads; },
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
+    hint(recording) { panel.setRecordingHint(recording); },
     hasStatusListener() { return status.listeners.has('characteristicvaluechanged'); },
     preview() { return previews.get(el('audio-save').href); },
   };
 }
+
+test('recording telemetry recovers a physical start and missed automatic save without sending commands', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers, autoReceive: false });
+  let flags = 0;
+  let transientReadError = false;
+  await panel.connect({ dispatchReadEvent: true, readStatus(data) {
+    if (transientReadError) {
+      transientReadError = false;
+      throw new Error('Could not read the recording status');
+    }
+    data.setUint8(1, data.getUint8(1) | flags);
+    return data;
+  } });
+  const record = panel.el('audio-record');
+  const stop = panel.el('audio-stop');
+  const message = panel.el('audio-status');
+  panel.hint(false);
+  assert.equal(timers.pending.size, 0, 'idle telemetry should not trigger a read');
+
+  flags = 2;
+  transientReadError = true;
+  panel.hint(true);
+  panel.hint(true);
+  assert.equal(timers.pending.size, 1, 'duplicate telemetry must share a single debounce');
+  timers.fire(250);
+  await until(() => [...timers.pending.values()].includes(500), 'transient read failure did not retry');
+  timers.fire(500);
+  await until(() => !stop.disabled, '0005 readback did not recover the physical recording');
+  assert.equal(record.disabled, true);
+  assert.equal(message.textContent, '正在板上录音…');
+  assert.equal(timers.pending.size, 0);
+
+  flags = 4;
+  panel.hint(false);
+  timers.fire(250);
+  await until(() => [...timers.pending.values()].includes(500), 'saving must not end the readback');
+  assert.equal(message.textContent, '正在保存录音…');
+  assert.equal(record.disabled, true);
+  assert.equal(stop.disabled, true);
+  flags = 0;
+  panel.files.set(71, recording(0xba));
+  timers.fire(500);
+  await until(() => panel.el('audio-clips').value === '71', 'new catalog was not loaded after automatic save');
+  assert.equal(record.disabled, false);
+  assert.equal(stop.disabled, true);
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(panel.commands, []);
+});
+
+test('a short recording ending during a stale read still checks the catalog', async () => {
+  const timers = controlledTimers();
+  const stale = deferred();
+  const panel = makePanel({ timers, autoReceive: false });
+  let holdRead = false;
+  await panel.connect({ dispatchReadEvent: true, async readStatus(data) {
+    if (holdRead) {
+      holdRead = false;
+      await stale.promise;
+      data.setUint8(1, data.getUint8(1) | 2);
+    }
+    return data;
+  } });
+  panel.hint(false);
+  panel.hint(true);
+  holdRead = true;
+  timers.fire(250);
+  await until(() => panel.statusReads === 2, 'active read never entered the queue');
+
+  panel.files.set(72, recording(0xbb));
+  panel.hint(false);
+  stale.resolve();
+  await panel.enqueueGatt(() => {});
+  assert.equal(panel.el('audio-stop').disabled, true, 'an older read cannot reintroduce the recording');
+  assert.equal(timers.pending.size, 1, 'the terminal edge still requires a fresh catalog snapshot');
+  timers.fire(250);
+  await until(() => panel.el('audio-clips').value === '72', 'the short recording did not enter the catalog');
+  assert.equal(panel.statusReads, 3);
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(panel.commands, []);
+});
+
+test('recording telemetry readback is bounded and canceled by matching notifications or disconnect', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers, autoReceive: false });
+  await panel.connect();
+  panel.hint(false);
+  panel.hint(true);
+  for (const [delay, next] of [[250, 500], [500, 1500], [1500, undefined]]) {
+    assert.equal(timers.pending.size, 1);
+    timers.fire(delay);
+    await panel.enqueueGatt(() => {});
+    await until(() => ([...timers.pending.values()][0] === next), 'deadline budget was not advanced');
+  }
+  panel.hint(true);
+  panel.hint(true);
+  assert.equal(timers.pending.size, 0, 'recurring telemetry cannot restart an exhausted readback');
+  assert.equal(panel.statusReads, 4);
+  panel.hint(false);
+  assert.equal(timers.pending.size, 1);
+  panel.notify();
+  assert.equal(timers.pending.size, 0, 'a fresh matching notification should cancel the debounce');
+  panel.hint(true);
+  assert.equal(timers.pending.size, 1);
+  panel.disconnect();
+  assert.equal(timers.pending.size, 0);
+  await panel.connect();
+  assert.equal(timers.pending.size, 0, 'the old heartbeat may not carry into the new link');
+  assert.equal(panel.statusReads, 5);
+  assert.deepEqual(panel.commands, []);
+});
 
 test('recording controls recover with status reads when start and stop notifications are lost', async () => {
   const timers = controlledTimers();

@@ -319,6 +319,42 @@ class UsbOtaTest(unittest.TestCase):
                     write.assert_called_once()
         self.assertEqual(self.device.transfers, [])
 
+    def test_failed_usb_preflight_skips_each_dedicated_ble_check(self):
+        self.device.recovery = "RECOVERY_BSP"
+        output = str(self.path.with_name("capture.opus"))
+        modes = (["--guide-test", "default"], ["--standby-test"], ["--input-test"],
+                 ["--record-test", "1", "--output", output], ["--nose-record-test", "--output", output])
+        for mode in modes:
+            stderr = StringIO()
+            with (self.subTest(mode=mode), redirect_stderr(stderr),
+                  patch.object(check_s3, "find_ffmpeg", return_value=None),
+                  patch.object(check_s3, "check_ble") as ble):
+                self.assertEqual(check_s3.main(["--port", PORT, *mode]), 1)
+                self.assertIn("USB 恢复模式", stderr.getvalue())
+                ble.assert_not_called()
+        self.assertEqual(self.device.transfers, [])
+        self.assertFalse(Path(output).exists())
+
+    def test_combined_monitor_still_reads_ble_after_usb_preflight_failure(self):
+        self.device.layout = usb_ota.LEGACY_LAYOUT
+        stderr = StringIO()
+        with redirect_stderr(stderr), patch.object(check_s3, "check_ble") as ble:
+            self.assertEqual(check_s3.main(["--port", PORT, "--monitor", "1"]), 1)
+            self.assertIn("旧分区表", stderr.getvalue())
+            ble.assert_awaited_once()
+            self.assertEqual(ble.await_args.args, (1,))
+
+    def test_dedicated_ble_check_accepts_successful_preflight_or_ble_only(self):
+        self.device.layout = usb_ota.RECORDING_LAYOUT
+        with patch.object(check_s3, "check_ble") as ble:
+            for args in ([], ["--port", PORT]):
+                with self.subTest(args=args):
+                    ble.reset_mock()
+                    self.assertEqual(check_s3.main([*args, "--guide-test", "default"]), 0)
+                    ble.assert_awaited_once()
+                    self.assertEqual(ble.await_args.kwargs["guide_test"], "default")
+        self.assertEqual(len(self.device.info_times), 1)
+
     def test_cli_reports_layout_exit_code_without_repeating_a_successful_app_upload(self):
         self.device.capacity = 0x7f0000
         self.device.layout_after_upload = usb_ota.LEGACY_LAYOUT

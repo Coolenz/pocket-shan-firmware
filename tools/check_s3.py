@@ -492,6 +492,8 @@ def main(argv=None):
             check_usb(args.port)
         except CheckError as error:
             print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
+            if args.guide_test or audio_check or args.input_test or args.standby_test:
+                return 1
             failed = True
     if not args.usb_only:
         try:

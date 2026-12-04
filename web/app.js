@@ -78,6 +78,7 @@ function readState(data, extended) {
 function renderState(state) {
   const { phase, emotion, countLabel, flags, remaining, brightness, halo } = state;
   deviceRecording = Boolean(flags & 32);
+  audioPanel.setRecordingHint(deviceRecording);
   const wasMicStandby = micStandby;
   micStandby = Boolean(flags & 128);
   if (micStandby !== wasMicStandby) {
@@ -648,7 +649,9 @@ async function attach(current) {
     connectionStatus(`已连接 ${current.device.name}`);
     renderState(link.stateReport);
     if (observations && !mockAvailable) void observeBreaths(current, primary, link).catch(() => {});
-    await audioPanel.connect(primary, current, link).catch((error) => {
+    const audioSetup = audioPanel.connect(primary, current, link);
+    audioPanel.setRecordingHint(deviceRecording);
+    await audioSetup.catch((error) => {
       if (!linkActive(link)) return;
       el('audio-storage').hidden = false;
       el('audio-status').textContent = `读取设备录音区失败。${error.message}`;
