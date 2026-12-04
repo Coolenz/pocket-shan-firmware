@@ -29,49 +29,118 @@ static void set_level(toy_gpio_input_t *input, unsigned level, uint32_t now, boo
 static void test_nose_bounce_and_release(void)
 {
     toy_gpio_input_t button = {0};
-    assert(toy_gpio_input_init(&button, -1, false, 35) == ESP_ERR_INVALID_ARG);
-    assert(toy_gpio_input_init(&button, 13, false, 35) == ESP_OK);
+    assert(toy_gpio_input_init(&button, -1, false, 35, TOY_GPIO_IDLE_AUTO) == ESP_ERR_INVALID_ARG);
+    assert(toy_gpio_input_init(&button, 13, false, 35, TOY_GPIO_IDLE_AUTO) == ESP_OK);
     assert(last_config.pin_bit_mask == (UINT64_C(1) << 13) && last_config.mode == GPIO_MODE_INPUT);
     assert(last_config.pull_down_en == GPIO_PULLDOWN_ENABLE && last_config.pull_up_en == GPIO_PULLUP_DISABLE);
-    gpio_level[13] = 0;
-    toy_gpio_input_capture_idle(&button, 20);
-    assert(!button.idle && !button.raw && !button.stable);
-    set_level(&button, 1, 100, false);
-    set_level(&button, 0, 120, false);
-    set_level(&button, 1, 130, false);
-    set_level(&button, 1, 164, false);
+    for (uint32_t now = 20; now <= 120; now += 20) {
+        set_level(&button, 0, now, false);
+    }
+    assert(button.ready && !button.idle && !button.raw && !toy_gpio_input_active(&button));
+    set_level(&button, 1, 140, false);
+    set_level(&button, 0, 160, false);
+    set_level(&button, 1, 170, false);
+    set_level(&button, 1, 204, false);
     assert(button.raw && !button.stable);
-    set_level(&button, 1, 165, true);
-    assert(button.stable != button.idle);
-    set_level(&button, 1, 200, false);
-    set_level(&button, 0, 220, false);
-    set_level(&button, 0, 255, true);
-    assert(button.stable == button.idle);
+    set_level(&button, 1, 205, true);
+    assert(toy_gpio_input_active(&button));
+    set_level(&button, 1, 240, false);
+    set_level(&button, 0, 260, false);
+    set_level(&button, 0, 295, true);
+    assert(!toy_gpio_input_active(&button));
 }
 
 static void test_airflow_with_inverted_polarity_and_clock_wrap(void)
 {
     toy_gpio_input_t airflow = {0};
-    assert(toy_gpio_input_init(&airflow, 9, true, 20) == ESP_OK);
+    assert(toy_gpio_input_init(&airflow, 9, true, 20, TOY_GPIO_IDLE_AUTO) == ESP_OK);
     assert(last_config.pin_bit_mask == (UINT64_C(1) << 9) && last_config.intr_type == GPIO_INTR_DISABLE);
     assert(last_config.pull_up_en == GPIO_PULLUP_ENABLE && last_config.pull_down_en == GPIO_PULLDOWN_DISABLE);
-    gpio_level[9] = 1;
-    toy_gpio_input_capture_idle(&airflow, UINT32_MAX - 55);
-    assert(airflow.idle && airflow.raw && airflow.stable);
-    set_level(&airflow, 0, UINT32_MAX - 10, false);
-    set_level(&airflow, 0, 8, false);
-    assert(airflow.stable == airflow.idle);
-    set_level(&airflow, 0, 9, true);
-    assert(airflow.stable != airflow.idle);
-    set_level(&airflow, 1, 30, false);
-    set_level(&airflow, 1, 50, true);
-    assert(airflow.stable == airflow.idle);
+    const uint32_t startup = UINT32_MAX - 49;
+    for (uint32_t age = 0; age < 100; age += 20) {
+        set_level(&airflow, 1, startup + age, false);
+        assert(!airflow.ready && !toy_gpio_input_active(&airflow));
+    }
+    set_level(&airflow, 1, startup + 99, false);
+    assert(!airflow.ready);
+    set_level(&airflow, 1, startup + 100, false);
+    assert(airflow.ready && airflow.idle && airflow.raw && !toy_gpio_input_active(&airflow));
+    set_level(&airflow, 0, startup + 120, false);
+    set_level(&airflow, 0, startup + 139, false);
+    assert(!toy_gpio_input_active(&airflow));
+    set_level(&airflow, 0, startup + 140, true);
+    assert(toy_gpio_input_active(&airflow));
+    set_level(&airflow, 1, startup + 160, false);
+    set_level(&airflow, 1, startup + 180, true);
+    assert(!toy_gpio_input_active(&airflow));
+}
+
+static void test_startup_learns_inputs_independently(void)
+{
+    toy_gpio_input_t button, airflow;
+    assert(toy_gpio_input_init(&button, 13, false, 35, TOY_GPIO_IDLE_AUTO) == ESP_OK);
+    assert(toy_gpio_input_init(&airflow, 9, true, 20, TOY_GPIO_IDLE_AUTO) == ESP_OK);
+    for (uint32_t now = 700; now <= 800; now += 20) {
+        set_level(&button, now < 740, now, false);
+        set_level(&airflow, 1, now, false);
+        assert(!button.ready && !toy_gpio_input_active(&button));
+        assert(!toy_gpio_input_active(&airflow));
+    }
+    assert(airflow.ready && !button.ready);
+    set_level(&button, 0, 820, false);
+    assert(!button.ready);
+    set_level(&button, 0, 839, false);
+    assert(!button.ready);
+    set_level(&button, 0, 840, false);
+    assert(button.ready && !button.idle && !toy_gpio_input_active(&button));
+    set_level(&button, 1, 860, false);
+    set_level(&button, 1, 895, true);
+    assert(toy_gpio_input_active(&button));
+
+    assert(toy_gpio_input_init(&airflow, 9, true, 20, TOY_GPIO_IDLE_AUTO) == ESP_OK);
+    set_level(&airflow, 0, 1000, false);
+    set_level(&airflow, 0, 1140, false);
+    assert(!airflow.ready);
+    for (uint32_t now = 1160; now <= 1260; now += 20) {
+        set_level(&airflow, 1, now, false);
+    }
+    assert(airflow.ready && airflow.idle && !toy_gpio_input_active(&airflow));
+}
+
+static void test_fixed_polarity_ignores_held_boot_input(toy_gpio_input_polarity_t polarity)
+{
+    toy_gpio_input_t input;
+    const bool active = polarity == TOY_GPIO_ACTIVE_HIGH;
+    assert(toy_gpio_input_init(&input, 13, false, 35, polarity) == ESP_OK);
+    for (uint32_t now = 700; now <= 1000; now += 20) {
+        set_level(&input, active, now, false);
+        assert(!input.ready && !toy_gpio_input_active(&input));
+    }
+    set_level(&input, !active, 1020, false);
+    set_level(&input, active, 1040, false);
+    set_level(&input, !active, 1060, false);
+    set_level(&input, !active, 1094, false);
+    assert(!input.ready && !toy_gpio_input_active(&input));
+    set_level(&input, !active, 1095, false);
+    assert(input.ready && !toy_gpio_input_active(&input));
+
+    set_level(&input, active, 1110, false);
+    set_level(&input, active, 1144, false);
+    assert(!toy_gpio_input_active(&input));
+    set_level(&input, active, 1145, true);
+    assert(toy_gpio_input_active(&input));
+    set_level(&input, !active, 1160, false);
+    set_level(&input, !active, 1195, true);
+    assert(!toy_gpio_input_active(&input));
 }
 
 int main(void)
 {
     test_nose_bounce_and_release();
     test_airflow_with_inverted_polarity_and_clock_wrap();
-    puts("GPIO inputs passed: default pulls and pins, debounce, opposite idle polarities and timer wrap");
+    test_startup_learns_inputs_independently();
+    test_fixed_polarity_ignores_held_boot_input(TOY_GPIO_ACTIVE_HIGH);
+    test_fixed_polarity_ignores_held_boot_input(TOY_GPIO_ACTIVE_LOW);
+    puts("GPIO inputs passed: independent 100 ms startup confirmation, fixed polarity, debounce and timer wrap");
     return 0;
 }

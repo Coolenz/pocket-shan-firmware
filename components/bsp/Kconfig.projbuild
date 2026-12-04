@@ -33,6 +33,31 @@ menu "Zhihu board"
                 Disable the digital airflow input explicitly when testing the microphone
                 backup. GPIO9 remains reserved for the airflow module.
 
+        choice TOY_BSP_BUTTON_POLARITY
+            prompt "GPIO13 nose button polarity"
+            default TOY_BSP_BUTTON_POLARITY_AUTO
+
+            config TOY_BSP_BUTTON_POLARITY_AUTO
+                bool "Learn the released level at startup"
+            config TOY_BSP_BUTTON_ACTIVE_HIGH
+                bool "Active high"
+            config TOY_BSP_BUTTON_ACTIVE_LOW
+                bool "Active low"
+        endchoice
+
+        choice TOY_BSP_AIRFLOW_POLARITY
+            prompt "GPIO9 digital airflow polarity"
+            depends on !TOY_BSP_DISABLE_AIRFLOW_DO
+            default TOY_BSP_AIRFLOW_POLARITY_AUTO
+
+            config TOY_BSP_AIRFLOW_POLARITY_AUTO
+                bool "Learn the no-flow level at startup"
+            config TOY_BSP_AIRFLOW_ACTIVE_HIGH
+                bool "Active high"
+            config TOY_BSP_AIRFLOW_ACTIVE_LOW
+                bool "Active low"
+        endchoice
+
         config TOY_BSP_LED_GPIO
             int "WS2812B data GPIO (-1 disables the ring)"
             range -1 48

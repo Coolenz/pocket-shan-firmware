@@ -42,6 +42,20 @@ static bsp_outputs_t applied_light;
 static bool led_write_failed, motor_write_failed;
 static bool mic_ready;
 static uint16_t button_presses, airflow_edges;
+#if defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_HIGH)
+static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_ACTIVE_HIGH;
+#elif defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_LOW)
+static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_ACTIVE_LOW;
+#else
+static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_IDLE_AUTO;
+#endif
+#if defined(CONFIG_TOY_BSP_AIRFLOW_ACTIVE_HIGH)
+static const toy_gpio_input_polarity_t airflow_polarity = TOY_GPIO_ACTIVE_HIGH;
+#elif defined(CONFIG_TOY_BSP_AIRFLOW_ACTIVE_LOW)
+static const toy_gpio_input_polarity_t airflow_polarity = TOY_GPIO_ACTIVE_LOW;
+#else
+static const toy_gpio_input_polarity_t airflow_polarity = TOY_GPIO_IDLE_AUTO;
+#endif
 #ifdef CONFIG_TOY_BSP_DISABLE_AIRFLOW_DO
 static const bool digital_airflow = false;
 #else
@@ -168,22 +182,17 @@ static void init_optional_peripherals(void)
 esp_err_t bsp_init(void)
 {
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
-    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35), TAG, "Button input init failed");
+    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35, button_polarity), TAG, "Button input init failed");
     if (digital_airflow) {
-        ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20), TAG, "Airflow input init failed");
+        ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20, airflow_polarity), TAG, "Airflow input init failed");
     }
 
     ESP_RETURN_ON_ERROR(gpio_set_level(BUTTON_POWER, 1), TAG, "Button power latch failed");
     ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_0), TAG, "Button power drive failed");
     ESP_RETURN_ON_ERROR(gpio_set_direction(BUTTON_POWER, GPIO_MODE_OUTPUT), TAG, "Button power init failed");
 
-    // Let the powered button and the airflow module settle before detecting idle polarity.
+    // Let the modules settle before runtime sampling begins; idle confirmation never blocks startup.
     vTaskDelay(pdMS_TO_TICKS(700));
-    const uint32_t now = esp_timer_get_time() / 1000;
-    toy_gpio_input_capture_idle(&button, now);
-    if (digital_airflow) {
-        toy_gpio_input_capture_idle(&airflow, now);
-    }
 
     const esp_err_t result = toy_i2s_mic_init(MIC_SD, MIC_WS, MIC_SCK, BSP_MIC_SAMPLE_RATE);
     mic_ready = result == ESP_OK;
@@ -229,7 +238,9 @@ static void sample_battery(uint32_t now_ms)
 
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms)
 {
-    const bool pressed = toy_gpio_input_sample(&button, now_ms) && button.stable != button.idle;
+    const bool button_changed = toy_gpio_input_sample(&button, now_ms);
+    const bool nose_down = toy_gpio_input_active(&button);
+    const bool pressed = button_changed && nose_down;
     button_presses += pressed;
     if (digital_airflow) {
         airflow_edges += toy_gpio_input_sample(&airflow, now_ms);
@@ -240,10 +251,10 @@ bsp_inputs_t bsp_read_inputs(uint32_t now_ms)
     uint32_t pressure_sample_ms = 0;
     const bool pressure_available = bsp_sdp31_read(&pressure_pa, &pressure_sample_ms);
     bsp_inputs_t input = {
-        .nose_pressed = pressed, .nose_down = button.stable != button.idle,
+        .nose_pressed = pressed, .nose_down = nose_down,
         .battery = battery_percent, .squeeze = squeeze,
         .pressure_pa = pressure_pa, .pressure_sample_ms = pressure_sample_ms, .pressure_available = pressure_available,
-        .airflow_active = digital_airflow && airflow.stable != airflow.idle, .airflow_unavailable = !digital_airflow,
+        .airflow_active = digital_airflow && toy_gpio_input_active(&airflow), .airflow_unavailable = !digital_airflow,
     };
 #ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
     const toy_i2s_mic_airflow_metrics_t metrics = toy_i2s_mic_airflow_metrics();
@@ -264,8 +275,8 @@ bsp_diagnostics_t bsp_read_diagnostics(void)
     const toy_i2s_mic_stats_t mic = toy_i2s_mic_stats();
     return (bsp_diagnostics_t){
         .mic_ready = mic_ready, .button_ready = true, .airflow_ready = digital_airflow,
-        .airflow_raw = digital_airflow && airflow.raw, .airflow_active = digital_airflow && airflow.stable != airflow.idle,
-        .button_raw = button.raw, .button_down = button.stable != button.idle,
+        .airflow_raw = digital_airflow && airflow.raw, .airflow_active = digital_airflow && toy_gpio_input_active(&airflow),
+        .button_raw = button.raw, .button_down = toy_gpio_input_active(&button),
         .mic_samples = mic.samples, .mic_nonzero = mic.nonzero, .mic_peak = mic.peak,
         .mic_dma_overruns = mic.dma_overruns, .mic_fifo_overruns = mic.fifo_overruns,
         .mic_read_errors = mic.read_errors, .mic_capture_fault = (uint8_t)mic.capture_fault,
