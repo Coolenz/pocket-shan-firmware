@@ -7,6 +7,7 @@ import struct
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 if __package__:
@@ -17,6 +18,7 @@ if __package__:
     from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                  GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
+    from .check_s3_usb_guide import UsbGuideCheckError, verify_usb_guide
 else:
     from check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
                                   read_snapshot, save_baseline, snapshot_text)
@@ -25,6 +27,7 @@ else:
     from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from check_s3_inputs import InputCheckError, verify_inputs
+    from check_s3_usb_guide import UsbGuideCheckError, verify_usb_guide
 
 
 DEVICE_NAME = "Zhihu-S3"
@@ -259,7 +262,7 @@ def peripherals_text(data):
     return "\n  ".join(readings)
 
 
-def check_usb(port):
+def check_usb(port, *, require_usb_identity=False):
     try:
         if __package__:
             from .usb_ota import LAYOUT_LABELS, OtaError, RECOVERY_LABELS, probe
@@ -269,7 +272,7 @@ def check_usb(port):
         raise CheckError("USB 检查需要 pyserial（python -m pip install pyserial）") from error
 
     try:
-        _, active_port, info = probe(port, timeout=USB_TIMEOUT)
+        locator, active_port, info = probe(port, timeout=USB_TIMEOUT, require_usb_identity=require_usb_identity)
     except (OtaError, OSError, ValueError) as error:
         raise CheckError(str(error)) from error
     if not re.fullmatch(r"[0-9a-fA-F]{64}", info.elf_sha) or info.capacity <= 0:
@@ -281,6 +284,30 @@ def check_usb(port):
     if info.layout_state in ("legacy", "different"):
         raise CheckError(LAYOUT_LABELS[info.layout_state])
     print(f"  {LAYOUT_LABELS[info.layout_state]}", flush=True)
+    return locator, info
+
+
+async def capture_usb_guide(locator, before, on_started):
+    if __package__:
+        from .usb_ota import OtaError, _open_selected, get_info
+        from .usb_record import capture
+    else:
+        from usb_ota import OtaError, _open_selected, get_info
+        from usb_record import capture
+
+    loop = asyncio.get_running_loop()
+
+    def record():
+        with _open_selected(locator) as (_, connection):
+            recording = capture(connection, lambda: loop.call_soon_threadsafe(on_started))
+            if get_info(connection) != before:
+                raise UsbGuideCheckError("原声录制后的 USB OTA 镜像或运行分区与开始前不符")
+            return recording
+
+    try:
+        return await asyncio.to_thread(record)
+    except (OtaError, OSError) as error:
+        raise UsbGuideCheckError(f"USB 原声录制或录制后的 OTA 查询失败。{error}") from error
 
 
 async def read_value(client, characteristic, label):
@@ -360,7 +387,8 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                     nose_guide_test=False, address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
                     reconnect_test=False, require_fingerprint=False, nose_auto_stop=False, breath_archive_check=False,
-                    save_breath_baseline=None, compare_breath_baseline=None, emotion_link_test=False):
+                    save_breath_baseline=None, compare_breath_baseline=None, emotion_link_test=False,
+                    usb_capture=None):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -373,7 +401,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                     and (not address or device.address.casefold() == address.casefold()))
 
         if (guide_test or nose_guide_test or record_test or nose_record_test or input_test or standby_test
-                or breath_archive_check or emotion_link_test) and not address:
+                or breath_archive_check or emotion_link_test or usb_capture) and not address:
             discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
             candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
             if len(candidates) > 1:
@@ -396,6 +424,23 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 raise CheckError("设备未提供 S3 联调 GATT 服务")
 
             print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
+            if usb_capture is not None:
+                if __package__:
+                    from .usb_ota import OtaError
+                    from .usb_record import save_wav
+                else:
+                    from usb_ota import OtaError
+                    from usb_record import save_wav
+
+                try:
+                    recording = await verify_usb_guide(client, service, capture=usb_capture,
+                                                       report=lambda message: print(message, flush=True))
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    save_wav(output, recording)
+                except (UsbGuideCheckError, ArchiveCheckError, EmotionLinkCheckError, OtaError, OSError) as error:
+                    raise CheckError(str(error)) from error
+                print(f"USB 原声 WAV 已保存：{output.resolve()}", flush=True)
+                return
             if emotion_link_test:
                 def reconnect_guide():
                     return reconnect_s3(client, board.address, BleakScanner, create_client, BleakError, purpose="引导")
@@ -548,7 +593,9 @@ def main(argv=None):
                       help="逐页验收保留的板载呼吸记录，检查时间和启动来源")
     mode.add_argument("--emotion-link-test", action="store_true",
                       help="验收情绪在 5 秒内回报、断开蓝牙后持续引导以及重连保留情绪")
-    parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
+    mode.add_argument("--usb-guide-test", action="store_true",
+                      help="验收 USB 原声、同时完成的 BLE 呼吸和录制结束后的历史保存")
+    parser.add_argument("--output", type=Path, metavar="文件", help="板载录音验收输出 Opus，USB 联合验收输出 WAV")
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
     parser.add_argument("--transfer", choices=("block", "window"),
                         help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
@@ -592,12 +639,14 @@ def main(argv=None):
         parser.error("--breath-archive-check 不能和 --usb-only 或 --monitor 同时使用")
     if args.emotion_link_test and (args.usb_only or args.monitor):
         parser.error("--emotion-link-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.usb_guide_test and (not args.port or args.usb_only or args.monitor):
+        parser.error("--usb-guide-test 需要 --port，并且不能和 --usb-only 或 --monitor 同时使用")
     if (args.save_breath_baseline is not None or args.compare_breath_baseline is not None) and not args.breath_archive_check:
         parser.error("板载呼吸基线选项需要 --breath-archive-check")
     if args.nose_auto_stop and not args.nose_record_test:
         parser.error("--nose-auto-stop 需要 --nose-record-test")
-    if audio_check != (args.output is not None):
-        parser.error("--output 需要与 --record-test 或 --nose-record-test 同时提供")
+    if (audio_check or args.usb_guide_test) != (args.output is not None):
+        parser.error("--output 需要与 --record-test、--nose-record-test 或 --usb-guide-test 同时提供")
     if args.ffmpeg is not None and not audio_check:
         parser.error("--ffmpeg 需要 --record-test 或 --nose-record-test")
     if args.transfer is not None and not audio_check:
@@ -619,13 +668,18 @@ def main(argv=None):
         parser.error(f"指定设备地址与板载呼吸基线不符（{previous_breaths.address}）")
 
     failed = False
+    usb_capture = None
     if args.port:
         try:
-            check_usb(args.port)
+            if args.usb_guide_test:
+                locator, info = check_usb(args.port, require_usb_identity=True)
+                usb_capture = partial(capture_usb_guide, locator, info)
+            else:
+                check_usb(args.port)
         except CheckError as error:
             print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
             if (args.guide_test or args.nose_guide_test or audio_check or args.input_test or args.standby_test
-                    or args.breath_archive_check or args.emotion_link_test):
+                    or args.breath_archive_check or args.emotion_link_test or args.usb_guide_test):
                 return 1
             failed = True
     if not args.usb_only:
@@ -641,7 +695,7 @@ def main(argv=None):
                                   require_fingerprint=args.require_fingerprint, nose_auto_stop=args.nose_auto_stop,
                                   breath_archive_check=args.breath_archive_check,
                                   save_breath_baseline=args.save_breath_baseline, compare_breath_baseline=previous_breaths,
-                                  emotion_link_test=args.emotion_link_test))
+                                  emotion_link_test=args.emotion_link_test, usb_capture=usb_capture))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True

@@ -1,7 +1,9 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from pathlib import Path
 import struct
 import sys
+from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -164,3 +166,32 @@ class EmotionLinkDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(conn.is_connected for conn in connections))
         self.assertEqual([entry.args for entry in scanner.find_device_by_address.await_args_list],
                          [(board.address,), (board.address,)])
+
+
+class UsbGuideCliTests(unittest.TestCase):
+    def test_uses_pinned_usb_probe_result_and_selected_ble_address(self):
+        info = object()
+        locator = object()
+        with TemporaryDirectory() as directory, patch("tools.check_s3.check_usb", return_value=(locator, info)) as usb, \
+                patch("tools.check_s3.check_ble") as ble:
+            output = Path(directory) / "guide.wav"
+            self.assertEqual(main(["--usb-guide-test", "--port", "COM9", "--address", "AA:BB:CC:DD:EE:FF",
+                                   "--output", str(output)]), 0)
+            usb.assert_called_once_with("COM9", require_usb_identity=True)
+            self.assertEqual(ble.await_args.kwargs["usb_capture"].args, (locator, info))
+            self.assertEqual(ble.await_args.kwargs["output"], output)
+            self.assertEqual(ble.await_args.kwargs["address"], "AA:BB:CC:DD:EE:FF")
+
+    def test_missing_inputs_and_failed_usb_probe_do_not_start_ble(self):
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()), \
+                patch("tools.check_s3.check_ble") as ble, \
+                patch("tools.check_s3.check_usb", side_effect=CheckError("无法确认 USB 设备")) as usb:
+            output = str(Path(directory) / "guide.wav")
+            for options in (["--output", output], ["--port", "COM9"]):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as failure:
+                    main(["--usb-guide-test", *options])
+                self.assertEqual(failure.exception.code, 2)
+            usb.assert_not_called()
+            self.assertEqual(main(["--usb-guide-test", "--port", "COM9", "--output", output]), 1)
+            usb.assert_called_once_with("COM9", require_usb_identity=True)
+            ble.assert_not_called()

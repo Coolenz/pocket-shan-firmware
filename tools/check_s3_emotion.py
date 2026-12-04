@@ -85,7 +85,7 @@ def read_state(at, data):
     if phase > 6 or mood >= len(MOOD_COLORS) or brightness > 100 or halo > 100:
         raise EmotionLinkCheckError("0010 的阶段、情绪或亮度超出范围")
     if flags & MOCK_FLAG:
-        raise EmotionLinkCheckError("情绪断线验收要求真实外设配置")
+        raise EmotionLinkCheckError("本次验收要求真实外设配置")
     return GuideState(at, phase, mood, count, halo, (red, green, blue), flags, remaining)
 
 
@@ -131,7 +131,6 @@ class Link:
         self.state_char = require_characteristic(service, UUID_STEM + "0010", " 0010 扩展状态")
         self.control = require_characteristic(service, UUID_STEM + "0001", " 0001 引导控制")
         self.preset_char = require_characteristic(service, UUID_STEM + "000e", " 000E 引导节拍")
-        self.mood_char = require_characteristic(service, UUID_STEM + "000f", " 000F 情绪参数")
         self.observation_char = require_characteristic(service, UUID_STEM + "000a", " 000A 呼吸观测")
         self.service = service
 
@@ -162,7 +161,8 @@ class Link:
             raise EmotionLinkCheckError(str(error)) from error
 
     async def mood(self, deadline=None):
-        return read_mood(await self.read(self.mood_char, "读取 000F 情绪参数", deadline))
+        characteristic = require_characteristic(self.service, UUID_STEM + "000f", " 000F 情绪参数")
+        return read_mood(await self.read(characteristic, "读取 000F 情绪参数", deadline))
 
     async def observation(self, deadline=None):
         return read_observation(await self.read(self.observation_char, "读取 000A 呼吸观测", deadline))
@@ -278,24 +278,25 @@ async def stop_owned_guide(link, run, report, sleep):
     try:
         if (await link.observation()).boot != run.boot:
             report("设备已经重启，跳过停止引导。")
-            return
+            return False
         state = await link.state()
         if state.phase == IDLE:
-            return
+            return True
         if not run.matches(state) or not is_default_continuous(await link.preset()):
             report("无法确认当前引导由本次验收启动，跳过停止引导。")
-            return
+            return False
         deadline = link.clock() + GUIDE_START_TIMEOUT
         await link.send(STOP_GUIDE, "停止本次验收引导", deadline)
         # The ATT acknowledgement only means the app command was queued.
         while link.clock() < deadline:
             if (await link.state(deadline)).phase == IDLE and (await link.preset(deadline))[1] == 255:
                 report("设备已确认本次引导结束并回到待机。")
-                return
+                return True
             await pause_until(link.clock, sleep, deadline)
         report("已发送停止指令，暂未确认设备回到待机。")
     except Exception as error:
         report(f"未能结束本次验收引导。{error}")
+    return False
 
 
 async def verify_emotion_link(client, service, *, reconnect, report, clock=monotonic, sleep=asyncio.sleep):

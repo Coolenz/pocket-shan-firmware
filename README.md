@@ -117,6 +117,8 @@ python .\tools\usb_ota.py --port COM9
 
 运行 `python .\tools\check_s3.py --breath-archive-check` 可检查设备保存的全部呼吸记录。用 `--save-breath-baseline` 保存 JSON 基线，重启并完成至少一口新呼吸后，用 `--compare-breath-baseline` 核对同一台设备的重启前记录。[跨重启验收步骤](docs/功能框图.md#跨重启记录验收)
 
+在同一块开发板上联合验收 USB 原声和 BLE 引导，可运行 `python .\tools\check_s3.py --usb-guide-test --port COM9 --output .\recordings\usb-guide.wav`。先断开网页蓝牙连接并让开发板待机；发现多个同名设备时，增加 `--address` 指定与 USB 串口对应的设备。工具在首个呼气阶段启动 10 秒原声录音，检查呼吸历史在录音结束后补写，再核对 USB OTA 仍可查询。通过后才输出 WAV。
+
 验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
 
 可以用 `python -m unittest discover -s tests -p 'test_usb_ota*.py' -v` 运行模拟串口回归测试。
