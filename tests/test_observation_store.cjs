@@ -265,6 +265,100 @@ test('retained replay preserves exact boot identity, old gaps and unknown comple
   assert.match(history.formatObservationCsv([unknown], []), /\r\n,呼吸,,未达阈值,,默认 4–2–6\r\n/);
 });
 
+test('archived UTC corrects both live and current-boot estimates across midnight exactly once', async () => {
+  const midnight = new Date(2026, 11, 5).getTime();
+  const completedAt = midnight - 1000;
+  const receivedAt = midnight + 400;
+  const history = createHistory(receivedAt);
+  const note = (boot, breath) => history.store.noteBreath('s3-midnight', boot, breath);
+  const live = packet(16);
+  live.setUint8(1, 23);
+  live.setUint32(10, 1, true);
+  live.setInt16(14, 42, true);
+  const { bootKey: boot, breath } = history.readBreathObservation(live);
+  assert.equal(await note(boot, breath), true);
+  assert.equal(await history.replayBreathObservations(() => replayPacket(2, [
+    { sequence: 2, age: 200, flags: 13, pressure: 17 },
+  ]), note), true);
+  assert.equal(await note(boot, { sequence: 3, timestampMs: receivedAt, valid: true, preset: 0 }), true);
+  const before = await history.store.summary('s3-midnight');
+  assert.deepEqual(Array.from(before.daily, ({ date, total }) => [date, total]), [['2026-12-05', 3]]);
+
+  const archive = (epoch) => history.replayRetainedBreaths(() => retainedPacket(3, [
+    { cursor: 1, sequence: 1, epoch, flags: 13, pressure: 91 },
+    { cursor: 2, sequence: 2, epoch, flags: 23, pressure: 92 },
+    { cursor: 3, sequence: 3, epoch, flags: 1 },
+  ]), note);
+  assert.equal(await archive(0), false);
+  assert.equal(await archive(completedAt / 1000), true);
+  assert.equal(await archive((midnight - 2000) / 1000), false);
+  assert.equal(await note(boot, breath), false);
+  const after = await history.store.summary('s3-midnight');
+  assert.equal(after.breathCount, 3);
+  assert.equal(after.validBreathCount, 2);
+  assert.deepEqual(after.breathPresets, before.breathPresets);
+  assert.deepEqual(structuredClone(after.daily), [
+    { date: '2026-12-05', total: 1, valid: 1,
+      presets: [{ total: 1, valid: 1 }, { total: 0, valid: 0 }, { total: 0, valid: 0 }, { total: 0, valid: 0 }] },
+    { date: '2026-12-04', total: 2, valid: 1,
+      presets: [{ total: 0, valid: 0 }, { total: 1, valid: 0 }, { total: 1, valid: 1 }, { total: 0, valid: 0 }] },
+  ]);
+  const csv = history.formatObservationCsv(after.events);
+  assert.ok(csv.includes(`${new Date(completedAt).toISOString()},呼吸,,有效,42,箱式 4–4–4–4`));
+  assert.ok(csv.includes(`${new Date(completedAt).toISOString()},呼吸,,未达阈值,17,矩形 4–6`));
+});
+
+test('archived UTC repairs an estimated day even after the detail was pruned', async () => {
+  const midnight = new Date(2026, 11, 5).getTime();
+  const later = new Date(2026, 11, 6).getTime();
+  const { store, observationDetailLimit, replayRetainedBreaths } = createHistory(midnight + 400);
+  const note = (boot, breath) => store.noteBreath('s3-pruned', boot, breath);
+  await note(bootKey, { sequence: 1, timestampMs: midnight + 400, valid: true, preset: 2, completionTimeSource: 'estimate' });
+  for (let i = 1; i <= observationDetailLimit; ++i) {
+    await note('other-boot', { sequence: i, timestampMs: later + i, valid: false });
+  }
+  assert.equal((await store.records('s3-pruned')).at(-1).timestampMs, later + 1);
+  const before = await store.summary('s3-pruned');
+  const archive = () => retainedPacket(1, [{ cursor: 1, sequence: 1, epoch: midnight / 1000 - 1, flags: 1 }]);
+  assert.equal(await replayRetainedBreaths(archive, note), true);
+  assert.equal(await replayRetainedBreaths(archive, note), false);
+  const after = await store.summary('s3-pruned');
+  assert.equal(after.breathCount, observationDetailLimit + 1);
+  assert.equal(after.validBreathCount, 1);
+  assert.deepEqual(after.breathPresets, before.breathPresets);
+  assert.deepEqual(Array.from(after.daily, ({ date, total, valid }) => [date, total, valid]), [
+    ['2026-12-06', observationDetailLimit, 0], ['2026-12-04', 1, 1],
+  ]);
+  assert.deepEqual(structuredClone(after.daily[1].presets[2]), { total: 1, valid: 1 });
+  assert.equal((await store.records('s3-pruned')).at(-1).timestampMs, later + 1);
+});
+
+test('correction metadata is bounded across device boots and a cached estimate remains correctable', async () => {
+  const midnight = new Date(2026, 11, 5).getTime();
+  const history = createHistory(midnight + 400);
+  const note = (boot, breath) => history.store.noteBreath('s3-bounded', boot, breath);
+  await note(bootKey, { sequence: 1, timestampMs: midnight + 1000, valid: false, completionTimeUnknown: true });
+  await history.replayBreathObservations(() => replayPacket(1, [{ sequence: 1, age: 200 }]), note);
+  const archive = (sequence) => history.replayRetainedBreaths(() => retainedPacket(1, [
+    { cursor: 1, sequence, epoch: midnight / 1000 - 1 },
+  ]), note);
+  assert.equal(await archive(1), true);
+  assert.equal(await archive(1), false);
+
+  for (let i = 0; i < 513; ++i) {
+    await note(i < 2 ? bootKey : 'other-boot', {
+      sequence: i < 2 ? i + 2 : i, timestampMs: midnight + 2000 + i, valid: true, completionTimeSource: 'estimate',
+    });
+  }
+  assert.equal(await archive(2), false);
+  assert.equal(await archive(3), true);
+  const after = await history.store.summary('s3-bounded');
+  assert.equal(after.breathCount, 514);
+  assert.deepEqual(Array.from(after.daily, ({ date, total, valid }) => [date, total, valid]), [
+    ['2026-12-05', 512, 512], ['2026-12-04', 2, 1],
+  ]);
+});
+
 test('retained page validation and cancellation leave incomplete or disordered pages uncounted', async () => {
   const history = createHistory();
   const responses = [
@@ -365,12 +459,12 @@ test('reads a live observation from a sliced DataView and rejects invalid or emp
   data.setUint32(10, 0xf1234567, true);
   data.setInt16(14, -47, true);
   assert.deepEqual(structuredClone(readBreathObservation(data, 1234)), {
-    bootKey, breath: { sequence: 0xf1234567, valid: true, peakPa: -47, timestampMs: 1234 },
+    bootKey, breath: { sequence: 0xf1234567, valid: true, peakPa: -47, timestampMs: 1234, completionTimeSource: 'estimate' },
   });
   data.setUint8(1, 1);
   data.setInt16(14, -32768, true);
   assert.deepEqual(structuredClone(readBreathObservation(data)), {
-    bootKey, breath: { sequence: 0xf1234567, valid: false, peakPa: null, timestampMs: 10000 },
+    bootKey, breath: { sequence: 0xf1234567, valid: false, peakPa: null, timestampMs: 10000, completionTimeSource: 'estimate' },
   });
   data.setUint8(1, 0);
   assert.equal(readBreathObservation(data), undefined);

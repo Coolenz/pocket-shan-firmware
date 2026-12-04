@@ -1,5 +1,7 @@
 const guidePresetNames = Object.freeze(['默认 4–2–6', '矩形 4–6', '箱式 4–4–4–4']);
 const observationDetailLimit = 3000;
+const estimatedBreathTime = 'estimate';
+const archivedBreathTime = 'archive';
 
 function isGuidePreset(preset) {
   return Number.isInteger(preset) && preset >= 0 && preset < guidePresetNames.length;
@@ -19,6 +21,7 @@ function createObservationStore() {
   const summaryLimit = 24;
   const recordLimit = observationDetailLimit;
   const undatedLimit = 512;
+  const estimatedTimeLimit = 512;
   const memoryDevices = new Map();
   const memoryEventIds = new WeakMap();
   let memoryEventId = 0;
@@ -34,13 +37,13 @@ function createObservationStore() {
     return { deviceId, date, total: 0, valid: 0, presets };
   }
 
-  function addDailyBreath(day, event) {
+  function countDailyBreath(day, event, change = 1) {
     const preset = isGuidePreset(event.preset) ? event.preset : guidePresetNames.length;
-    day.total += 1;
-    day.presets[preset].total += 1;
+    day.total += change;
+    day.presets[preset].total += change;
     if (event.valid) {
-      day.valid += 1;
-      day.presets[preset].valid += 1;
+      day.valid += change;
+      day.presets[preset].valid += change;
     }
   }
 
@@ -102,7 +105,19 @@ function createObservationStore() {
     return true;
   }
 
-  function rememberBreath(previous, sequence, event, date) {
+  function rememberEstimatedTime(device, bootKey, sequence, date, { valid, preset }, eventId) {
+    const estimates = device.estimatedTimes ??= [];
+    if (estimates.length === estimatedTimeLimit) estimates.shift();
+    estimates.push({ bootKey, sequence, date, eventId, valid, preset });
+  }
+
+  function takeEstimatedTime(device, bootKey, sequence) {
+    const estimates = device.estimatedTimes;
+    const index = estimates?.findIndex((row) => row.bootKey === bootKey && row.sequence === sequence) ?? -1;
+    if (index !== -1) return estimates.splice(index, 1)[0];
+  }
+
+  function rememberBreath(device, bootKey, previous, sequence, event, date, timeSource) {
     // Preserve floors already committed by older stores, including those with only a high-water mark.
     const floor = previous?.floor ?? previous?.sequence ?? -1;
     if (sequence <= floor) return;
@@ -110,16 +125,23 @@ function createObservationStore() {
     if (!previous?.ranges) for (const seen of previous?.recent ?? []) addSequence(ranges, seen);
     const undated = previous?.undated ?? [];
     if (!addSequence(ranges, sequence)) {
-      const recovered = date && undated.find((breath) => breath.sequence === sequence);
-      if (!recovered) return;
-      return { cursor: { floor, ranges, undated: undated.filter((breath) => breath.sequence !== sequence) }, recovered };
+      if (!date) return;
+      const recovered = undated.find((breath) => breath.sequence === sequence);
+      if (recovered) {
+        return { cursor: { floor, ranges, undated: undated.filter((breath) => breath.sequence !== sequence) }, recovered };
+      }
+      if (timeSource === archivedBreathTime) {
+        const estimate = takeEstimatedTime(device, bootKey, sequence);
+        if (estimate) return { recovered: estimate };
+      }
+      return;
     }
     const pending = date ? undated : [...undated.slice(1 - undatedLimit), { sequence, valid: event.valid, preset: event.preset }];
     return { cursor: { floor, ranges, undated: pending } };
   }
 
   function restoreCompletionTime(event, timestampMs) {
-    if (!event?.completionTimeUnknown) return false;
+    if (event?.kind !== 'breath') return false;
     event.timestampMs = timestampMs;
     delete event.completionTimeUnknown;
     return true;
@@ -138,7 +160,7 @@ function createObservationStore() {
         if (date) {
           const key = JSON.stringify([event.deviceId, date]);
           const daily = totals.get(key) ?? emptyDay(event.deviceId, date);
-          addDailyBreath(daily, event);
+          countDailyBreath(daily, event);
           totals.set(key, daily);
         }
       }
@@ -198,15 +220,18 @@ function createObservationStore() {
     return IDBKeyRange.bound([deviceId, 0], [deviceId, Number.MAX_SAFE_INTEGER]);
   }
 
-  function writePersistent(db, deviceId, event, bootKey, sequence, date) {
+  function writePersistent(db, deviceId, event, bootKey, sequence, date, timeSource) {
     return transact(db, ['devices', 'boots', 'events', 'days'], 'readwrite', (tx, done) => {
       const devices = tx.objectStore('devices');
-      function writeDay(breath) {
+      function writeDay(breath, targetDate = date, change = 1) {
         const days = tx.objectStore('days');
-        onResult(days.get([deviceId, date]), (saved) => {
-          const daily = saved ?? emptyDay(deviceId, date);
-          addDailyBreath(daily, breath);
-          days.put(daily);
+        const key = [deviceId, targetDate];
+        onResult(days.get(key), (saved) => {
+          if (!saved && change < 0) return;
+          const daily = saved ?? emptyDay(deviceId, targetDate);
+          countDailyBreath(daily, breath, change);
+          if (daily.total) days.put(daily);
+          else days.delete(key);
         });
       }
       onResult(devices.get(deviceId), (existing) => {
@@ -225,8 +250,8 @@ function createObservationStore() {
           const events = tx.objectStore('events');
           onResult(events.add({ ...event, deviceId }), (eventId) => {
             markRecent(device, event.timestampMs, eventId);
-            devices.put(device);
             onInserted?.(eventId);
+            devices.put(device);
             if (wasFull) {
               onResult(events.index('byDeviceAndTime').openCursor(eventRange(deviceId)), (oldest) => {
                 oldest?.delete();
@@ -240,15 +265,22 @@ function createObservationStore() {
         }
         const boots = tx.objectStore('boots');
         onResult(boots.get([deviceId, bootKey]), (previous) => {
-          const next = rememberBreath(previous, sequence, event, date);
+          const next = rememberBreath(device, bootKey, previous, sequence, event, date, timeSource);
           if (!next) {
             done(false);
             return;
           }
           if (next.recovered) {
-            boots.put({ deviceId, bootKey, ...next.cursor });
-            writeDay(next.recovered);
-            const { eventId } = next.recovered;
+            const { date: previousDate, eventId } = next.recovered;
+            if (next.cursor) boots.put({ deviceId, bootKey, ...next.cursor });
+            if (date !== previousDate) {
+              if (previousDate) writeDay(next.recovered, previousDate, -1);
+              writeDay(next.recovered);
+            }
+            if (timeSource === estimatedBreathTime) {
+              rememberEstimatedTime(device, bootKey, sequence, date, next.recovered, eventId);
+            }
+            devices.put(device);
             if (eventId !== undefined) {
               const events = tx.objectStore('events');
               onResult(events.get(eventId), (saved) => {
@@ -259,6 +291,7 @@ function createObservationStore() {
           } else {
             write((eventId) => {
               if (event.completionTimeUnknown) next.cursor.undated.at(-1).eventId = eventId;
+              if (timeSource === estimatedBreathTime) rememberEstimatedTime(device, bootKey, sequence, date, event, eventId);
               boots.put({ deviceId, bootKey, ...next.cursor });
             });
           }
@@ -323,22 +356,32 @@ function createObservationStore() {
     else events.splice(index, 0, event);
   }
 
-  function writeMemory(deviceId, event, bootKey, sequence, date) {
+  function writeMemory(deviceId, event, bootKey, sequence, date, timeSource) {
     const device = memoryDevice(deviceId);
     let undated;
-    function writeDay(breath) {
-      const daily = device.days.get(date) ?? emptyDay(deviceId, date);
-      addDailyBreath(daily, breath);
-      device.days.set(date, daily);
+    function writeDay(breath, targetDate = date, change = 1) {
+      const saved = device.days.get(targetDate);
+      if (!saved && change < 0) return;
+      const daily = saved ?? emptyDay(deviceId, targetDate);
+      countDailyBreath(daily, breath, change);
+      if (daily.total) device.days.set(targetDate, daily);
+      else device.days.delete(targetDate);
     }
     if (bootKey !== undefined) {
-      const next = rememberBreath(device.boots.get(bootKey), sequence, event, date);
+      const next = rememberBreath(device, bootKey, device.boots.get(bootKey), sequence, event, date, timeSource);
       if (!next) return false;
-      device.boots.set(bootKey, next.cursor);
+      if (next.cursor) device.boots.set(bootKey, next.cursor);
       if (next.recovered) {
-        writeDay(next.recovered);
-        if (next.recovered.eventId !== undefined) {
-          const index = device.events.findIndex((saved) => memoryEventIds.get(saved) === next.recovered.eventId);
+        const { date: previousDate, eventId } = next.recovered;
+        if (date !== previousDate) {
+          if (previousDate) writeDay(next.recovered, previousDate, -1);
+          writeDay(next.recovered);
+        }
+        if (timeSource === estimatedBreathTime) {
+          rememberEstimatedTime(device, bootKey, sequence, date, next.recovered, eventId);
+        }
+        if (eventId !== undefined) {
+          const index = device.events.findIndex((saved) => memoryEventIds.get(saved) === eventId);
           const saved = device.events[index];
           if (restoreCompletionTime(saved, event.timestampMs)) {
             device.events.splice(index, 1);
@@ -357,10 +400,9 @@ function createObservationStore() {
     }
     if (date) writeDay(event);
     const eventId = ++memoryEventId;
-    if (undated) {
-      undated.eventId = eventId;
-      memoryEventIds.set(event, eventId);
-    }
+    if (undated) undated.eventId = eventId;
+    if (timeSource === estimatedBreathTime) rememberEstimatedTime(device, bootKey, sequence, date, event, eventId);
+    if (undated || timeSource === estimatedBreathTime) memoryEventIds.set(event, eventId);
     markRecent(device, event.timestampMs, eventId);
     insertMemoryEvent(device.events, event);
     if (device.events.length > recordLimit) device.events.pop();
@@ -395,10 +437,10 @@ function createObservationStore() {
     return isDevice(deviceId) && Number.isSafeInteger(timestampMs) && timestampMs >= 0;
   }
 
-  function write(deviceId, event, bootKey, sequence, date) {
+  function write(deviceId, event, bootKey, sequence, date, timeSource) {
     return useStore(
-      (db) => writePersistent(db, deviceId, event, bootKey, sequence, date),
-      () => writeMemory(deviceId, event, bootKey, sequence, date),
+      (db) => writePersistent(db, deviceId, event, bootKey, sequence, date, timeSource),
+      () => writeMemory(deviceId, event, bootKey, sequence, date, timeSource),
     );
   }
 
@@ -421,7 +463,7 @@ function createObservationStore() {
       return write(deviceId, { kind: 'emotion', timestampMs, emotion });
     },
     async noteBreath(deviceId, bootKey, {
-      sequence, valid, peakPa, timestampMs, preset, completionDateUnknown, completionTimeUnknown,
+      sequence, valid, peakPa, timestampMs, preset, completionDateUnknown, completionTimeUnknown, completionTimeSource,
     } = {}) {
       const bootId = typeof bootKey === 'string' && bootKey.length > 0 ||
         Number.isSafeInteger(bootKey) && bootKey >= 0;
@@ -432,7 +474,7 @@ function createObservationStore() {
       if (isGuidePreset(preset)) event.preset = preset;
       if (completionDateUnknown || completionTimeUnknown) event.completionTimeUnknown = true;
       const date = event.completionTimeUnknown ? undefined : localDateKey(timestampMs);
-      return write(deviceId, event, String(bootKey), sequence, date);
+      return write(deviceId, event, String(bootKey), sequence, date, date ? completionTimeSource : undefined);
     },
     summary(deviceId) {
       return useStore(
@@ -531,6 +573,7 @@ function readBreathObservation(data, receivedAt = Date.now(), { cached = false }
   if (!(flags & 1) || !sequence) return;
   const breath = breathFields(flags, sequence, breathPressure(data, 14), receivedAt);
   if (cached) breath.completionDateUnknown = true;
+  else breath.completionTimeSource = estimatedBreathTime;
   return { bootKey: breathBootKey(data), breath };
 }
 
@@ -575,6 +618,7 @@ function readBreathReplayPage(data, afterSequence, receivedAt) {
     const timestampMs = ageMs === 0xffffffff ? receivedAt : Math.max(0, receivedAt - ageMs);
     const breath = breathFields(flags, sequence, breathPressure(data, offset + 5), timestampMs);
     if (ageMs === 0xffffffff || ageMs > receivedAt) breath.completionDateUnknown = true;
+    else breath.completionTimeSource = estimatedBreathTime;
     breaths.push(breath);
     previous = sequence;
   }
@@ -639,7 +683,8 @@ function readRetainedBreathPage(data, afterCursor, receivedAt) {
     const completedAt = data.getUint32(offset + 19, true);
     const breath = breathFields(flags, sequence, breathPressure(data, offset + 17),
       completedAt ? completedAt * 1000 : receivedAt);
-    if (!completedAt) breath.completionTimeUnknown = true;
+    if (completedAt) breath.completionTimeSource = archivedBreathTime;
+    else breath.completionTimeUnknown = true;
     records.push({ cursor, bootKey: breathBootKey(data, offset + 4), breath });
     previous = cursor;
   }
