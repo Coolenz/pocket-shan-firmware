@@ -154,6 +154,9 @@ class FakeClient:
                 raise TimeoutError()
             return
 
+        self.emit_guide(preset, finite)
+
+    def emit_guide(self, preset, finite):
         calibration_start = self.clock + 0.02
         self.pulse_phase(calibration_start, 1, 0, 2, 0)
         at = calibration_start + (3 if self.fault == "bad_timing" else 2)
@@ -188,6 +191,103 @@ class FakeClient:
                           motor=self.fault == "finite_extra_motor")
             return
         self.pulse_phase(at, 2, self.cycles, 4, 1 if preset == 2 else 2)
+
+
+class NoseGuideService(FakeService):
+    def get_characteristic(self, uuid):
+        number = int(uuid[-4:], 16)
+        assert number != 1, "physical nose acceptance must not acquire the control characteristic"
+        return 4 if number == 4 else super().get_characteristic(uuid)
+
+
+class NoseGuideClient(FakeClient):
+    def __init__(self, fault=None):
+        super().__init__(guide.NOSE_GUIDE_CYCLES, fault)
+        self.presses = 0xFFFF
+        self.nose_notifier = None
+        if fault == "mock":
+            self.state = packet(flags=guide.MOCK_PROFILE_FLAG)
+
+    def nose_diagnostics(self):
+        flags = guide.NOSE_READY_FLAG if self.fault != "unready" else 0
+        return bytes([1, flags]) + bytes(10) + self.presses.to_bytes(2, "little") + bytes(2)
+
+    async def start_notify(self, characteristic, callback):
+        if characteristic == 4:
+            self.nose_notifier = callback
+        else:
+            await super().start_notify(characteristic, callback)
+
+    async def stop_notify(self, characteristic):
+        if characteristic == 4:
+            self.nose_notifier = None
+        else:
+            await super().stop_notify(characteristic)
+
+    async def read_gatt_char(self, characteristic, *, use_cached):
+        if characteristic == 4:
+            assert not use_cached
+            return self.nose_diagnostics()
+        return await super().read_gatt_char(characteristic, use_cached=use_cached)
+
+    async def write_gatt_char(self, characteristic, command, *, response):
+        raise AssertionError(f"unexpected BLE control write: {command!r}")
+
+    def start_from_nose(self):
+        if self.fault != "unrelated_start":
+            self.presses = (self.presses + 1) & 0xFFFF
+        self.active = 0
+        self.emit_guide(0, False)
+
+    def stop_from_nose(self):
+        if self.fault != "unrelated_stop":
+            self.clock += 0.1
+            self.nose_notifier(4, self.nose_diagnostics())
+            self.clock += 0.1
+            self.presses += 2 if self.fault == "double_stop" else 1
+            self.nose_notifier(4, self.nose_diagnostics())
+        self.active = 255
+        delay = {"late_stop": 1.3, "stop_uncertain": 0.95}.get(self.fault, 0.35)
+        count = self.state[3]
+        self.pulse_phase(self.clock + delay, guide.IDLE, count, 0, 2)
+
+
+class NoseGuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
+    async def verify(self, client):
+        output = []
+
+        def report(message):
+            output.append(message)
+            if message.startswith("请在"):
+                client.start_from_nose()
+            elif message.startswith("已进入第十一口"):
+                client.stop_from_nose()
+
+        try:
+            with (patch.object(guide, "monotonic", lambda: client.clock),
+                  patch.object(guide, "NOSE_ACTION_TIMEOUT", 0.05)):
+                await guide.verify_nose_guide(client, NoseGuideService(), report=report)
+        finally:
+            self.assertEqual(client.commands, [])
+            self.assertIsNone(client.notifier)
+            self.assertIsNone(client.nose_notifier)
+        return output
+
+    async def test_requires_physical_start_and_stop_and_verifies_ten_cycles(self):
+        client = NoseGuideClient()
+        output = await self.verify(client)
+        self.assertIn("已进入第十一口", output[1])
+        self.assertIn("实物鼻键验收通过", output[-1])
+        self.assertEqual(client.presses, 1)
+
+    async def test_rejects_unproven_or_incorrect_physical_acceptance_with_no_control_write(self):
+        cases = (("unrelated_start", "恰好一次 GPIO13"), ("legacy_ends", "阶段顺序异常"),
+                 ("unrelated_stop", "第二次 GPIO13 鼻键按压超时"), ("late_stop", "1 秒内"),
+                 ("stop_uncertain", "时间分辨率不足"),
+                 ("double_stop", "应只按一次鼻键"), ("mock", "使用模拟外设"), ("unready", "鼻键诊断"))
+        for fault, message in cases:
+            with self.subTest(fault=fault), self.assertRaisesRegex(guide.GuideCheckError, message):
+                await self.verify(NoseGuideClient(fault))
 
 
 class GuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
@@ -471,6 +571,30 @@ class StandbyAcceptanceTest(unittest.IsolatedAsyncioTestCase):
 
 
 class GuideCliTest(unittest.TestCase):
+    def test_nose_guide_routes_only_to_read_only_mode(self):
+        with patch.object(check_s3, "check_ble") as check_ble:
+            self.assertEqual(check_s3.main(["--nose-guide-test"]), 0)
+        check_ble.assert_awaited_once()
+        self.assertIs(check_ble.await_args.kwargs["nose_guide_test"], True)
+        self.assertIsNone(check_ble.await_args.kwargs["guide_test"])
+
+    def test_nose_guide_requires_ble_and_cannot_use_command_guide_options(self):
+        cases = (["--port", "COM9", "--usb-only"], ["--monitor", "1"],
+                 ["--guide-test", "default"], ["--guide-cycles", "10"], ["--guide-three-rounds"])
+        for args in cases:
+            with (self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()),
+                  patch.object(check_s3, "check_ble") as check_ble, self.assertRaises(SystemExit) as error):
+                check_s3.main(["--nose-guide-test", *args])
+            self.assertEqual(error.exception.code, 2)
+            check_ble.assert_not_called()
+
+    def test_selected_usb_preflight_failure_blocks_nose_guide(self):
+        with (patch.object(check_s3, "check_usb", side_effect=check_s3.CheckError("unavailable")) as check_usb,
+              patch.object(check_s3, "check_ble") as check_ble, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(check_s3.main(["--nose-guide-test", "--port", "COM9"]), 1)
+        check_usb.assert_called_once_with("COM9")
+        check_ble.assert_not_called()
+
     def test_three_round_flag_routes_three_cycles_to_ble(self):
         with patch.object(check_s3, "check_ble") as check_ble:
             self.assertEqual(check_s3.main(["--guide-test", "all", "--guide-three-rounds"]), 0)

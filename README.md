@@ -87,6 +87,8 @@ python .\tools\usb_ota.py --port COM9
 
 从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令。阶段内按设备剩余时间核对 100 ms 脉冲及连续脉冲间的 80 ms 间隔。测试结束时发出停止指令，核对待机状态和两次停止提示。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
 
+按 V3 PRD 验收实体鼻键时，设备空闲并断开网页连接后运行 `python .\tools\check_s3.py --nose-guide-test`。按终端提示单击鼻键，等默认 4–2–6 节拍完成十口并进入第十一口后再次单击。工具通过 GPIO13 按压回报和 BLE 状态核对校准、阶段、亮度、马达指令及停止后 1 秒内回待机，仅订阅和读取设备。
+
 验收三轮练习时，运行 `python .\tools\check_s3.py --guide-test all --guide-three-rounds`。工具检查各节拍的三轮顺序、3 秒完成阶段和设备自动回待机。成功完成时由设备自行结束练习。
 
 运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。

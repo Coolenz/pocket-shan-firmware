@@ -1,4 +1,4 @@
-"""Drive a guide from a BLE connection and verify its reported timing."""
+"""Verify the timing reported by BLE for command- or nose-button-started guides."""
 
 import asyncio
 from dataclasses import dataclass
@@ -9,9 +9,15 @@ from time import monotonic
 UUID_STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
 GATT_TIMEOUT = 8
 START_TIMEOUT = 3
+NOSE_ACTION_TIMEOUT = 20
+NOSE_GUIDE_CYCLES = 10
+NOSE_STOP_MAX_SECONDS = 1
 TIMING_TOLERANCE = 0.85
 MIC_STANDBY_FLAG = 0x80
 IDLE_ACTIVITY_FLAGS = 0x3A
+MOCK_PROFILE_FLAG = 0x04
+NOSE_READY_FLAG = 0x04
+NOSE_DOWN_FLAG = 0x80
 EXPECTED_STANDBY_SECONDS = 10
 STANDBY_WAIT_SECONDS = 13
 ACTIVE_OBSERVATION_SECONDS = 11
@@ -84,13 +90,15 @@ async def gatt(awaitable, label):
 
 
 class GuideLink:
-    def __init__(self, client, service):
+    def __init__(self, client, service, *, observe_only=False):
         self.client = client
         self.state = service.get_characteristic(f"{UUID_STEM}0002")
-        self.command = service.get_characteristic(f"{UUID_STEM}0001")
+        self.command = None if observe_only else service.get_characteristic(f"{UUID_STEM}0001")
         self.preset = service.get_characteristic(f"{UUID_STEM}000e")
-        if self.state is None or self.command is None:
-            raise GuideCheckError("设备缺少引导验收所需的 0001 或 0002 特征")
+        if self.state is None:
+            raise GuideCheckError("设备缺少引导验收所需的 0002 状态特征")
+        if not observe_only and self.command is None:
+            raise GuideCheckError("设备缺少引导验收所需的 0001 控制特征")
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue()
 
@@ -106,6 +114,8 @@ class GuideLink:
         return read_preset_report(data)
 
     async def send(self, command):
+        if self.command is None:
+            raise GuideCheckError("只读引导验收不能发送控制命令")
         await gatt(self.client.write_gatt_char(self.command, command, response=True), "写入引导命令")
 
     async def next_state(self, deadline, label, since=0):
@@ -154,8 +164,8 @@ class GuideLink:
         mask, active = await self.read_preset()
         return active == preset_id and bool(mask & GUIDE_FINITE_ACTIVE) == three_rounds
 
-    async def start_state(self, since):
-        deadline = self.loop.time() + START_TIMEOUT
+    async def start_state(self, since, timeout=None):
+        deadline = self.loop.time() + (START_TIMEOUT if timeout is None else timeout)
         while True:
             state = await self.next_state(deadline, "校准", since)
             if state.phase != IDLE or state.recording:
@@ -431,6 +441,121 @@ async def verify_guide(client, service, preset_name, cycles, *, three_rounds=Fal
                 if not check_failed:
                     raise
                 print(f"未能取消订阅引导状态。{error}", file=sys.stderr, flush=True)
+
+
+@dataclass(frozen=True)
+class NoseSample:
+    at: float
+    presses: int
+    down: bool
+
+
+def read_nose_sample(at, data):
+    if len(data) != 16 or data[0] != 1 or not data[1] & NOSE_READY_FLAG:
+        raise GuideCheckError("0004 未回传就绪的 GPIO13 鼻键诊断")
+    return NoseSample(at, int.from_bytes(data[12:14], "little"), bool(data[1] & NOSE_DOWN_FLAG))
+
+
+async def read_nose(link, characteristic):
+    data = await gatt(link.client.read_gatt_char(characteristic, use_cached=False), "读取鼻键诊断")
+    return read_nose_sample(monotonic(), data)
+
+
+def nose_press_count(sample, baseline):
+    return (sample.presses - baseline.presses) & 0xFFFF
+
+
+async def wait_for_nose_press(link, samples, before):
+    deadline = link.loop.time() + NOSE_ACTION_TIMEOUT
+    while True:
+        try:
+            at, data = await asyncio.wait_for(samples.get(), max(0, deadline - link.loop.time()))
+        except asyncio.TimeoutError as error:
+            raise GuideCheckError("等待第二次 GPIO13 鼻键按压超时") from error
+        if at < before.at:
+            continue
+        current = read_nose_sample(at, data)
+        presses = nose_press_count(current, before)
+        if presses > 1:
+            raise GuideCheckError("停止引导时应只按一次鼻键")
+        if presses == 1:
+            return before, current
+        before = current
+
+
+async def verify_nose_guide(client, service, *, report):
+    link = GuideLink(client, service, observe_only=True)
+    diagnostic = service.get_characteristic(f"{UUID_STEM}0004")
+    if diagnostic is None:
+        raise GuideCheckError("固件缺少 0004 鼻键诊断特征")
+
+    nose_samples = asyncio.Queue()
+
+    def capture_nose(_characteristic, data):
+        link.loop.call_soon_threadsafe(nose_samples.put_nowait, (monotonic(), bytes(data)))
+
+    subscribed = []
+    awaiting_user = finished = False
+    preset_id, name, pattern = PRESETS["default"]
+    try:
+        await gatt(client.start_notify(link.state, link.capture), "订阅引导状态")
+        subscribed.append(link.state)
+        idle = await link.ensure_idle(1)
+        check_quiet_idle(idle)
+        if idle.flags & MOCK_PROFILE_FLAG:
+            raise GuideCheckError("当前设备使用模拟外设，无法验收实际鼻键")
+        baseline = await read_nose(link, diagnostic)
+        if baseline.down:
+            raise GuideCheckError("开始前请松开鼻键")
+        ready_at = monotonic()
+        awaiting_user = True
+        report(f"请在 {NOSE_ACTION_TIMEOUT} 秒内单击鼻键并松开。校准后保持引导连续运行十口。")
+        state = await link.start_state(ready_at, NOSE_ACTION_TIMEOUT)
+        state, max_error = await verify_phase(link, state, CALIBRATE, 2, 0, 0, idle.brightness)
+        if not await link.active_preset(preset_id):
+            raise GuideCheckError("鼻键没有启动持续的默认 4–2–6 引导")
+        if nose_press_count(await read_nose(link, diagnostic), baseline) != 1:
+            raise GuideCheckError("开始引导时未观察到恰好一次 GPIO13 鼻键按压")
+
+        for cycle in range(NOSE_GUIDE_CYCLES):
+            for phase, duration in pattern:
+                pulses = 2 if phase == INHALE and cycle else 1
+                state, error = await verify_phase(link, state, phase, duration, cycle, pulses)
+                max_error = max(max_error, error)
+        await verify_pulses(link, state, INHALE, NOSE_GUIDE_CYCLES, 2, duration=pattern[0][1])
+
+        await gatt(client.start_notify(diagnostic, capture_nose), "订阅鼻键诊断")
+        subscribed.append(diagnostic)
+        before_stop = await read_nose(link, diagnostic)
+        if before_stop.down or nose_press_count(before_stop, baseline) != 1:
+            raise GuideCheckError("十口引导期间应松开鼻键并且没有新的按压")
+        stop_at = monotonic()
+        report(f"已进入第十一口。请在 {NOSE_ACTION_TIMEOUT} 秒内单击鼻键并松开，结束引导。")
+        before_press, after_press = await wait_for_nose_press(link, nose_samples, before_stop)
+        idle = await link.stop_state(stop_at)
+        # The diagnostics packet is periodic (200 ms during a guide). Use the last
+        # unchanged count to include that uncertainty in the observed stop window.
+        if idle.at < before_press.at or idle.at - after_press.at > NOSE_STOP_MAX_SECONDS:
+            raise GuideCheckError("未确认设备在第二次鼻键按压后 1 秒内回到待机")
+        if idle.at - before_press.at > NOSE_STOP_MAX_SECONDS:
+            raise GuideCheckError("鼻键与待机通知的时间分辨率不足，无法确认 1 秒内结束")
+        if idle.count < NOSE_GUIDE_CYCLES:
+            raise GuideCheckError("停止时累计呼吸口数少于十口")
+        await verify_pulses(link, idle, IDLE, idle.count, 2, held_level=DIM_LEVEL)
+        if nose_press_count(await read_nose(link, diagnostic), baseline) != 2:
+            raise GuideCheckError("验收应只观察到启动和停止两次鼻键按压")
+        finished = True
+        report(f"实物鼻键验收通过。{name} 连续运行至少十口，鼻键与待机通知符合 1 秒内结束的要求。"
+               f"阶段通知最大时间偏差 {max_error:.2f} 秒，已核对亮度和马达指令。")
+    finally:
+        if awaiting_user and not finished:
+            report("如设备仍在引导，请在设备上单击鼻键结束。")
+        if client.is_connected:
+            for characteristic in reversed(subscribed):
+                try:
+                    await gatt(client.stop_notify(characteristic), "取消订阅鼻键引导验收")
+                except Exception as error:
+                    print(f"未能取消订阅鼻键引导验收。{error}", file=sys.stderr, flush=True)
 
 
 def check_quiet_idle(state):

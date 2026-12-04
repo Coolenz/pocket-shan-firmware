@@ -11,12 +11,12 @@ from pathlib import Path
 if __package__:
     from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
-                                 GuideCheckError, read_preset_report, verify_guide, verify_standby)
+                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
 else:
     from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
     from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
-                                GuideCheckError, read_preset_report, verify_guide, verify_standby)
+                                GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
     from check_s3_inputs import InputCheckError, verify_inputs
 
 
@@ -315,7 +315,7 @@ async def read_telemetry(client, characteristics):
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
-                    address=None, record_test=None, output=None,
+                    nose_guide_test=False, address=None, record_test=None, output=None,
                     input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block"):
     try:
         from bleak import BleakClient, BleakScanner
@@ -328,7 +328,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
             return ((advert.local_name or device.name) == DEVICE_NAME
                     and (not address or device.address.casefold() == address.casefold()))
 
-        if (guide_test or record_test or nose_record_test or input_test or standby_test) and not address:
+        if (guide_test or nose_guide_test or record_test or nose_record_test or input_test or standby_test) and not address:
             discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
             candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
             if len(candidates) > 1:
@@ -351,6 +351,12 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
             if guide_test:
                 try:
                     await verify_guide(client, service, guide_test, guide_cycles, three_rounds=guide_three_rounds)
+                except GuideCheckError as error:
+                    raise CheckError(str(error)) from error
+                return
+            if nose_guide_test:
+                try:
+                    await verify_nose_guide(client, service, report=lambda message: print(message, flush=True))
                 except GuideCheckError as error:
                     raise CheckError(str(error)) from error
                 return
@@ -449,6 +455,8 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--guide-test", choices=GUIDE_TEST_PRESETS,
                       help="从待机启动引导，通过 BLE 通知验收阶段时序和震动指令")
+    mode.add_argument("--nose-guide-test", action="store_true",
+                      help="按提示单击实物鼻键，验收持续十口和按键关闭，BLE 只读")
     mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
                       help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--nose-record-test", action="store_true",
@@ -473,6 +481,8 @@ def main(argv=None):
         parser.error("--monitor 需要 BLE，时长为 0–300 秒")
     if args.guide_test and (args.usb_only or args.monitor):
         parser.error("--guide-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.nose_guide_test and (args.usb_only or args.monitor):
+        parser.error("--nose-guide-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.guide_cycles is not None and not args.guide_test:
         parser.error("--guide-cycles 需要 --guide-test")
     if args.guide_three_rounds and not args.guide_test:
@@ -503,14 +513,14 @@ def main(argv=None):
             check_usb(args.port)
         except CheckError as error:
             print(f"USB OTA 检查失败。{error}", file=sys.stderr, flush=True)
-            if args.guide_test or audio_check or args.input_test or args.standby_test:
+            if args.guide_test or args.nose_guide_test or audio_check or args.input_test or args.standby_test:
                 return 1
             failed = True
     if not args.usb_only:
         try:
             guide_cycles = GUIDE_THREE_ROUNDS if args.guide_three_rounds else (args.guide_cycles or 1)
             asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=guide_cycles,
-                                  guide_three_rounds=args.guide_three_rounds,
+                                  guide_three_rounds=args.guide_three_rounds, nose_guide_test=args.nose_guide_test,
                                   address=args.address, record_test=args.record_test, output=args.output,
                                   input_test=args.input_test, standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
