@@ -83,6 +83,8 @@ dd { font-weight: 700; }
 #audio-memo-generate, #audio-memo-status { margin-top: 10px; }
 .audio-memo-result { display: grid; justify-items: start; gap: 8px; margin-top: 12px; }
 .audio-memo-result label { color: var(--muted); font-size: .88rem; }
+#audio-memo-draft-choices { margin-top: 10px; }
+#audio-memo-draft-select { max-width: 100%; }
 .audio-memo-result textarea {
   width: 100%; min-height: 10rem; padding: 10px 12px; resize: vertical;
   border: 1px solid var(--line); border-radius: 7px; background: #fff; color: inherit;

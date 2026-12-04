@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { webcrypto } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -24,23 +25,34 @@ async function until(predicate) {
 }
 
 function setup({ settings = new Map(), entries = [], hostname = 'localhost', busyOnce = false,
-  linked = new Map(), locks, clock, atomic = false, loseAtomicResponse = false,
-  beforeGeneration = async () => {}, beforeSave = async () => {} } = {}) {
+  linked = new Map(), locks, clock, atomic = false, loseAtomicResponse = false, pathname = '/s3/',
+  allowDiscard = true, blockStorageWrites = false, session = new Map(), available = true,
+  beforeGeneration = async () => {}, beforeSave = async () => {}, beforeLookup = async () => {} } = {}) {
   const archive = new Map(entries.map((entry) => [entry.id, entry]));
   const elements = new Map();
   const requests = [];
   const saved = [];
   const listeners = new Map();
+  const memoCopies = new Map();
   const localStorage = {
     get length() { return settings.size; },
     key: (index) => [...settings.keys()][index],
     getItem: (key) => settings.get(key),
-    setItem: (key, value) => settings.set(key, value),
+    setItem(key, value) {
+      if (blockStorageWrites) throw new Error('Quota exceeded');
+      settings.set(key, String(value));
+    },
     removeItem: (key) => settings.delete(key),
+  };
+  const sessionStorage = {
+    getItem: (key) => session.get(key) ?? null,
+    setItem: (key, value) => session.set(key, String(value)),
+    removeItem: (key) => session.delete(key),
   };
   function el(id) {
     if (!elements.has(id)) {
-      elements.set(id, { hidden: true, disabled: false, textContent: '', checked: false, value: '',
+      elements.set(id, { hidden: true, disabled: false, textContent: '', checked: false, value: '', children: [],
+        replaceChildren(...children) { this.children = children; },
         addEventListener(event, listener) { this[event] = listener; } });
     }
     return elements.get(id);
@@ -48,11 +60,19 @@ function setup({ settings = new Map(), entries = [], hostname = 'localhost', bus
   function response(status, data) {
     return { status, ok: status >= 200 && status < 300, json: async () => data };
   }
-  const ctx = vm.createContext({ URLSearchParams, localStorage, location: { hostname, pathname: '/s3/' },
+  function confirm() { return allowDiscard; }
+  const ctx = vm.createContext({ URLSearchParams, localStorage, sessionStorage, location: { hostname, pathname },
+    crypto: webcrypto, confirm,
+    Option: class Option { constructor(text, value) { this.textContent = text; this.value = value; } },
+    document: { createElement() { return { textContent: '', value: '' }; } },
     navigator: { locks },
     window: {
-      addEventListener: (event, listener) => listeners.set(event, listener),
-      removeEventListener: (event) => listeners.delete(event),
+      confirm,
+      addEventListener(event, listener) {
+        if (!listeners.has(event)) listeners.set(event, new Set());
+        listeners.get(event).add(listener);
+      },
+      removeEventListener: (event, listener) => listeners.get(event)?.delete(listener),
     },
     setTimeout: clock?.set ?? ((callback) => setTimeout(callback, 0)),
     clearTimeout: clock?.clear ?? clearTimeout,
@@ -65,13 +85,14 @@ function setup({ settings = new Map(), entries = [], hostname = 'localhost', bus
       const method = options.method ?? 'GET';
       const emotion = url.searchParams.has('emotion') ? Number(url.searchParams.get('emotion')) : null;
       const color = url.searchParams.get('emotion_color');
-      requests.push({ path: url.pathname, method, search: url.searchParams });
+      requests.push({ path: url.pathname, method, search: url.searchParams, headers: options.headers });
       if (url.pathname === '/api/memo' && method === 'GET') {
-        return response(200, { available: true, library: true, recording_memos: true, recording_emotion_color: true,
+        return response(200, { available, library: available, recording_memos: available, recording_emotion_color: available,
           atomic_recording_memos: atomic });
       }
       if (url.pathname === '/api/memos/by-recording') {
         const memo = linked.get(memoKey(url.searchParams.get('sha256'), emotion, color));
+        await beforeLookup();
         return memo ? response(200, { memo }) : response(404, {});
       }
       if (url.pathname === '/api/memo' && method === 'POST') {
@@ -93,15 +114,32 @@ function setup({ settings = new Map(), entries = [], hostname = 'localhost', bus
       if (url.pathname === '/api/memos' && method === 'POST') {
         await beforeSave();
         const draft = JSON.parse(options.body);
-        const memo = { ...draft, id: `note-${linked.size + 1}`, updated_at: '2026-12-01T01:00:00.000000+00:00' };
-        linked.set(memoKey(draft.recording_sha256, draft.emotion, draft.emotion_color), memo);
+        const memo = { ...draft, id: `note-${linked.size + memoCopies.size + 1}`,
+          updated_at: '2026-12-01T01:00:00.000000+00:00' };
+        if (draft.recording_sha256) linked.set(memoKey(draft.recording_sha256, draft.emotion, draft.emotion_color), memo);
+        else memoCopies.set(memo.id, memo);
         return response(201, { memo });
+      }
+      if (url.pathname.startsWith('/api/memos/') && (method === 'PUT' || method === 'GET')) {
+        const id = decodeURIComponent(url.pathname.slice('/api/memos/'.length));
+        const linkedEntry = Array.from(linked).find(([, memo]) => memo.id === id);
+        const previous = linkedEntry?.[1] ?? memoCopies.get(id);
+        if (!previous) return response(404, {});
+        if (method === 'GET') return response(200, { memo: previous });
+        await beforeSave();
+        if (options.headers['If-Match'] !== `"${previous.updated_at}"`) return response(412, {});
+        const memo = { ...previous, ...JSON.parse(options.body), updated_at: '2026-12-01T01:00:01.000000+00:00' };
+        if (linkedEntry) linked.set(linkedEntry[0], memo);
+        else memoCopies.set(id, memo);
+        return response(200, { memo });
       }
       throw new Error(`Unexpected memo request ${method} ${relative}`);
     } });
   vm.runInContext(source, ctx);
-  const panel = ctx.zhihuRecordingMemo.createRecordingMemo({ el, onSaved: (memo) => saved.push(memo) });
-  return { panel, saved, el, requests, emit: (event, data) => listeners.get(event)?.(data),
+  const panel = ctx.zhihuRecordingMemo.createRecordingMemo({ el, memoPath: pathname, onSaved: (memo) => saved.push(memo) });
+  return { panel, saved, el, requests,
+    emit(event, data) { for (const listener of listeners.get(event) ?? []) listener(data); },
+    hasListener(event) { return Boolean(listeners.get(event)?.size); },
     storeRecording(entry) { archive.set(entry.id, entry); panel.recordingArchived(entry); } };
 }
 
@@ -121,6 +159,212 @@ function heldTimers() {
 }
 
 const generationRequests = (tab) => tab.requests.filter(({ path, method }) => path === '/api/memo' && method === 'POST');
+
+function memoFor(clip) {
+  const memo = { id: `memo-${clip.id}`, title: '录音纪要', source: clip.name, emotion: clip.emotion,
+    emotion_color: clip.emotionColor, markdown: '# 服务端纪要\n', updated_at: '2026-12-01T01:00:00.000000+00:00' };
+  const key = memoKey(clip.digest, clip.emotion, clip.emotionColor);
+  return { memo, key, linked: new Map([[key, memo]]) };
+}
+
+async function openMemo(tab, recording) {
+  tab.panel.setRecording(tab.panel.createClip(recording));
+  await until(() => !tab.el('audio-memo-auto-control').hidden && !tab.el('audio-memo-result').hidden &&
+    !tab.el('audio-memo-status').textContent.includes('正在查找'));
+  return tab.el('audio-memo-editor');
+}
+
+function edit(editor, text) {
+  editor.value = text;
+  editor.input();
+}
+
+test('an edited recording draft survives opening the other local page and clears after saving', async () => {
+  const clip = recording(91);
+  const settings = new Map();
+  const { memo, linked } = memoFor(clip);
+  const writer = setup({ settings, linked, pathname: '/' });
+  await openMemo(writer, clip);
+  edit(writer.el('audio-memo-editor'), '# 在主页面写的草稿');
+  assert.equal(writer.hasListener('beforeunload'), false);
+  assert.equal(writer.el('audio-memo-status').textContent, '草稿已保存在此浏览器。');
+
+  const diagnostics = setup({ settings, linked });
+  assert.equal((await openMemo(diagnostics, clip)).value, '# 在主页面写的草稿');
+  assert.equal(diagnostics.el('audio-memo-source').textContent, clip.name);
+  assert.equal(diagnostics.el('audio-memo-archive').disabled, false);
+  diagnostics.el('audio-memo-archive').click();
+  await until(() => diagnostics.el('audio-memo-status').textContent === '已保存到本机纪要。');
+  const update = diagnostics.requests.find(({ method }) => method === 'PUT');
+  assert.equal(update.path, `/api/memos/${memo.id}`);
+  assert.equal(update.headers['If-Match'], `"${memo.updated_at}"`);
+
+  const reopened = setup({ settings, linked });
+  assert.equal((await openMemo(reopened, clip)).value, '# 在主页面写的草稿');
+  assert.equal(reopened.el('audio-memo-discard').hidden, true);
+  assert.equal(reopened.el('audio-memo-archive').disabled, true);
+});
+
+test('a draft from a stale version survives concurrent saves and can be discarded explicitly', async () => {
+  const clip = recording(92);
+  const settings = new Map();
+  const { memo, key, linked } = memoFor(clip);
+  const writer = setup({ settings, linked });
+  edit(await openMemo(writer, clip), '# 当前未保存的修改');
+  linked.set(key, { ...memo, markdown: '# 另一页保存的版本', updated_at: '2026-12-01T01:00:02.000000+00:00' });
+
+  const reopened = setup({ settings, linked });
+  const editor = await openMemo(reopened, clip);
+  assert.equal(editor.value, '# 当前未保存的修改');
+  if (reopened.el('audio-memo-copy').hidden) {
+    reopened.el('audio-memo-archive').click();
+    await until(() => !reopened.el('audio-memo-copy').hidden);
+    const update = reopened.requests.find(({ method }) => method === 'PUT');
+    assert.equal(update.headers['If-Match'], `"${memo.updated_at}"`);
+  }
+  assert.equal(linked.get(key).markdown, '# 另一页保存的版本');
+  assert.equal(reopened.el('audio-memo-discard').hidden, false);
+  reopened.el('audio-memo-discard').click();
+  await until(() => editor.value === '# 另一页保存的版本');
+  assert.equal((await openMemo(setup({ settings, linked }), clip)).value, '# 另一页保存的版本');
+});
+
+test('a local draft uses the complete recording identity and warns when its persistence fails', async () => {
+  const clip = recording(93);
+  const settings = new Map();
+  const { linked } = memoFor(clip);
+  const writer = setup({ settings, linked });
+  edit(await openMemo(writer, clip), '# 只有原录音来源可以恢复');
+
+  for (const different of [{ ...clip, deviceId: 'toy-b' }, { ...clip, id: 193 },
+    { ...clip, digest: recording(94).digest }, { ...clip, emotionColor: '123456' }, { ...clip, emotion: 0 }]) {
+    const alternate = memoFor(different);
+    const reader = setup({ settings, linked: alternate.linked });
+    assert.equal((await openMemo(reader, different)).value, alternate.memo.markdown);
+  }
+
+  const unwritable = setup({ linked, blockStorageWrites: true });
+  const editor = await openMemo(unwritable, clip);
+  edit(editor, '# 存储已满，仍可复制的修改');
+  assert.equal(editor.value, '# 存储已满，仍可复制的修改');
+  assert.equal(unwritable.hasListener('beforeunload'), true);
+  assert.equal(unwritable.el('audio-memo-save').disabled, false);
+  assert.equal(unwritable.el('audio-memo-status').textContent, '无法在此浏览器保存草稿，可下载 Markdown。');
+});
+
+test('two tabs can recover separate edits for the same recording', async () => {
+  const clip = recording(95);
+  const settings = new Map();
+  const { linked } = memoFor(clip);
+  const first = setup({ settings, linked });
+  const second = setup({ settings, linked });
+  const firstEditor = await openMemo(first, clip);
+  const secondEditor = await openMemo(second, clip);
+  edit(firstEditor, '# 主页面的编辑');
+  edit(secondEditor, '# 联调页的编辑');
+
+  const reopened = setup({ settings, linked });
+  const editor = await openMemo(reopened, clip);
+  const selector = reopened.el('audio-memo-draft-select');
+  assert.equal(reopened.el('audio-memo-draft-choices').hidden, false);
+  assert.equal(selector.children.length, 2);
+  const initial = editor.value;
+  selector.value = selector.children.find(({ value }) => value !== selector.value).value;
+  selector.change();
+  await until(() => editor.value !== initial && !reopened.el('audio-memo-status').textContent.includes('正在查找'));
+  assert.deepEqual(new Set([initial, editor.value]), new Set(['# 主页面的编辑', '# 联调页的编辑']));
+  reopened.el('audio-memo-discard').click();
+  await until(() => editor.value === initial);
+  assert.equal(reopened.el('audio-memo-draft-choices').hidden, true);
+});
+
+test('recovery acknowledges an identical memo that the service already saved', async () => {
+  const clip = recording(96);
+  const settings = new Map();
+  const { memo, key, linked } = memoFor(clip);
+  const original = setup({ settings, linked });
+  edit(await openMemo(original, clip), '# 修改已保存，网页此前未收到确认');
+  linked.set(key, { ...memo, markdown: '# 修改已保存，网页此前未收到确认',
+    updated_at: '2026-12-01T01:00:03.000000+00:00' });
+  const reopened = setup({ settings, linked });
+  assert.equal((await openMemo(reopened, clip)).value, '# 修改已保存，网页此前未收到确认');
+  assert.equal(reopened.el('audio-memo-discard').hidden, true);
+  assert.equal(reopened.el('audio-memo-copy').hidden, true);
+  assert.equal(reopened.el('audio-memo-status').textContent, '已保存到本机纪要。');
+});
+
+test('an earlier lookup cannot mark a just-saved draft as conflicting', async () => {
+  const clip = recording(97);
+  const settings = new Map();
+  const { memo, key, linked } = memoFor(clip);
+  const writer = setup({ settings, linked });
+  edit(await openMemo(writer, clip), '# 可保存的恢复稿');
+
+  const lookup = deferred();
+  const reopened = setup({ settings, linked, beforeLookup: () => lookup.promise });
+  reopened.panel.setRecording(reopened.panel.createClip(clip));
+  await until(() => !reopened.el('audio-memo-auto-control').hidden &&
+    reopened.el('audio-memo-status').textContent.includes('正在查找'));
+  assert.equal(reopened.el('audio-memo-editor').value, '# 可保存的恢复稿');
+  reopened.el('audio-memo-archive').click();
+  await until(() => linked.get(key).updated_at !== memo.updated_at);
+  lookup.resolve();
+  await until(() => reopened.el('audio-memo-status').textContent === '已保存到本机纪要。');
+  assert.equal(reopened.el('audio-memo-editor').value, '# 可保存的恢复稿');
+  assert.equal(reopened.el('audio-memo-copy').hidden, true);
+});
+
+test('a draft from earlier recording metadata can be selected explicitly and uses its original memo', async () => {
+  const clip = recording(98);
+  const corrected = { ...clip, emotion: 0, emotionColor: 'ABCDEF' };
+  const settings = new Map();
+  const { memo, key, linked } = memoFor(clip);
+  const latest = memoFor(corrected);
+  linked.set(latest.key, { ...latest.memo, id: 'corrected-note', markdown: '# 已更新情绪的纪要' });
+  const writer = setup({ settings, linked });
+  edit(await openMemo(writer, clip), '# 原来情绪下的编辑');
+
+  const reopened = setup({ settings, linked });
+  const editor = await openMemo(reopened, corrected);
+  assert.equal(editor.value, '# 已更新情绪的纪要');
+  assert.equal(reopened.el('audio-memo-draft-choices').hidden, false);
+  const selector = reopened.el('audio-memo-draft-select');
+  const choice = selector.children.find(({ value }) => value);
+  assert.match(choice.textContent, /情绪|色值|信息/);
+  selector.value = choice.value;
+  selector.change();
+  await until(() => editor.value === '# 原来情绪下的编辑' &&
+    !reopened.el('audio-memo-status').textContent.includes('正在查找'));
+  reopened.el('audio-memo-archive').click();
+  await until(() => linked.get(key).markdown === '# 原来情绪下的编辑');
+  const update = reopened.requests.find(({ method }) => method === 'PUT');
+  assert.equal(update.path, `/api/memos/${memo.id}`);
+  assert.equal(update.headers['If-Match'], `"${memo.updated_at}"`);
+  assert.equal(linked.get(key).emotion_color, clip.emotionColor);
+  assert.equal(linked.get(latest.key).markdown, '# 已更新情绪的纪要');
+});
+
+test('an older draft can still be exported when no memo service is available', async () => {
+  const clip = recording(99);
+  const corrected = { ...clip, emotionColor: 'FEDCBA' };
+  const settings = new Map();
+  const { linked } = memoFor(clip);
+  const writer = setup({ settings, linked });
+  edit(await openMemo(writer, clip), '# 无服务时也可以恢复');
+
+  const offline = setup({ settings, available: false });
+  offline.panel.setRecording(offline.panel.createClip(corrected));
+  const selector = offline.el('audio-memo-draft-select');
+  await until(() => !offline.el('audio-memo-draft-choices').hidden);
+  assert.equal(offline.el('audio-memo-panel').hidden, false);
+  assert.equal(offline.el('audio-memo-result').hidden, true);
+  selector.value = selector.children.find(({ value }) => value).value;
+  selector.change();
+  assert.equal(offline.el('audio-memo-result').hidden, false);
+  assert.equal(offline.el('audio-memo-editor').value, '# 无服务时也可以恢复');
+  assert.equal(offline.el('audio-memo-save').disabled, false);
+  assert.ok(!offline.requests.some(({ method }) => method !== 'GET'));
+});
 
 test('clearing a transient recording keeps its memo visible while generation and saving finish', async () => {
   const recordingInFlight = recording(81);

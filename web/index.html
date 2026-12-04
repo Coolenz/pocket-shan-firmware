@@ -173,6 +173,9 @@
           <p id="audio-memo-source" class="audio-status"></p>
           <button id="audio-memo-generate" type="button" hidden>生成离线纪要</button>
           <p id="audio-memo-status" class="audio-status" role="status" hidden></p>
+          <label id="audio-memo-draft-choices" class="actions" hidden>
+            本机草稿 <select id="audio-memo-draft-select"></select>
+          </label>
           <div id="audio-memo-result" class="audio-memo-result" hidden>
             <label for="audio-memo-editor">编辑纪要</label>
             <textarea id="audio-memo-editor" rows="8" spellcheck="false"></textarea>
@@ -180,6 +183,7 @@
               <button id="audio-memo-archive" type="button" hidden>保存到本机纪要</button>
               <button id="audio-memo-copy" type="button" hidden>另存为副本</button>
               <button id="audio-memo-save" type="button">下载 Markdown</button>
+              <button id="audio-memo-discard" type="button" hidden>放弃草稿</button>
               <a id="audio-memo-library" href="/#memo-title" target="_blank" rel="noopener" hidden>查看本机纪要</a>
             </div>
           </div>

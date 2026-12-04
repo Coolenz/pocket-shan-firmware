@@ -27,16 +27,21 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
   const save = el('audio-memo-save');
   const archive = el('audio-memo-archive');
   const saveCopy = el('audio-memo-copy');
+  const discard = el('audio-memo-discard');
+  const draftChoices = el('audio-memo-draft-choices');
+  const draftSelect = el('audio-memo-draft-select');
   const library = el('audio-memo-library');
   const autoControl = el('audio-memo-auto-control');
   const autoSwitch = el('audio-memo-auto');
   const autoStatus = el('audio-memo-auto-status');
   const autoPreference = 'zhihu-audio-memo-auto';
   const autoJobPrefix = `${autoPreference}:`;
+  const draftPrefix = 'zhihu-device-memo-draft:';
+  const draftMoods = ['焦虑', '开心', '平静', '疲惫'];
   const retryDelays = [5000, 15000, 30000];
   const autoJobs = new Map();
   const drafts = new Map();
-  const lookups = new Set();
+  const lookups = new Map();
   let available = false;
   let libraryAvailable = false;
   let recordingMemos = false;
@@ -50,6 +55,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
   let capabilityRequest;
   let retryTimer;
   let retryAttempt = 0;
+  let renderedDraftOptions;
 
   const { hostname, pathname } = globalThis.location ?? {};
   const localMemoPage = (hostname === 'localhost' || hostname === '127.0.0.1') && pathname === memoPath;
@@ -67,6 +73,134 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     return typeof draft?.markdown === 'string' && draft.markdown !== (draft.saved ?? '');
   }
 
+  function draftKey(clip) {
+    if (!localMemoPage || !clip || !validJob(clip)) return;
+    const canonical = createRecordingClip({ ...clip, ...clip.file });
+    if (clip.key === canonical.key && clip.archiveKey === canonical.archiveKey) return `${draftPrefix}${clip.key}:`;
+  }
+
+  function archiveDraftPrefix(clip) {
+    if (draftKey(clip)) return `${draftPrefix}${clip.archiveKey.slice(0, -1)},`;
+  }
+
+  function clipForDraft(clip, key) {
+    const prefix = archiveDraftPrefix(clip);
+    if (!prefix || !key.startsWith(prefix)) return;
+    try {
+      const [deviceId, id, digest, emotion, emotionColor] = JSON.parse(key.slice(draftPrefix.length, key.lastIndexOf(':')));
+      const original = createRecordingClip({ ...clip, deviceId, id, digest, emotion, emotionColor });
+      if (original.archiveKey === clip.archiveKey && key.startsWith(draftKey(original))) return original;
+    } catch { /* The storage key must identify this recording and a valid original mood. */ }
+  }
+
+  function rememberDraft(key, record) {
+    try {
+      if (record) sessionStorage.setItem(key, record.key);
+      else sessionStorage.removeItem(key);
+    } catch { /* Any other page can still choose a saved draft for this recording. */ }
+  }
+
+  function storedDrafts(key) {
+    const found = [];
+    if (!key) return found;
+    try {
+      for (let i = 0; i < localStorage.length; ++i) {
+        const entryKey = localStorage.key(i);
+        if (!entryKey?.startsWith(key)) continue;
+        const value = localStorage.getItem(entryKey);
+        try {
+          const data = JSON.parse(value);
+          if (data?.version !== 1 || !Number.isSafeInteger(data.editedAt) ||
+              typeof data.markdown !== 'string' || !dirtyDraft(data)) continue;
+          const { editedAt, id, title, source, emotion, emotionColor, markdown, saved, updatedAt, linked, conflict } = data;
+          found.push({ editedAt, id, title, source, emotion, emotionColor, markdown, saved, updatedAt, linked, conflict,
+            record: { key: entryKey, value } });
+        } catch { /* Ignore malformed local data. */ }
+      }
+    } catch { /* Drafts in this page remain available without storage. */ }
+    return found.sort((a, b) => b.editedAt - a.editedAt || a.record.key.localeCompare(b.record.key));
+  }
+
+  function forgetRecord(record) {
+    if (!record) return true;
+    try {
+      if (localStorage.getItem(record.key) === record.value) localStorage.removeItem(record.key);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function storeDraft(clip, draft) {
+    const key = draftKey(clip);
+    if (!key) return;
+    if (!dirtyDraft(draft)) {
+      forgetRecord(draft.record);
+      if (draft.record) rememberDraft(key);
+      draft.record = undefined;
+      draft.locallySaved = false;
+      return;
+    }
+    draft.persistenceAttempted = true;
+    draft.owner ??= key + (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const { id, title, source, emotion, emotionColor, markdown, saved, updatedAt, linked, conflict } = draft;
+    const value = JSON.stringify({
+      version: 1, editedAt: Date.now(), id, title, source, emotion, emotionColor, markdown, saved, updatedAt, linked, conflict,
+    });
+    try {
+      localStorage.setItem(draft.owner, value);
+      if (draft.record?.key !== draft.owner) forgetRecord(draft.record);
+      draft.record = { key: draft.owner, value };
+      draft.locallySaved = true;
+      rememberDraft(key, draft.record);
+    } catch {
+      draft.locallySaved = false;
+    }
+  }
+
+  function recoverDraft(clip, selectedKey) {
+    const key = draftKey(clip);
+    if (!key) return;
+    const choices = storedDrafts(key);
+    let preferred = selectedKey;
+    if (!preferred) {
+      try { preferred = sessionStorage.getItem(key); } catch { /* Start with the newest draft instead. */ }
+    }
+    const choice = choices.find(({ record }) => record.key === preferred) ?? (!selectedKey ? choices[0] : undefined);
+    if (!choice) return;
+    const draft = { ...choice, recovered: true, locallySaved: true };
+    drafts.set(clip.key, draft);
+    rememberDraft(key, draft.record);
+    return draft;
+  }
+
+  function showDraftChoices(draft) {
+    if (!draftChoices || typeof draftSelect?.replaceChildren !== 'function') return;
+    const others = storedDrafts(archiveDraftPrefix(current)).flatMap((entry) => {
+      const clip = clipForDraft(current, entry.record.key);
+      return clip ? [{ ...entry, clip }] : [];
+    });
+    draftChoices.hidden = others.length < 2 && (others.length === 0 || others[0].record.key === draft?.record?.key);
+    if (draftChoices.hidden) return;
+    const hasSelection = others.some(({ record }) => record.key === draft?.record?.key);
+    const reference = librarySelection?.archiveKey === current.archiveKey ? librarySelection : current;
+    const snapshot = JSON.stringify([reference.key, hasSelection, others.map(({ editedAt, record }) => [editedAt, record.key])]);
+    if (renderedDraftOptions !== snapshot) {
+      renderedDraftOptions = snapshot;
+      const options = others.map(({ editedAt, record, clip }) => {
+        const date = new Date(editedAt).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'medium' });
+        const mood = draftMoods[recordingEmotion(clip)] ?? '情绪未记录';
+        const color = recordingColor(clip);
+        const suffix = clip.key !== reference.key ? ` · 旧录音信息（${mood}${color ? ` #${color}` : ''}）` : '';
+        return new Option(date + suffix, record.key);
+      });
+      if (!hasSelection) options.unshift(new Option('选择要恢复的草稿', ''));
+      draftSelect.replaceChildren(...options);
+    }
+    draftSelect.value = draft?.record?.key ?? '';
+    draftSelect.disabled = Boolean(draft?.saving || (dirtyDraft(draft) && !draft.locallySaved));
+  }
+
   function updatedSource(clip) {
     return Boolean(current?.archiveKey && current.archiveKey === clip?.archiveKey && current.key !== clip.key);
   }
@@ -82,7 +216,9 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     const lookingUp = lookups.has(current?.key);
     const copyRequired = requiresCopy(draft);
     const needsColorSupport = available && current && recordingColor(current) && !recordingEmotionColor;
-    panel.hidden = !current || (!available && !hasMemo && !lookingUp && !draft?.error);
+    showDraftChoices(draft);
+    const hasDraftChoices = draftChoices && !draftChoices.hidden;
+    panel.hidden = !current || (!available && !hasMemo && !lookingUp && !draft?.error && !hasDraftChoices);
     source.textContent = current?.name ?? '';
     useLibrary.hidden = !librarySelection || librarySelection.key === current?.key ||
       (!available && !linkedMemoQuery(librarySelection));
@@ -98,16 +234,28 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     archive.disabled = copyRequired || !value.trim() || draft?.saving || draft?.saved === value;
     saveCopy.hidden = !libraryAvailable || !hasMemo || !copyRequired;
     saveCopy.disabled = !value.trim() || draft?.saving || !copyRequired;
+    if (discard) {
+      discard.hidden = !dirtyDraft(draft);
+      discard.disabled = Boolean(draft?.saving);
+    }
     library.hidden = !libraryAvailable || !draft?.id;
-    status.textContent = lookingUp ? '正在查找已保存的纪要…' : current && pending
+    let localStatus;
+    if (dirtyDraft(draft)) {
+      if (draft.recovered && !draft.manuallyEdited && draft.locallySaved) localStatus = '已恢复本机草稿。';
+      else if (draft.persistenceAttempted) {
+        localStatus = draft.locallySaved ? '草稿已保存在此浏览器。' : '无法在此浏览器保存草稿，可下载 Markdown。';
+      }
+    }
+    const message = lookingUp ? '正在查找已保存的纪要…' : current && pending
       ? pending.key === current.key ? '正在生成离线纪要…' : '正在处理另一段录音…'
       : draft?.saving ? '正在保存到本机纪要…'
         : draft?.error ?? draft?.conflict ?? (needsColorSupport ? '本机纪要服务需要新版接口才能保留这段录音的情绪色。'
           : copyRequired ? '当前纪要缺少版本，请另存为副本或下载 Markdown。'
-          : updatedWhileEditing ? '录音的情绪信息已更新。请先保存当前草稿，再切换到更新后的录音信息。'
-          : draft?.saved === value ? '已保存到本机纪要。' : '');
-    status.hidden = !status.textContent;
-    const dirty = Array.from(drafts.values()).some(dirtyDraft);
+          : localStatus ?? (updatedWhileEditing ? '录音的情绪信息已更新。请先保存当前草稿，再切换到更新后的录音信息。'
+            : draft?.saved === value ? '已保存到本机纪要。' : ''));
+    if (status.textContent !== message) status.textContent = message;
+    status.hidden = !message;
+    const dirty = Array.from(drafts.values()).some((entry) => dirtyDraft(entry) && !entry.locallySaved);
     if (dirty) window.addEventListener('beforeunload', warnBeforeLeave);
     else window.removeEventListener('beforeunload', warnBeforeLeave);
     if (autoControl) {
@@ -122,7 +270,10 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     if (current && ((ifEmpty && !updated) || (updated && keepCurrentDraft()))) return;
     const changed = current?.key !== clip?.key;
     current = clip;
-    if (clip && changed) readLinkedMemo(clip);
+    if (clip && changed) {
+      if (!dirtyDraft(drafts.get(clip.key))) recoverDraft(clip);
+      readLinkedMemo(clip);
+    }
     render();
   }
 
@@ -139,6 +290,15 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     } catch { /* Use an in-memory queue if local preferences are unavailable. */ }
     void readCapabilities().then(() => drainAutomaticMemos());
     window.addEventListener('storage', syncAutomaticJobs);
+    window.addEventListener('storage', (event) => {
+      if (event.key && !event.key.startsWith(draftPrefix)) return;
+      for (const draft of drafts.values()) {
+        if (draft.record && (event.key === null || event.key === draft.record.key) && event.newValue !== draft.record.value) {
+          draft.locallySaved = false;
+        }
+      }
+      render();
+    });
     window.addEventListener('online', retryAutomaticMemos);
     window.addEventListener('focus', retryAutomaticMemos);
   }
@@ -184,37 +344,58 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00$/.test(memo.updated_at) ? memo.updated_at : undefined;
   }
 
-  function savedDraft(memo) {
+  function savedDraft(memo, linked = true) {
     return {
       id: memo.id, title: memo.title, source: memo.source, emotion: memo.emotion, emotionColor: memo.emotion_color,
-      markdown: memo.markdown, saved: memo.markdown, updatedAt: savedVersion(memo), linked: true,
+      markdown: memo.markdown, saved: memo.markdown, updatedAt: savedVersion(memo), linked,
     };
   }
 
-  async function findLinkedMemo(query) {
-    const response = await fetch(`/api/memos/by-recording?${query}`, { cache: 'no-store', redirect: 'error' });
+  async function findMemo(path) {
+    const response = await fetch(path, { cache: 'no-store', redirect: 'error' });
     if (response.status === 404) return;
     const data = await response.json().catch(() => null);
     if (!response.ok || !validStoredMemo(data?.memo)) throw new Error(data?.error || '无法读取已保存的纪要。');
     return data.memo;
   }
 
+  function findLinkedMemo(query) {
+    return findMemo(`/api/memos/by-recording?${query}`);
+  }
+
   function readLinkedMemo(clip) {
     const query = linkedMemoQuery(clip);
     const key = clip.key;
     const draft = drafts.get(key);
-    const mayReplace = () => drafts.get(key) === draft && (draft?.markdown === undefined ||
-      (draft.linked && !draft.saving && !draft.conflict && draft.markdown === draft.saved));
-    if (!query || lookups.has(key) || pending?.key === key || !mayReplace()) return;
-    lookups.add(key);
-    void findLinkedMemo(query).then((memo) => {
-      if (!mayReplace()) return;
-      if (memo) drafts.set(key, savedDraft(memo));
-      else if (draft?.markdown === undefined) drafts.delete(key);
+    const unlinked = Boolean(libraryAvailable && draft?.id && !draft.linked);
+    const mayReplace = () => draft?.markdown === undefined ||
+      ((draft.linked || unlinked) && !draft.saving && !draft.conflict && draft.markdown === draft.saved);
+    const recoveredEdit = draft?.recovered && dirtyDraft(draft);
+    if ((!query && !unlinked) || lookups.has(key) || pending?.key === key || (!recoveredEdit && !mayReplace())) return;
+    const lookup = {};
+    lookups.set(key, lookup);
+    const currentLookup = () => lookups.get(key) === lookup && drafts.get(key) === draft;
+    const request = unlinked ? findMemo(`/api/memos/${encodeURIComponent(draft.id)}`) : findLinkedMemo(query);
+    void request.then((memo) => {
+      if (!currentLookup()) return;
+      if (recoveredEdit && dirtyDraft(draft)) {
+        if (memo?.markdown === draft.markdown && !draft.saving) {
+          forgetRecord(draft.record);
+          const storageKey = draftKey(clip);
+          if (storageKey) rememberDraft(storageKey);
+          drafts.set(key, savedDraft(memo, !unlinked));
+          return;
+        }
+        const changed = draft.id ? memo?.id !== draft.id || savedVersion(memo) !== draft.updatedAt : Boolean(memo);
+        if (changed) draft.conflict = '纪要库已有更新。当前草稿可以另存为副本或下载 Markdown。';
+      } else if (mayReplace()) {
+        if (memo) drafts.set(key, savedDraft(memo, !unlinked));
+        else if (draft?.markdown === undefined) drafts.delete(key);
+      }
     }, (error) => {
-      if (mayReplace()) drafts.set(key, { ...draft, error: `查找纪要失败。${error.message}` });
+      if (currentLookup() && mayReplace()) drafts.set(key, { ...draft, error: `查找纪要失败。${error.message}` });
     }).finally(() => {
-      lookups.delete(key);
+      if (lookups.get(key) === lookup) lookups.delete(key);
       render();
     });
   }
@@ -231,6 +412,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       : (draft.title ?? clipTitle.slice(0, 200).join(''));
     const linkedCreate = !copy && !id && linkedMemoQuery(clip);
     const hasSavedMood = Boolean(draft.id) && draft.emotion !== undefined;
+    lookups.delete(clip.key);
     draft.saving = true;
     draft.error = undefined;
     let savedMemo;
@@ -286,6 +468,10 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       draft.error = `保存失败。${error.message}`;
     } finally {
       draft.saving = false;
+      if (draft.record || draft.manuallyEdited) {
+        if (drafts.get(clip.key) === draft) storeDraft(clip, draft);
+        else if (savedMemo) forgetRecord(draft.record);
+      }
       render();
       if (savedMemo) onSaved(savedMemo);
     }
@@ -300,7 +486,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       if (linkedQuery) {
         const existing = await findLinkedMemo(linkedQuery);
         if (existing) {
-          drafts.set(clip.key, savedDraft(existing));
+          if (!dirtyDraft(drafts.get(clip.key))) drafts.set(clip.key, savedDraft(existing));
           return;
         }
       }
@@ -317,16 +503,17 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       }
       if (saveWithRecording) {
         if (!validStoredMemo(data.memo)) throw new Error('本机纪要服务未确认保存。');
-        drafts.set(clip.key, savedDraft(data.memo));
+        if (!dirtyDraft(drafts.get(clip.key))) drafts.set(clip.key, savedDraft(data.memo));
         onSaved(data.memo);
         return;
       }
       if (typeof data.markdown !== 'string' || !data.markdown.trim()) throw new Error('本机纪要服务未返回结果。');
+      if (dirtyDraft(drafts.get(clip.key))) return;
       const draft = { markdown: data.markdown, generated: data.markdown };
       drafts.set(clip.key, draft);
       await archiveDraft(clip, draft);
     } catch (error) {
-      drafts.set(clip.key, { error: `生成失败。${error.message}` });
+      if (!dirtyDraft(drafts.get(clip.key))) drafts.set(clip.key, { error: `生成失败。${error.message}` });
     } finally {
       pending = undefined;
       render();
@@ -400,10 +587,13 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     const clip = createRecordingClip(entry);
     const query = linkedMemoQuery(clip);
     if (!query) throw new Error('本机纪要服务需要更新才能保留录音信息。');
-    const existingDraft = drafts.get(clip.key);
+    const existingDraft = drafts.get(clip.key) ?? recoverDraft(clip);
     if (existingDraft?.markdown) {
+      const { id, updatedAt, saved } = existingDraft;
       const existing = await findLinkedMemo(query);
       if (!mayGenerate()) return;
+      if (drafts.get(clip.key) !== existingDraft || existingDraft.id !== id ||
+          existingDraft.updatedAt !== updatedAt || existingDraft.saved !== saved) return;
       if (existing) {
         const unedited = existingDraft.markdown === (existingDraft.saved ?? existingDraft.generated);
         if (unedited && !existingDraft.saving && !existingDraft.conflict) drafts.set(clip.key, savedDraft(existing));
@@ -524,7 +714,48 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
 
   editor.addEventListener('input', () => {
     const draft = drafts.get(current?.key);
-    if (draft) draft.markdown = editor.value;
+    if (draft) {
+      draft.markdown = editor.value;
+      draft.manuallyEdited = true;
+      storeDraft(current, draft);
+    }
+    render();
+  });
+
+  draftSelect?.addEventListener('change', () => {
+    if (!current || draftSelect.disabled || !draftSelect.value) return;
+    const clip = clipForDraft(current, draftSelect.value);
+    if (clip) {
+      const existing = drafts.get(clip.key);
+      if (dirtyDraft(existing) && !existing.locallySaved) {
+        current = clip;
+      } else if (recoverDraft(clip, draftSelect.value)) {
+        current = clip;
+        lookups.delete(clip.key);
+        readLinkedMemo(clip);
+      }
+    }
+    render();
+  });
+
+  discard?.addEventListener('click', () => {
+    const clip = current;
+    const draft = drafts.get(clip?.key);
+    if (!dirtyDraft(draft) || draft.saving || !window.confirm('放弃此浏览器里的未保存修改？')) return;
+    if (!forgetRecord(draft.record)) {
+      draft.error = '无法从此浏览器移除草稿。请重试。';
+      render();
+      return;
+    }
+    const key = draftKey(clip);
+    if (key) rememberDraft(key);
+    drafts.delete(clip.key);
+    lookups.delete(clip.key);
+    if (!recoverDraft(clip) && draft.id && typeof draft.saved === 'string') {
+      const { id, title, source, emotion, emotionColor, saved, updatedAt, linked } = draft;
+      drafts.set(clip.key, { id, title, source, emotion, emotionColor, markdown: saved, saved, updatedAt, linked });
+    }
+    readLinkedMemo(clip);
     render();
   });
 
