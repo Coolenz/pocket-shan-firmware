@@ -9,6 +9,8 @@ const feedMoods = [2, 2, 1, 1, 1, 1, 1, 0, 0];
 const el = (id) => document.getElementById(id);
 const missingPressure = -32768;
 const airflowSources = ['无', 'SDP31 压差', 'GPIO DO', '麦克风'];
+const guideStateSilenceMs = 1500;
+const guideStateRetryDelays = [500, 1000];
 const observationHistory = globalThis.zhihuDeviceHistory;
 const observations = observationHistory?.store;
 const observationDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'short', timeStyle: 'short'});
@@ -495,6 +497,7 @@ function endLink(current, resumeDownload) {
   if (!link) return;
   current.link = undefined;
   current.command = undefined;
+  clearTimeout(link.guideStateTimer);
   link.retained?.stop();
   showRetainedHistory('idle');
   link.controller.abort();
@@ -535,7 +538,9 @@ async function observeGatt(link, source, render, { readInitial = false, recoverS
   let hasReport = false;
   let readEvents;
   const accept = (value) => {
-    if (linkActive(link) && render(value) !== false) hasReport = true;
+    if (!linkActive(link) || render(value) === false) return false;
+    hasReport = true;
+    return true;
   };
   const listener = ({ target }) => {
     if (!linkActive(link)) return;
@@ -551,6 +556,26 @@ async function observeGatt(link, source, render, { readInitial = false, recoverS
   };
   source.addEventListener('characteristicvaluechanged', listener);
   link.listeners.push(subscription);
+  async function read() {
+    const events = readEvents = [];
+    let value;
+    let failure;
+    try {
+      value = await source.readValue();
+    } catch (error) {
+      failure = error;
+    } finally {
+      readEvents = undefined;
+    }
+    // Give a genuine notification priority over the event emitted for the read itself.
+    let notified = false;
+    for (const packet of events) {
+      if (packet !== value && accept(packet)) notified = true;
+    }
+    if (notified) return true;
+    if (failure) throw failure;
+    return accept(value);
+  }
   try {
     const run = (operation) => recoverSetup
       ? retryGattSetup(link, () => linkActive(link), () => enqueueGatt(operation, link))
@@ -564,44 +589,53 @@ async function observeGatt(link, source, render, { readInitial = false, recoverS
     if (readInitial && !hasReport) {
       const initial = await run(async () => {
         if (hasReport) return true;
-        const events = readEvents = [];
-        let value;
-        let failure;
-        try {
-          value = await source.readValue();
-        } catch (error) {
-          failure = error;
-        } finally {
-          readEvents = undefined;
-        }
-        // Chrome also dispatches an event for the read result itself.
-        for (const packet of events) if (packet !== value) accept(packet);
+        const received = await read();
         if (!linkActive(link)) return;
-        if (failure && !hasReport) throw failure;
-        if (!hasReport) accept(value);
-        if (recoverSetup && !hasReport) throw new Error('设备状态格式无效');
+        if (recoverSetup && !received) throw new Error('设备状态格式无效');
         return true;
       });
       if (linkActive(link) && !initial && !hasReport) throw new Error('暂未读到有效的设备状态');
     }
-    return detach;
+    return read;
   } catch (error) {
     detach();
     throw error;
   }
 }
 
+function watchGuideState(link, delay = guideStateSilenceMs, attempt = 0) {
+  clearTimeout(link.guideStateTimer);
+  const state = link.stateReport;
+  if (!link.readState || !state || state.phase < 1 || state.phase > 6 || (state.flags & 32)) return;
+  // Object identity prevents queued reads and late failures from replacing newer telemetry.
+  const stillWaiting = () => linkActive(link) && link.stateReport === state;
+  link.guideStateTimer = setTimeout(async () => {
+    try {
+      await enqueueGatt(async () => {
+        if (stillWaiting()) await link.readState();
+      }, link);
+    } catch {
+      // A temporary status read failure can recover without disconnecting.
+    }
+    if (!stillWaiting()) return;
+    el('time').textContent = '设备状态暂未回传';
+    if (attempt < guideStateRetryDelays.length) watchGuideState(link, guideStateRetryDelays[attempt], attempt + 1);
+  }, delay);
+}
+
 async function observeState(primary, link) {
   const get = (number) => retryGattSetup(link, () => linkActive(link),
     () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
   async function subscribe(source, extended) {
-    await observeGatt(link, source, (data) => {
+    link.readState = await observeGatt(link, source, (data) => {
       const state = readState(data, extended);
       if (!state) return false;
       link.stateReport = state;
       if (session.command) renderState(state);
+      watchGuideState(link);
       return true;
     }, { readInitial: true, recoverSetup: true });
+    if (linkActive(link)) watchGuideState(link);
   }
 
   let extended;
