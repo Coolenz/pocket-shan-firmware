@@ -140,12 +140,34 @@ class AudioStoreNativeTests(unittest.TestCase):
             self.assertFalse(unused.exists())
             run(directory, "fingerprint-delete")
             self.assertFalse(fingerprint.exists())
-            for fault in ("fingerprint-space", "fingerprint-read-io"):
+            for fault in ("fingerprint-space", "fingerprint-write-io"):
                 with self.subTest(fingerprint_fault=fault):
-                    directory = output / fault
-                    (directory / "audio").mkdir(parents=True)
+                    directory = seeded_store(fault)
                     run(directory, "fingerprint-failure", fault=fault)
-                    self.assertFalse((directory / "audio" / "00000001.sha").exists())
+                    audio = directory / "audio"
+                    self.assertFalse((audio / "00000002.sha").exists())
+                    capture = (audio / "00000002.opus").read_bytes()
+                    run(directory, "recovered")
+                    self.assertEqual((audio / "00000002.opus").read_bytes(), capture)
+                    check_fingerprint(directory, 2)
+
+            directory = seeded_store("fingerprint-retried")
+            run(directory, "fingerprint-retried", fault="fingerprint-write-once")
+            check_fingerprint(directory, 2)
+
+            directory = seeded_store("fingerprint-overlap")
+            run(directory, "fingerprint-failure", fault="fingerprint-space")
+            audio = directory / "audio"
+            old_marker = (audio / "commit.tmp").read_bytes()
+            old_audio = (audio / "00000002.opus").read_bytes()
+            run(directory, "fingerprint-next-stage", fault="fingerprint-space-before-intent", crashed=True)
+            self.assertEqual((audio / "commit.tmp").read_bytes(), old_marker)
+            self.assertEqual((audio / "capture.intent").read_bytes()[6:10], (3).to_bytes(4, "little"))
+            new_audio = (audio / "capture.tmp").read_bytes()
+            run(directory, "fingerprint-after-overlap")
+            self.assertEqual((audio / "00000002.opus").read_bytes(), old_audio)
+            self.assertEqual((audio / "00000003.opus").read_bytes(), new_audio)
+            check_fingerprint(directory, 3)
 
             def use_legacy_staging(directory):
                 audio = directory / "audio"
@@ -263,12 +285,49 @@ class AudioStoreNativeTests(unittest.TestCase):
             clip.write_bytes(clip.read_bytes()[:10])
             run(directory, "metadata-truncated")
 
-            for phase in ("before-intent", "after-intent", "after-metadata", "after-color", "after-audio"):
+            for phase in ("before-intent", "after-intent", "after-metadata", "after-color", "after-audio", "after-fingerprint"):
                 with self.subTest(phase=phase):
                     directory = stage(phase, phase)
                     run(directory, "recovered")
-                    if phase != "after-audio":
-                        check_fingerprint(directory, 2)
+                    check_fingerprint(directory, 2)
+
+            directory = stage("digest-already-committed", "after-fingerprint")
+            audio = directory / "audio"
+            digest = (audio / "00000002.sha").read_bytes()
+            check_fingerprint(directory, 2, fault="fingerprint-space")
+            self.assertEqual((audio / "00000002.sha").read_bytes(), digest)
+            self.assertFalse((audio / "commit.tmp").exists())
+
+            directory = stage("digest-bound-content-conflict", "after-fingerprint")
+            run(directory, "fingerprint-conflict")
+
+            for filename, offset in (("commit.tmp", 3), ("capture.intent", 3), ("00000002.meta", 1),
+                                     ("00000002.rgb", 8), ("00000002.opus", 37)):
+                with self.subTest(published_recovery_mismatch=filename):
+                    directory = stage(f"published-mismatch-{filename}", "after-audio")
+                    damaged = directory / "audio" / filename
+                    content = bytearray(damaged.read_bytes())
+                    content[offset] ^= 0x40
+                    damaged.write_bytes(content)
+                    run(directory, "published-no-fingerprint")
+                    if filename.startswith("00000002."):
+                        self.assertEqual(damaged.read_bytes(), content)
+
+            directory = stage("published-id-tombstoned", "after-audio")
+            run(directory, "published-no-fingerprint", fault="tombstoned")
+
+            directory = stage("published-sequence-unavailable", "after-audio")
+            run(directory, "published-sequence-protected", fault="sequence-unavailable")
+            check_fingerprint(directory, 2)
+
+            directory = seeded_store("fingerprint-both-names")
+            run(directory, "fingerprint-both-names", fault="fingerprint-both-names")
+            audio = directory / "audio"
+            temporary_digest = (audio / "digest.tmp").read_bytes()
+            published_digest = (audio / "00000002.sha").read_bytes()
+            run(directory, "fingerprint-both-on-boot")
+            self.assertEqual((audio / "digest.tmp").read_bytes(), temporary_digest)
+            self.assertEqual((audio / "00000002.sha").read_bytes(), published_digest)
 
             directory = stage("repeated-interruptions", "after-intent")
             for phase in ("after-metadata", "after-color", "after-audio"):

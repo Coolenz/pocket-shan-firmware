@@ -1448,6 +1448,25 @@ int main(int argc, char **argv)
     uint32_t length;
     uint8_t digest[AUDIO_STORE_SHA256_BYTES];
     assert(audio_store_fingerprint(1, &length, digest) == ESP_ERR_INVALID_STATE);
+    if (strcmp(argv[1], "fingerprint-conflict") == 0) {
+        const char *path = "/audio/00000002.sha";
+        uint8_t original[128], checked[128];
+        const size_t size = read_fixture_file(path, original, sizeof(original));
+        assert(size > AUDIO_STORE_SHA256_BYTES + sizeof(uint32_t));
+        const size_t crc = size - sizeof(uint32_t);
+        original[crc - AUDIO_STORE_SHA256_BYTES] ^= 1;
+        store_le32(original + crc, page_crc(original, crc));
+        write_fixture_file(path, original, size);
+        assert(audio_store_init() == ESP_OK);
+        finish_task();
+        check_idle(2, 2, ESP_ERR_INVALID_RESPONSE);
+        check_read_only(2, 2);
+        assert(read_fixture_file(path, checked, sizeof(checked)) == size);
+        assert(memcmp(checked, original, size) == 0);
+        struct stat info;
+        assert(stat("/audio/commit.tmp", &info) == 0);
+        return 0;
+    }
     if (strcmp(argv[1], "historical") == 0) {
         check_historical_long_recording();
         return 0;
@@ -1461,13 +1480,65 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "record") == 0) {
         record();
     } else if (strcmp(argv[1], "fingerprint-failure") == 0) {
-        assert(audio_store_record_with_color(1, 3, recording_color) == ESP_OK);
-        finish_task();
-        check_idle(1, 1, ESP_OK);
-        check_recording(1, 3, 1000 / FRAME_MS);
-        check_color(1, recording_color);
-        check_fingerprint_unavailable();
+        stage_colored_clip();
+        const bool full = host_fail_at("fingerprint-space");
+        check_idle(2, 2, full ? ESP_OK : ESP_MUXER_ERR_WRITE_DATA);
+        const uint32_t oldest_size = check_recording(1, 3, 1000 / FRAME_MS);
+        check_recording(2, 1, SHORT_FRAMES);
+        check_color(2, recording_color);
+        assert(audio_store_fingerprint(1, &length, digest) == ESP_OK && length == oldest_size);
+        assert(audio_store_fingerprint(2, &length, digest) == ESP_ERR_NOT_FOUND);
+        struct stat info;
+        assert(stat("/audio/commit.tmp", &info) == 0 && stat("/audio/capture.tmp", &info) != 0);
+        assert((stat("/audio/capture.intent", &info) == 0) == !full);
+        if (full) {
+            check_storage_mode(AUDIO_STORE_NORMAL, ESP_OK, 0);
+            assert(audio_store_acknowledge(1, oldest_size) == ESP_OK);
+            assert(audio_store_check_delete(1) == ESP_OK);
+        } else {
+            check_read_only(2, 2);
+        }
+    } else if (strcmp(argv[1], "fingerprint-retried") == 0) {
+        stage_colored_clip();
+        assert(host_actions[HOST_DIGEST_OPEN] == 2 && host_actions[HOST_AUDIO_RENAME] == 1);
+        assert(audio_store_fingerprint(2, &length, digest) == ESP_OK);
+        check_idle(2, 2, ESP_OK);
         check_no_staging_files();
+        check_next_recording(3);
+    } else if (strcmp(argv[1], "fingerprint-next-stage") == 0) {
+        check_idle(2, 2, ESP_OK);
+        assert(audio_store_fingerprint(2, &length, digest) == ESP_ERR_NOT_FOUND);
+        assert(audio_store_record(1, 0) == ESP_OK);
+        finish_task();
+        assert(false && "The fixture must stop before writing the new commit marker");
+    } else if (strcmp(argv[1], "fingerprint-after-overlap") == 0) {
+        check_idle(3, 3, ESP_OK);
+        audio_store_metadata_t metadata;
+        assert(audio_store_metadata(2, true, &metadata) == ESP_OK && metadata.emotion == 1);
+        assert(audio_store_metadata(3, true, &metadata) == ESP_OK && metadata.emotion == 0 &&
+               metadata.sample_count == FRAME_SAMPLES * (1000 / FRAME_MS));
+        assert(audio_store_fingerprint(3, &length, digest) == ESP_OK);
+        check_no_staging_files();
+    } else if (strcmp(argv[1], "published-no-fingerprint") == 0) {
+        check_idle(2, 2, ESP_OK);
+        check_recording(1, 3, 1000 / FRAME_MS);
+        assert(audio_store_fingerprint(2, &length, digest) == ESP_ERR_NOT_FOUND);
+    } else if (strcmp(argv[1], "published-sequence-protected") == 0) {
+        check_idle(2, 2, ESP_FAIL);
+        check_storage_mode(AUDIO_STORE_SEQUENCE_PROTECTED, ESP_FAIL, 0);
+        assert(audio_store_acknowledge(1, check_recording(1, 3, 1000 / FRAME_MS)) == ESP_OK);
+        assert(audio_store_fingerprint(2, &length, digest) == ESP_ERR_NOT_FOUND);
+        struct stat info;
+        assert(stat("/audio/commit.tmp", &info) == 0);
+    } else if (strcmp(argv[1], "fingerprint-both-names") == 0 || strcmp(argv[1], "fingerprint-both-on-boot") == 0) {
+        if (host_fail_at("fingerprint-both-names")) {
+            stage_colored_clip();
+        }
+        check_idle(2, 2, ESP_MUXER_ERR_WRITE_DATA);
+        check_read_only(2, 2);
+        assert(audio_store_fingerprint(1, &length, digest) == ESP_OK);
+        struct stat info;
+        assert(stat("/audio/commit.tmp", &info) == 0 && stat("/audio/digest.tmp", &info) == 0);
     } else if (strcmp(argv[1], "fingerprint-missing") == 0) {
         check_fingerprint_unavailable();
     } else if (strcmp(argv[1], "fingerprint-delete") == 0) {

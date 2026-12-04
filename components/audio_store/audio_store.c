@@ -102,14 +102,15 @@ typedef struct {
 
 static recording_request_t request;
 
-static esp_err_t recover_staged_clip(staged_clip_t *published);
+static esp_err_t recover_staged_clip(uint32_t high_water, esp_err_t sequence_result, bool *keep_final_marker);
 static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
                                  uint32_t *blocked_id);
 static void discard_recording_temps(void);
 static esp_err_t remove_recovery_file(const char *path);
 static esp_err_t newest_other_clip(uint32_t skip, uint32_t *latest);
 static void remove_clip_sidecar(const char *path);
-static void save_clip_fingerprint(const staged_clip_t *clip);
+static esp_err_t save_clip_fingerprint(const staged_clip_t *clip);
+static esp_err_t read_clip_color(uint32_t id, const uint8_t base[METADATA_BYTES], audio_store_metadata_t *metadata);
 
 static void clip_path(char path[32], uint32_t id)
 {
@@ -325,11 +326,14 @@ static esp_err_t mount_store(void)
     if (sequence_result != ESP_OK) {
         ESP_LOGW(TAG, "Recording ID sequence unavailable: %s", esp_err_to_name(sequence_result));
     }
-    staged_clip_t legacy_recovery = {0};
-    esp_err_t recovery_result = recover_staged_clip(&legacy_recovery);
+    bool keep_final_marker = false;
+    esp_err_t recovery_result = recover_staged_clip(persisted_deleted_id, sequence_result, &keep_final_marker);
     if (recovery_result == ESP_OK) {
         discard_recording_temps();
-        recovery_result = remove_recovery_file(TEMP_COMMIT_PATH);
+        if (!keep_final_marker) {
+            unlink(TEMP_FINGERPRINT_PATH);
+            recovery_result = remove_recovery_file(TEMP_COMMIT_PATH);
+        }
     }
     uint32_t blocked_id = 0;
     if (recovery_result == ESP_OK) {
@@ -340,9 +344,6 @@ static esp_err_t mount_store(void)
         ESP_LOGW(TAG, "Audio recovery deferred: %s", esp_err_to_name(recovery_result));
     } else {
         unlink(TEMP_SYNC_PATH);
-        if (legacy_recovery.recording.id) {
-            save_clip_fingerprint(&legacy_recovery);
-        }
     }
     result = scan_recording_catalog(0, !read_only, &catalog);
     if (result != ESP_OK) {
@@ -658,7 +659,6 @@ static void discard_recording_temps(void)
     unlink(TEMP_PATH);
     unlink(TEMP_METADATA_PATH);
     unlink(TEMP_COLOR_PATH);
-    unlink(TEMP_FINGERPRINT_PATH);
 }
 
 static esp_err_t remove_recovery_file(const char *path)
@@ -671,13 +671,13 @@ static esp_err_t remove_recovery_file(const char *path)
     return ESP_MUXER_ERR_WRITE_DATA;
 }
 
-static esp_err_t read_marker_bytes(const char *path, uint8_t bytes[COMMIT_BYTES])
+static esp_err_t read_exact_file(const char *path, uint8_t *bytes, size_t size)
 {
     FILE *file = fopen(path, "rb");
     if (!file) {
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
-    const bool complete = fread(bytes, 1, COMMIT_BYTES, file) == COMMIT_BYTES && fgetc(file) == EOF;
+    const bool complete = fread(bytes, 1, size, file) == size && fgetc(file) == EOF;
     const bool read_error = ferror(file);
     if (fclose(file) != 0 || read_error) {
         return ESP_FAIL;
@@ -707,7 +707,7 @@ static esp_err_t save_marker(const char *path, const staged_clip_t *clip)
         }
         uint8_t actual[COMMIT_BYTES];
         // A failed close can still leave the full marker on flash. Verify before reopening with truncation.
-        const esp_err_t result = read_marker_bytes(path, actual);
+        const esp_err_t result = read_exact_file(path, actual, sizeof(actual));
         if (result == ESP_OK && memcmp(actual, bytes, sizeof(bytes)) == 0) {
             return ESP_OK;
         }
@@ -721,7 +721,7 @@ static esp_err_t save_marker(const char *path, const staged_clip_t *clip)
 static esp_err_t read_marker(const char *path, bool complete, staged_clip_t *clip)
 {
     uint8_t bytes[COMMIT_BYTES];
-    const esp_err_t result = read_marker_bytes(path, bytes);
+    const esp_err_t result = read_exact_file(path, bytes, sizeof(bytes));
     if (result != ESP_OK) {
         return result;
     }
@@ -949,7 +949,111 @@ static esp_err_t commit_clip_with_retry(const char *staging, const staged_clip_t
     return result;
 }
 
-static esp_err_t recover_staged_clip(staged_clip_t *published)
+static bool same_recording(const recording_request_t *first, const recording_request_t *second)
+{
+    return first->id == second->id && first->emotion == second->emotion && first->has_color == second->has_color &&
+           (!first->has_color || memcmp(first->rgb, second->rgb, sizeof(first->rgb)) == 0);
+}
+
+static esp_err_t verify_published_audio(const staged_clip_t *expected)
+{
+    char path[32];
+    clip_path(path, expected->recording.id);
+    staged_clip_t actual = {0};
+    esp_err_t result = recover_capture_footer(path, &actual);
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (actual.bytes != expected->bytes || actual.tail.size != expected->tail.size ||
+        actual.tail.crc != expected->tail.crc) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    metadata_path(path, expected->recording.id);
+    uint8_t base[METADATA_BYTES];
+    result = read_exact_file(path, base, sizeof(base));
+    if (result != ESP_OK) {
+        return result;
+    }
+    const uint16_t tail_size = base[2] | (uint16_t)base[3] << 8;
+    if (base[0] != METADATA_VERSION || base[1] != expected->recording.emotion ||
+        tail_size != expected->tail.size || read_le_u32(base + 4) != expected->tail.crc) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (expected->recording.has_color) {
+        audio_store_metadata_t metadata = {0};
+        result = read_clip_color(expected->recording.id, base, &metadata);
+        if (result != ESP_OK) {
+            return result;
+        }
+        if (!metadata.has_color || memcmp(metadata.rgb, expected->recording.rgb, sizeof(metadata.rgb)) != 0) {
+            return ESP_ERR_INVALID_RESPONSE;
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_err_t commit_published_fingerprint(const staged_clip_t *clip)
+{
+    esp_err_t result = save_clip_fingerprint(clip);
+    if (result == ESP_FAIL || result == ESP_MUXER_ERR_WRITE_DATA) {
+        // The published clip is already visible. Retry its sidecar without publishing or counting it twice.
+        const esp_err_t verified = verify_published_audio(clip);
+        result = verified == ESP_OK ? save_clip_fingerprint(clip) : verified;
+    }
+    return result;
+}
+
+static esp_err_t finish_recovered_fingerprint(const staged_clip_t *clip, bool *keep_final_marker)
+{
+    const esp_err_t result = commit_published_fingerprint(clip);
+    if (result == ESP_ERR_NO_MEM) {
+        // Preserve the verified clip and its retry marker while the user frees space.
+        *keep_final_marker = true;
+        return ESP_OK;
+    }
+    return result;
+}
+
+static esp_err_t recover_published_fingerprint(const staged_clip_t *clip, uint32_t high_water, esp_err_t sequence_result,
+                                                bool *keep_final_marker)
+{
+    struct stat info;
+    if (stat(CAPTURE_PATH, &info) == 0) {
+        // The modern staging recovery owns this name, including ambiguous dual-name cases.
+        return ESP_OK;
+    }
+    if (errno != ENOENT) {
+        return ESP_FAIL;
+    }
+    if (clip->recording.id <= high_water) {
+        return ESP_OK;
+    }
+    staged_clip_t intent;
+    esp_err_t result = read_marker(CAPTURE_INTENT_PATH, false, &intent);
+    if (result == ESP_ERR_INVALID_RESPONSE ||
+        (result == ESP_OK && !same_recording(&clip->recording, &intent.recording))) {
+        return ESP_OK;
+    }
+    if (result != ESP_OK && result != ESP_ERR_NOT_FOUND) {
+        return result;
+    }
+    result = verify_published_audio(clip);
+    if (result == ESP_ERR_NOT_FOUND || result == ESP_ERR_INVALID_RESPONSE) {
+        // This marker does not prove the identity of an existing published recording.
+        return ESP_OK;
+    }
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (sequence_result != ESP_OK) {
+        // Keep the evidence for a later boot while the existing sequence protection controls writes.
+        *keep_final_marker = true;
+        return ESP_OK;
+    }
+    return finish_recovered_fingerprint(clip, keep_final_marker);
+}
+
+static esp_err_t recover_staged_clip(uint32_t high_water, esp_err_t sequence_result, bool *keep_final_marker)
 {
     staged_clip_t clip;
     esp_err_t result = read_marker(TEMP_COMMIT_PATH, true, &clip);
@@ -960,8 +1064,10 @@ static esp_err_t recover_staged_clip(staged_clip_t *published)
         return result;
     }
     result = verify_staged_audio(TEMP_PATH, &clip);
-    if (result == ESP_ERR_NOT_FOUND || result == ESP_ERR_INVALID_RESPONSE) {
-        // An already published clip has no staging file. Leave it untouched.
+    if (result == ESP_ERR_NOT_FOUND) {
+        return recover_published_fingerprint(&clip, high_water, sequence_result, keep_final_marker);
+    }
+    if (result == ESP_ERR_INVALID_RESPONSE) {
         return ESP_OK;
     }
     if (result != ESP_OK) {
@@ -984,7 +1090,10 @@ static esp_err_t recover_staged_clip(staged_clip_t *published)
     }
     result = commit_clip_with_retry(TEMP_PATH, &clip);
     if (result == ESP_OK) {
-        *published = clip;
+        result = verify_published_audio(&clip);
+    }
+    if (result == ESP_OK) {
+        result = finish_recovered_fingerprint(&clip, keep_final_marker);
         ESP_LOGI(TAG, "Recovered recording %" PRIu32, clip.recording.id);
     }
     return result;
@@ -1000,12 +1109,12 @@ static esp_err_t publish_capture(const staged_clip_t *clip, bool *published)
         return result;
     }
     *published = true;
-    const esp_err_t intent_result = remove_recovery_file(CAPTURE_INTENT_PATH);
-    const esp_err_t marker_result = remove_recovery_file(TEMP_COMMIT_PATH);
-    if (intent_result == ESP_OK && marker_result == ESP_OK) {
-        save_clip_fingerprint(clip);
+    result = commit_published_fingerprint(clip);
+    if (result != ESP_OK && result != ESP_ERR_NO_MEM) {
+        return result;
     }
-    return intent_result != ESP_OK ? intent_result : marker_result;
+    const esp_err_t intent_result = remove_recovery_file(CAPTURE_INTENT_PATH);
+    return intent_result == ESP_OK && result == ESP_OK ? remove_recovery_file(TEMP_COMMIT_PATH) : intent_result;
 }
 
 static esp_err_t validate_capture_identity(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
@@ -1090,9 +1199,7 @@ static esp_err_t verify_finished_capture(const staged_clip_t *expected, staged_c
         return result;
     }
     if ((expected->bytes && saved->bytes != expected->bytes) || saved->tail.size != expected->tail.size ||
-        saved->tail.crc != expected->tail.crc || saved->recording.emotion != expected->recording.emotion ||
-        saved->recording.has_color != expected->recording.has_color ||
-        (expected->recording.has_color && memcmp(saved->recording.rgb, expected->recording.rgb, 3) != 0)) {
+        saved->tail.crc != expected->tail.crc || !same_recording(&saved->recording, &expected->recording)) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     return ESP_OK;
@@ -1686,16 +1793,20 @@ static bool hash_clip(FILE *file, uint32_t bytes, uint8_t digest[AUDIO_STORE_SHA
     return hashed;
 }
 
-static void save_clip_fingerprint(const staged_clip_t *clip)
+static bool valid_fingerprint_record(const uint8_t record[FINGERPRINT_BYTES], uint32_t id)
+{
+    return record[0] == FINGERPRINT_VERSION && read_le_u32(record + FINGERPRINT_ID_OFFSET) == id &&
+           read_le_u32(record + FINGERPRINT_CRC_OFFSET) == ogg_crc32(record, FINGERPRINT_CRC_OFFSET);
+}
+
+static esp_err_t save_clip_fingerprint(const staged_clip_t *clip)
 {
     const uint32_t id = clip->recording.id;
     char path[32];
-    fingerprint_path(path, id);
-    remove_clip_sidecar(path);
     clip_path(path, id);
     FILE *file = fopen(path, "rb");
     if (!file) {
-        return;
+        return ESP_FAIL;
     }
     uint8_t record[FINGERPRINT_BYTES] = { FINGERPRINT_VERSION };
     uint8_t *stamp = record + FINGERPRINT_STAMP_OFFSET;
@@ -1704,15 +1815,50 @@ static void save_clip_fingerprint(const staged_clip_t *clip)
     const bool closed = fclose(file) == 0;
     if (!hashed || !closed) {
         ESP_LOGW(TAG, "Could not hash recording %" PRIu32, id);
-        return;
+        return ESP_FAIL;
     }
     write_le_u32(record + FINGERPRINT_ID_OFFSET, id);
     write_le_u32(record + FINGERPRINT_CRC_OFFSET, ogg_crc32(record, FINGERPRINT_CRC_OFFSET));
     fingerprint_path(path, id);
-    if (save_clip_sidecar(TEMP_FINGERPRINT_PATH, path, record, sizeof(record)) != ESP_OK) {
+    uint8_t existing[FINGERPRINT_BYTES];
+    esp_err_t result = read_exact_file(path, existing, sizeof(existing));
+    if (result != ESP_OK && result != ESP_ERR_NOT_FOUND && result != ESP_ERR_INVALID_RESPONSE) {
+        return result;
+    }
+    const bool replace = result != ESP_ERR_NOT_FOUND;
+    struct stat info;
+    if (replace && (stat(TEMP_FINGERPRINT_PATH, &info) == 0 || errno != ENOENT)) {
+        // A torn SPIFFS rename may leave both names pointing at the same object.
+        return ESP_MUXER_ERR_WRITE_DATA;
+    }
+    if (result == ESP_OK && valid_fingerprint_record(existing, id) &&
+        memcmp(existing + FINGERPRINT_STAMP_OFFSET, stamp, SYNC_STAMP_BYTES) == 0) {
+        // A valid record for these file boundaries predates recovery. Keep its digest if the content disagrees.
+        return memcmp(existing + FINGERPRINT_SHA_OFFSET, record + FINGERPRINT_SHA_OFFSET,
+                      AUDIO_STORE_SHA256_BYTES) == 0 ? ESP_OK : ESP_ERR_INVALID_RESPONSE;
+    }
+    result = write_clip_bytes(TEMP_FINGERPRINT_PATH, record, sizeof(record));
+    if (result == ESP_OK) {
+        // SPIFFS will not rename over an existing file. Keep it until the replacement is complete.
+        if (replace && unlink(path) != 0 && errno != ENOENT) {
+            result = ESP_MUXER_ERR_WRITE_DATA;
+        } else if (rename(TEMP_FINGERPRINT_PATH, path) != 0) {
+            if (stat(TEMP_FINGERPRINT_PATH, &info) != 0 && errno == ENOENT &&
+                read_exact_file(path, existing, sizeof(existing)) == ESP_OK &&
+                memcmp(existing, record, sizeof(record)) == 0) {
+                return ESP_OK;
+            }
+            if (stat(path, &info) == 0 || errno != ENOENT) {
+                return ESP_MUXER_ERR_WRITE_DATA;
+            }
+            result = ESP_MUXER_ERR_WRITE_DATA;
+        }
+    }
+    if (result != ESP_OK) {
         unlink(TEMP_FINGERPRINT_PATH);
         ESP_LOGW(TAG, "Could not store fingerprint for recording %" PRIu32, id);
     }
+    return result;
 }
 
 static esp_err_t read_clip_fingerprint(uint32_t id, uint32_t *bytes, uint8_t digest[AUDIO_STORE_SHA256_BYTES])
@@ -1726,22 +1872,16 @@ static esp_err_t read_clip_fingerprint(uint32_t id, uint32_t *bytes, uint8_t dig
     }
     char path[32];
     fingerprint_path(path, id);
-    FILE *file = fopen(path, "rb");
-    if (!file) {
-        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
-    }
     uint8_t record[FINGERPRINT_BYTES];
-    const bool complete = fread(record, 1, sizeof(record), file) == sizeof(record) && fgetc(file) == EOF;
-    const bool read_error = ferror(file);
-    if (fclose(file) != 0 || read_error) {
-        return ESP_FAIL;
+    esp_err_t result = read_exact_file(path, record, sizeof(record));
+    if (result != ESP_OK) {
+        return result == ESP_ERR_INVALID_RESPONSE ? ESP_ERR_NOT_FOUND : result;
     }
-    if (!complete || record[0] != FINGERPRINT_VERSION || read_le_u32(record + FINGERPRINT_ID_OFFSET) != id ||
-        read_le_u32(record + FINGERPRINT_CRC_OFFSET) != ogg_crc32(record, FINGERPRINT_CRC_OFFSET)) {
+    if (!valid_fingerprint_record(record, id)) {
         return ESP_ERR_NOT_FOUND;
     }
     uint8_t stamp[SYNC_STAMP_BYTES];
-    const esp_err_t result = clip_sync_stamp(id, stamp);
+    result = clip_sync_stamp(id, stamp);
     if (result == ESP_ERR_INVALID_RESPONSE) {
         return ESP_ERR_NOT_FOUND;
     }

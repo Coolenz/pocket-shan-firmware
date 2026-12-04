@@ -13,7 +13,7 @@
 
 enum {
     HOST_METADATA_RENAME, HOST_COLOR_RENAME, HOST_AUDIO_RENAME, HOST_MARKER_UNLINK,
-    HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_CATALOG_READ_ERRORS, HOST_ACTION_COUNT,
+    HOST_INTENT_OPEN, HOST_MARKER_OPEN, HOST_CATALOG_READ_ERRORS, HOST_DIGEST_OPEN, HOST_ACTION_COUNT,
 };
 extern unsigned host_actions[HOST_ACTION_COUNT];
 extern unsigned host_color_rename_failures;
@@ -62,7 +62,7 @@ static inline struct dirent *host_readdir(DIR *dir)
 
 static inline void host_crash_at(const char *point)
 {
-    if (host_fail_at(point)) {
+    if (host_fail_at(point) || (strcmp(point, "before-intent") == 0 && host_fail_at("fingerprint-space-before-intent"))) {
         // Emulate loss of the worker and all process state without closing open files.
         _Exit(86);
     }
@@ -101,9 +101,17 @@ static inline FILE *host_fopen(const char *path, const char *mode)
         errno = ENOSPC;
         return NULL;
     }
-    if (*mode == 'w' && strcmp(path, "/audio/digest.tmp") == 0 && host_fail_at("fingerprint-space")) {
-        errno = ENOSPC;
-        return NULL;
+    if (*mode == 'w' && strcmp(path, "/audio/digest.tmp") == 0) {
+        ++host_actions[HOST_DIGEST_OPEN];
+        if (host_fail_at("fingerprint-space") || host_fail_at("fingerprint-space-before-intent")) {
+            errno = ENOSPC;
+            return NULL;
+        }
+        if (host_fail_at("fingerprint-write-io") ||
+            (host_actions[HOST_DIGEST_OPEN] == 1 && host_fail_at("fingerprint-write-once"))) {
+            errno = EIO;
+            return NULL;
+        }
     }
     const bool reading_color = strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.rgb") == 0;
     if (reading_color && host_metadata_fault("rgb-open-io")) {
@@ -262,6 +270,7 @@ static inline int host_rename(const char *source, const char *target)
     const bool is_metadata = strcmp(source, "/audio/metadata.tmp") == 0;
     const bool is_color = strcmp(source, "/audio/color.tmp") == 0;
     const bool is_audio = strcmp(source, "/audio/recording.tmp") == 0 || strcmp(source, "/audio/capture.tmp") == 0;
+    const bool is_digest = strcmp(source, "/audio/digest.tmp") == 0;
     if (is_metadata) {
         ++host_actions[HOST_METADATA_RENAME];
     } else if (is_color) {
@@ -281,7 +290,8 @@ static inline int host_rename(const char *source, const char *target)
         errno = EIO;
         return -1;
     }
-    if (is_audio && (host_fail_at("audio-both-names") || host_fail_at("space-rename"))) {
+    if ((is_audio && (host_fail_at("audio-both-names") || host_fail_at("space-rename"))) ||
+        (is_digest && host_fail_at("fingerprint-both-names"))) {
         // Model two names becoming visible without deleting either one's bytes.
         FILE *staging = fopen(host_path(source), "rb");
         FILE *published = fopen(host_path(target), "wb");
@@ -307,6 +317,8 @@ static inline int host_rename(const char *source, const char *target)
                 errno = EIO;
                 return -1;
             }
+        } else if (is_digest) {
+            host_crash_at("after-fingerprint");
         }
     }
     return result;
