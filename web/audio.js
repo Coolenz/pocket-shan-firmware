@@ -1,6 +1,7 @@
 function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, packet,
   audioArchive, checkpoints, audioLibrary, recordingMemo, moods = ['焦虑', '开心', '平静', '疲惫'] }) {
   let connection;
+  let setup;
   let downloadState;
   let saveUrl;
   let nextToken = 0;
@@ -26,7 +27,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const save = el('audio-save');
   const windowBytes = 4096;
   const checkpointInterval = 32 * 1024;
-  const directoryRetryDelays = [500, 1500];
+  const audioRetryDelays = [500, 1500];
   const maxClipBytes = 6 * 1024 * 1024;
   const maxRecordingSeconds = 60;
   const stopConfirmationTimeout = 2500;
@@ -135,7 +136,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   function directoryRetriesExhausted(current) {
-    return current?.directoryFailures > directoryRetryDelays.length;
+    return current?.directoryFailures > audioRetryDelays.length;
   }
 
   function showDirectoryState(current, canManageFiles) {
@@ -281,6 +282,39 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function check(current) {
     if (!isConnection(current)) {
       throw new Error('蓝牙连接已断开');
+    }
+  }
+
+  function isCurrentSetup(attempt) {
+    return setup === attempt && isSession(attempt.session, attempt.link);
+  }
+
+  function cancelSetup() {
+    const attempt = setup;
+    setup = undefined;
+    attempt?.cancelDelay?.();
+  }
+
+  async function retrySetup(attempt, operation) {
+    for (let retry = 0; retry <= audioRetryDelays.length && isCurrentSetup(attempt); retry++) {
+      try {
+        return await enqueueGatt(() => {
+          if (!isCurrentSetup(attempt)) throw new Error('蓝牙连接已断开');
+          return operation();
+        }, attempt.link);
+      } catch (error) {
+        if (!isCurrentSetup(attempt)) return;
+        if (retry === audioRetryDelays.length) throw error;
+        await new Promise((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            attempt.cancelDelay = undefined;
+            resolve();
+          };
+          const timer = setTimeout(finish, audioRetryDelays[retry]);
+          attempt.cancelDelay = finish;
+        });
+      }
     }
   }
 
@@ -505,7 +539,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       if (!isConnection(current) || current.reloadDirectory || current.count !== count || current.latestId !== latestId) return;
       current.directoryError = error.message;
       current.directoryFailures = (current.directoryFailures ?? 0) + 1;
-      const delay = directoryRetryDelays[current.directoryFailures - 1];
+      const delay = audioRetryDelays[current.directoryFailures - 1];
       if (delay !== undefined) current.directoryTimer = setTimeout(() => {
         current.directoryTimer = undefined;
         refreshDirectory(current);
@@ -520,7 +554,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   function receiveStatus(current, data) {
-    if (!isConnection(current) || data.byteLength !== 16 || data.getUint8(0) !== 1) return;
+    if (!isConnection(current) || !(data instanceof DataView) || data.byteLength !== 16 || data.getUint8(0) !== 1) return;
     current.statusRevision = (current.statusRevision ?? 0) + 1;
     const flags = data.getUint8(1);
     current.ready = Boolean(flags & 1);
@@ -1135,26 +1169,29 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     },
     async connect(primary, currentSession, link) {
       if (!isSession(currentSession, link)) return;
+      cancelSetup();
+      const attempt = setup = { session: currentSession, link };
       if (downloadState && !downloadState.keepLocal && downloadState.deviceId !== currentSession.device.id) clearTransfer();
       if (deletion?.deviceId !== currentSession.device.id) deletionStatus();
-      const get = (number) => enqueueGatt(() => primary.getCharacteristic(characteristic(number)), link);
-      const optional = (number) => get(number).catch((error) => {
-        if (error.name !== 'NotFoundError') throw error;
-      });
+      async function lookup(number) {
+        try { return await primary.getCharacteristic(characteristic(number)); } catch (error) {
+          if (error.name !== 'NotFoundError') throw error;
+        }
+      }
       let current;
       try {
-        const status = await optional(5);
-        if (!isSession(currentSession, link)) return;
-        const transfer = status && await optional(6);
-        if (!isSession(currentSession, link)) return;
+        const status = await retrySetup(attempt, () => lookup(5));
+        if (!isCurrentSetup(attempt)) return;
+        const transfer = status && await retrySetup(attempt, () => lookup(6));
+        if (!isCurrentSetup(attempt)) return;
         if (!status || !transfer) {
           section.hidden = true;
           return;
         }
-        const stream = await optional(7);
-        if (!isSession(currentSession, link)) return;
-        const deleteReports = await optional(9);
-        if (!isSession(currentSession, link)) return;
+        const stream = await enqueueGatt(() => lookup(7), link).catch(() => undefined);
+        if (!isCurrentSetup(attempt)) return;
+        const deleteReports = await enqueueGatt(() => lookup(9), link).catch(() => undefined);
+        if (!isCurrentSetup(attempt)) return;
         current = { session: currentSession, link, status, transfer, stream,
           transferred: new Set(), pausedTransfers: new Map(), pendingReceipts: new Map(), copies: new Map(), copySession: Symbol() };
         connection = current;
@@ -1164,25 +1201,38 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           current.onChunk = (event) => receiveChunk(current, event.target.value);
           stream.addEventListener('characteristicvaluechanged', current.onChunk);
         }
-        await enqueueGatt(async () => {
+        await retrySetup(attempt, async () => {
           check(current);
           await status.startNotifications();
+        });
+        check(current);
+        if (stream) await enqueueGatt(async () => {
           check(current);
-          if (stream) {
-            try {
-              await stream.startNotifications();
-            } catch {
-              stream.removeEventListener('characteristicvaluechanged', current.onChunk);
-              current.stream = undefined;
+          try {
+            await stream.startNotifications();
+          } catch {
+            stream.removeEventListener('characteristicvaluechanged', current.onChunk);
+            current.stream = undefined;
+          }
+        }, link);
+        if (current.statusRevision === undefined) {
+          await retrySetup(attempt, async () => {
+            check(current);
+            if (current.statusRevision !== undefined) return;
+            let initialStatus;
+            try { initialStatus = await status.readValue(); } catch (error) {
+              if (current.statusRevision === undefined) throw error;
+              return;
             }
             check(current);
-          }
-          if (current.statusRevision === undefined) {
-            const initialStatus = await status.readValue();
-            check(current);
             if (current.statusRevision === undefined) receiveStatus(current, initialStatus);
-          }
-          if (deleteReports && current.supportsDeletion) {
+            if (current.statusRevision === undefined) throw new Error('设备录音区状态格式无效');
+          });
+        }
+        check(current);
+        if (deleteReports && current.supportsDeletion) {
+          await enqueueGatt(async () => {
+            check(current);
             current.onDeletion = (event) => receiveDeletion(current, event.target.value);
             current.deletionReports = deleteReports;
             deleteReports.addEventListener('characteristicvaluechanged', current.onDeletion);
@@ -1194,8 +1244,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
             } catch {
               deleteReports.removeEventListener('characteristicvaluechanged', current.onDeletion);
             }
-          }
-        }, link);
+          }, link);
+        }
         check(current);
         current.initialized = true;
         section.hidden = false;
@@ -1212,12 +1262,15 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           removeListeners(current);
           controls();
         }
-        if (!isSession(currentSession, link)) return;
+        if (!isCurrentSetup(attempt)) return;
         section.hidden = true;
-        if (error.name !== 'NotFoundError') throw error;
+        throw error;
+      } finally {
+        if (setup === attempt) cancelSetup();
       }
     },
     disconnect(resumeDownload = false) {
+      cancelSetup();
       const current = connection;
       connection = undefined;
       if (!resumeDownload && downloadState) downloadState.resumeOnReconnect = false;

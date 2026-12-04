@@ -623,7 +623,11 @@ async function attach(current) {
     connectionStatus(`已连接 ${current.device.name}`);
     renderState(link.stateReport);
     if (observations && !mockAvailable) void observeBreaths(current, primary, link).catch(() => {});
-    await audioPanel.connect(primary, current, link);
+    await audioPanel.connect(primary, current, link).catch((error) => {
+      if (!linkActive(link)) return;
+      el('audio-storage').hidden = false;
+      el('audio-status').textContent = `读取设备录音区失败。${error.message}`;
+    });
     if (linkActive(link)) {
       void observeOptionalDiagnostic(primary, link, 'c', renderMicFaults);
       void observeOptionalDiagnostic(primary, link, 'd', renderMicAirflow);

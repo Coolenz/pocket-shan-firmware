@@ -128,6 +128,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     return controls.get(id);
   };
   el('audio-auto-receive').checked = true;
+  el('audio-record').disabled = true;
   const files = new Map();
   const colors = new Map();
   const receipts = new Set();
@@ -137,6 +138,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const windows = [];
   const streamStops = [];
   const reads = [];
+  const setupLookups = [];
+  let statusReads = 0;
   const directoryReads = [];
   const metadataReads = [];
   const memoSelections = [];
@@ -226,19 +229,21 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   async function connect({ interruptAt, legacy = false, failStreamSubscription = false,
     failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
-    blockUnavailable = () => false, directoryUnavailable = () => false } = {}) {
+    blockUnavailable = () => false, directoryUnavailable = () => false,
+    lookupError = () => undefined, readStatus = (value) => value } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
     const current = { device: { id: 'S3' }, command: { writeValueWithResponse: writeCommand } };
     context.session = current;
     status = new Control();
     status.readValue = async () => {
+      statusReads++;
       const initial = snapshot();
       if (raceInitialStatus) {
         status.value = snapshot();
         status.emit('characteristicvaluechanged');
         initial.setUint8(1, initial.getUint8(1) | 2);
       }
-      return initial;
+      return readStatus(initial);
     };
     if (failStatusSubscription) status.startNotifications = async () => { throw new Error('Cannot subscribe to status'); };
     const transfer = new Control();
@@ -327,12 +332,18 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     };
     const characteristics = new Map([[5, status], [6, transfer], [9, new Control()]]);
     if (!legacy) characteristics.set(7, stream);
-    await panel.connect({ getCharacteristic: async (id) => characteristics.get(id) }, current);
+    await panel.connect({ async getCharacteristic(id) {
+      setupLookups.push(id);
+      const failure = lookupError(id);
+      if (failure) throw failure;
+      return characteristics.get(id);
+    } }, current);
   }
 
   return {
     archive, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files, metadataReads, receipts,
-    memoSelections, reads, windows, streamStops, writes,
+    memoSelections, reads, setupLookups, windows, streamStops, writes,
+    get statusReads() { return statusReads; },
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
     hasStatusListener() { return status.listeners.has('characteristicvaluechanged'); },
     preview() { return previews.get(el('audio-save').href); },
@@ -560,6 +571,103 @@ test('a newer recording status notification takes precedence over the initial re
   await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'stale recording status blocked auto receive');
 });
 
+test('reconnect retries both required audio characteristics and archives the recording once', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  await panel.connect();
+  assert.equal(panel.el('audio-record').disabled, false);
+  panel.disconnect();
+
+  const initialLookups = panel.setupLookups.length;
+  const original = recording(0x74);
+  panel.files.set(7, original);
+  const transient = new Set([5, 6]);
+  const connecting = panel.connect({ lookupError: (id) => transient.delete(id)
+    ? new DOMException('Audio characteristic temporarily unavailable', 'NetworkError') : undefined });
+  await until(() => timers.pending.size === 1, '0005 retry did not queue');
+  assert.equal(panel.el('audio-record').disabled, true);
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5]);
+  timers.fire(500);
+  await until(() => timers.pending.size === 1, '0006 retry did not queue');
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5, 5, 6]);
+  timers.fire(500);
+  await connecting;
+  await until(() => panel.receipts.has(7), 'the restored audio link did not acknowledge the recording');
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5, 5, 6, 6, 7, 9]);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+  assert.equal(panel.el('audio-record').disabled, false);
+});
+
+test('audio setup retries a failed status read and rejects a malformed frame before becoming ready', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  let reads = 0;
+  const connecting = panel.connect({ readStatus(value) {
+    ++reads;
+    if (reads === 1) throw new DOMException('Status temporarily unavailable', 'NetworkError');
+    return reads === 2 ? new DataView(new ArrayBuffer(1)) : value;
+  } });
+  await until(() => timers.pending.size === 1, 'failed status read did not queue recovery');
+  timers.fire(500);
+  await until(() => timers.pending.size === 1, 'malformed status did not queue recovery');
+  assert.equal(panel.el('audio-record').disabled, true);
+  timers.fire(1500);
+  await connecting;
+  assert.equal(panel.statusReads, 3);
+  assert.equal(panel.el('audio-record').disabled, false);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('optional lookup failures keep block downloads and leave board deletion disabled', async () => {
+  const panel = makePanel();
+  const original = recording(0x68);
+  panel.files.set(4, original);
+  await panel.connect({ lookupError: (id) => [7, 9].includes(id)
+    ? new DOMException('Optional audio characteristic temporarily unavailable', 'NetworkError') : undefined });
+  await until(() => panel.receipts.has(4), 'optional controls prevented a block download');
+  assert.deepEqual(panel.setupLookups, [5, 6, 7, 9]);
+  assert.deepEqual(panel.windows, []);
+  assert.deepEqual(panel.reads[0], [4, 0]);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 4], ['ARCHIVE COMMIT', 4], ['ACK', 4]]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+  assert.equal(panel.el('audio-delete').hidden, true);
+  assert.equal(panel.el('audio-record').disabled, false);
+});
+
+test('a valid status notification during setup supersedes a failed pending read', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  const read = Promise.withResolvers();
+  const connecting = panel.connect({ readStatus: () => read.promise });
+  await until(() => panel.statusReads === 1, 'waiting for the first status read');
+  panel.notify();
+  read.reject(new DOMException('Status read interrupted', 'NetworkError'));
+  await connecting;
+  assert.equal(panel.el('audio-record').disabled, false);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('explicitly missing audio stays hidden and an old lookup cannot outlive its link', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  await panel.connect({ lookupError: () => new DOMException('Audio transfer absent', 'NotFoundError') });
+  assert.deepEqual(panel.setupLookups, [5]);
+  assert.equal(panel.el('audio-storage').hidden, true);
+  assert.equal(timers.pending.size, 0);
+  panel.disconnect();
+
+  const stale = panel.connect({ lookupError: () => new DOMException('Audio lookup interrupted', 'NetworkError') });
+  await until(() => timers.pending.size === 1, 'old lookup did not queue recovery');
+  panel.disconnect();
+  await stale;
+  assert.deepEqual(panel.setupLookups, [5, 5]);
+  assert.equal(timers.pending.size, 0);
+  await panel.connect();
+  assert.deepEqual(panel.setupLookups, [5, 5, 5, 6, 7, 9]);
+  assert.equal(panel.el('audio-record').disabled, false);
+});
+
 test('accepts only whole-second recording durations from 1 through 60 before sending BLE', async () => {
   const panel = makePanel();
   await panel.connect();
@@ -605,8 +713,14 @@ test('USB microphone use blocks only new board recordings until the reservation 
 });
 
 test('failed setup removes its event listeners before a later connection', async () => {
-  const panel = makePanel();
-  await assert.rejects(panel.connect({ failStatusSubscription: true }), /Cannot subscribe to status/);
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  const failed = assert.rejects(panel.connect({ failStatusSubscription: true }), /Cannot subscribe to status/);
+  await until(() => timers.pending.size === 1, 'subscription retries did not start');
+  timers.fire(500);
+  await until(() => timers.pending.size === 1, 'subscription did not get its final retry');
+  timers.fire(1500);
+  await failed;
   assert.equal(panel.hasStatusListener(), false);
   assert.equal(panel.el('audio-storage').hidden, true);
   panel.files.set(3, recording(0x33));
