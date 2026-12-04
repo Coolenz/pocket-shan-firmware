@@ -16,6 +16,7 @@ typedef struct {
     bool usb_capture;  // USB holds the microphone for an uncompressed recording.
     uint16_t count;
     uint32_t free_bytes, latest_id;
+    uint32_t capture_sequence;  // Advances once after the first audio packet is accepted, even if capture ends immediately.
     esp_err_t last_error;
 } audio_store_status_t;
 

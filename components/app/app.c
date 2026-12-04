@@ -674,6 +674,7 @@ static void run_toy(void *arg)
     publish_diagnostics();
     publish_peripherals(&initial_input);
     audio_store_status_t audio = audio_store_status();
+    uint32_t last_capture_sequence = audio.capture_sequence;
     publish_audio_status(&audio);
     xSemaphoreGive((SemaphoreHandle_t)arg);
 
@@ -685,6 +686,11 @@ static void run_toy(void *arg)
         const bool was_waiting = toy.feed_waiting;
         audio = audio_store_status();
         const bool recording_ended = was_recording && !audio.recording;
+        if (audio.capture_sequence != last_capture_sequence && !audio.capturing) {
+            // A stop during preparation can leave one completed packet between app polls.
+            toy_set_recording(&toy, true, true, now);
+        }
+        last_capture_sequence = audio.capture_sequence;
         toy_set_recording(&toy, audio.recording, audio.capturing, now);
         nose_set_mode(&nose, nose_mode(&toy));
         const bool delete_was_waiting = clip_delete.state == CLIP_DELETE_WAITING;

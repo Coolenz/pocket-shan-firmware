@@ -14,9 +14,13 @@ static unsigned feed_updates;
 static bool board_running, board_recording;
 static uint32_t board_ms;
 static bool board_record_end_edge;
+static bool board_short_capture_succeeded;
+static uint32_t board_capture_sequence;
 static uint32_t board_next_guide_at;
 static uint8_t board_flags, board_mode, board_mood;
-typedef enum { BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_RECORD_END, BOARD_SHUTDOWN } board_scenario_t;
+typedef enum {
+    BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN,
+} board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
 static unsigned archive_starts, archive_submissions, archive_flushes, archive_warning_count;
@@ -187,6 +191,13 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
     } else if (board_scenario == BOARD_RECORD_END) {
         if (board_ms == 200) board_recording = false;
         if (board_ms == board_next_guide_at + 20) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_SHORT_RECORD) {
+        if (board_ms == 120) {
+            // Between app polls the worker either captured one packet before stopping or failed to capture.
+            board_capture_sequence += board_short_capture_succeeded;
+            board_recording = false;
+        }
+        if (board_ms == 700) longjmp(board_done, 1);
     } else if (board_scenario == BOARD_SHUTDOWN) {
         assert(board_ms <= 14000 && "The last cycle must park before its next delay");
     } else {
@@ -212,6 +223,9 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
         const bool pressed = board_record_end_edge ? now == 200 || now == 600 || now == 620 : now == 220;
         return (bsp_inputs_t){ .nose_pressed = pressed };
     }
+    if (board_scenario == BOARD_SHORT_RECORD) {
+        return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 60 || now == 100 || now == 140 };
+    }
     const bool nose_stop = board_scenario == BOARD_NOSE_STOP && now == 13600;
     const bool mixed_press = board_scenario == BOARD_MIXED_STOP &&
                              (now == 13780 || now == 14160 || now == 14180 || now == 14200);
@@ -225,6 +239,13 @@ void bsp_write_outputs(const bsp_outputs_t *outputs)
         const bool expected = board_ms < 100 || (board_ms >= 200 && board_ms < 300) ||
                               (board_ms >= 380 && board_ms < 480);
         assert(outputs->motor == expected);
+    }
+    if (board_scenario == BOARD_SHORT_RECORD) {
+        const bool expected = board_short_capture_succeeded &&
+            ((board_ms >= 120 && board_ms < 220) || (board_ms >= 300 && board_ms < 400) ||
+             (board_ms >= 480 && board_ms < 580));
+        assert(outputs->motor == expected);
+        assert(outputs->red == 190 && outputs->green == 216 && outputs->blue == 195);
     }
     if (board_scenario != BOARD_FEED && board_ms >= 14000) {
         assert(outputs->motor == (board_ms < 14100 || (board_ms >= 14180 && board_ms < 14280)));
@@ -240,7 +261,8 @@ audio_store_status_t audio_store_status(void)
 {
     assert(board_running);
     return (audio_store_status_t){ .ready = true, .recording = board_recording,
-                                  .capturing = board_scenario == BOARD_RECORD_END && board_recording };
+                                  .capturing = board_scenario == BOARD_RECORD_END && board_recording,
+                                  .capture_sequence = board_capture_sequence };
 }
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count) { abort(); }
@@ -521,6 +543,21 @@ static void check_nose_press_at_recording_end(bool overlaps_terminal_poll)
     board_running = false;
 }
 
+static void check_capture_between_polls(bool captured)
+{
+    board_scenario = BOARD_SHORT_RECORD;
+    board_ms = 0;
+    board_recording = false;
+    board_running = true;
+    board_short_capture_succeeded = captured;
+    board_capture_sequence = UINT32_MAX;
+    const unsigned previous_starts = record_starts, previous_stops = record_stops;
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(board_ms == 700 && board_mode == MODE_IDLE && !board_recording);
+    assert(record_starts == previous_starts + 1 && record_stops == previous_stops + 1);
+    board_running = false;
+}
+
 int main(void)
 {
     commands = &pending;
@@ -595,6 +632,8 @@ int main(void)
     check_guide_stop_reports_breath(BOARD_MIXED_STOP);
     check_nose_press_at_recording_end(true);
     check_nose_press_at_recording_end(false);
+    check_capture_between_polls(true);
+    check_capture_between_polls(false);
     check_archive_startup();
     check_restart_finishes_current_breath();
     puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
@@ -602,6 +641,7 @@ int main(void)
     puts("Guide stop passed: BLE and nose retain the completed exhale once, with stop haptics and history replay");
     puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
+    puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");
     puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");
     return 0;
 }

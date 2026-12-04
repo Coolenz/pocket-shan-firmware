@@ -501,6 +501,7 @@ static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp
         if (frames_written == 1) {
             xSemaphoreTake(lock, portMAX_DELAY);
             status.capturing = true;
+            ++status.capture_sequence;
             xSemaphoreGive(lock);
         }
     }

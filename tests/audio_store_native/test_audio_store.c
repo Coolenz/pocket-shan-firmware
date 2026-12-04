@@ -555,30 +555,31 @@ static void check_recording_start(void)
     assert(audio_store_record(1, 3) == ESP_OK);
     finish_task();
     check_idle(0, 0, ESP_ERR_NO_MEM);
-    assert(!capture_open);
+    assert(!capture_open && audio_store_status().capture_sequence == 0);
 
     encoder_open_error = ESP_AUDIO_ERR_OK;
     capture_begin_error = ESP_ERR_INVALID_STATE;
     assert(audio_store_record(1, 3) == ESP_OK);
     finish_task();
     check_idle(0, 0, ESP_ERR_INVALID_STATE);
-    assert(!capture_open);
+    assert(!capture_open && audio_store_status().capture_sequence == 0);
 
     capture_begin_error = ESP_OK;
     timeout_frame = 1;
     assert(audio_store_record(1, 3) == ESP_OK);
     finish_task();
     check_idle(0, 0, ESP_ERR_TIMEOUT);
-    assert(capture_frames == 0 && !capture_open);
+    assert(capture_frames == 0 && !capture_open && audio_store_status().capture_sequence == 0);
 
     timeout_frame = 0;
     assert(audio_store_record(1, 3) == ESP_OK);
     assert(audio_store_stop() == ESP_OK);
     const audio_store_status_t pending = audio_store_status();
-    assert(pending.recording && !pending.capturing && pending.stopping);
+    assert(pending.recording && !pending.capturing && pending.stopping && pending.capture_sequence == 0);
     assert(!audio_store_reserve_update());
     finish_task();
     check_idle(1, 1, ESP_OK);
+    assert(audio_store_status().capture_sequence == 1);
     check_recording(1, 3, 1);
     puts("Audio store passed: preparation failures stay unconfirmed and an immediate stop still saves captured audio");
 }

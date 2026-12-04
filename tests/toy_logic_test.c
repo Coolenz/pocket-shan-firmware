@@ -759,6 +759,27 @@ static void test_recording_feedback(void)
     assert(toy_outputs(&toy, 1420).brightness == 100 && toy_outputs(&toy, 1420).motor);
 }
 
+static void test_recording_feedback_for_short_capture(void)
+{
+    toy_t toy;
+    const bsp_inputs_t quiet = {0};
+    const uint32_t start = UINT32_MAX - 10;
+    toy_init(&toy, start);
+    toy_set_recording(&toy, true, true, start);
+    assert(toy_outputs(&toy, start).motor);
+
+    toy_set_recording(&toy, true, false, start + 20);
+    assert(toy_outputs(&toy, start + 20).green != 255);
+    for (uint32_t elapsed = 20; elapsed <= 580; elapsed += 20) {
+        const uint32_t now = start + elapsed;
+        toy_set_recording(&toy, elapsed < 40, false, now);
+        assert(!toy_step(&toy, &quiet, now, NULL));
+        const bool expected = elapsed < 100 || (elapsed >= 180 && elapsed < 280) ||
+                              (elapsed >= 360 && elapsed < 460);
+        assert(toy_outputs(&toy, now).motor == expected);
+    }
+}
+
 static void test_reminder_after_queued_haptics(void)
 {
     const uint32_t first_mood = UINT32_MAX - 3000;
@@ -1003,6 +1024,7 @@ int main(void)
     test_emotion_profile_during_guide_and_recording();
     test_guide_haptic_priority();
     test_recording_feedback();
+    test_recording_feedback_for_short_capture();
     test_reminder_after_queued_haptics();
     test_standby();
     puts("Nose timing, breathing, pressure and microphone fallback, emotion, haptics, recording and standby passed");

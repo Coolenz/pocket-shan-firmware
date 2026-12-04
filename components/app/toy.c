@@ -279,9 +279,14 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
         return;
     }
     toy->capturing = capturing;
-    toy->recording_at = now;
-    clear_haptics(toy);
-    toy->reminder = false;
+    if (capturing) {
+        toy->recording_at = now;
+        clear_haptics(toy);
+        toy->reminder = false;
+    } else {
+        // Keep any remaining part of the start pulse and its separation from the two end pulses.
+        advance_haptics(toy, now);
+    }
     haptic(toy, now, HAPTIC_SHORT_MS, !capturing);
 }
 
