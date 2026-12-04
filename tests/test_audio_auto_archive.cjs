@@ -924,6 +924,28 @@ test('resumes an interrupted automatic receive from a complete verified window',
   assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
 });
 
+test('restarts a requested manual download when the link dropped before its first byte', async () => {
+  const panel = makePanel({ autoReceive: false });
+  const original = recording(0xad);
+  panel.files.set(7, original);
+  await panel.connect({ legacy: true, interruptAt: 0 });
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled, 'manual download was not ready');
+  await download.emit('click');
+  assert.deepEqual(panel.reads, [[7, 0]]);
+  assert.equal(panel.el('audio-progress').value, 0);
+  assert.match(panel.el('audio-transfer-status').textContent, /重连后继续下载/);
+  assert.deepEqual(panel.archive, []);
+
+  panel.files.set(8, recording(0xe2));
+  await panel.connect({ legacy: true });
+  await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'reconnect did not restart the requested download');
+  assert.deepEqual(panel.reads.slice(0, 3), [[7, 0], [7, 0], [7, 512]]);
+  assert.deepEqual(panel.archive.map(({ id }) => id), [7]);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+  assert.equal(panel.el('audio-auto-receive').checked, false);
+});
+
 test('a partial same-link read failure lets subsequent clips archive and preserves manual resume', async (t) => {
   for (const failAppend of [false, true]) {
     await t.test(failAppend ? 'in-memory fallback' : 'durable checkpoint', async () => {

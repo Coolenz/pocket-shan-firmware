@@ -553,7 +553,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     setRecording,
     recordingArchived,
     clearRecording(key) {
-      if (current?.key === key && current) setRecording();
+      if (current && current.key === key && !keepCurrentDraft()) setRecording();
     },
     setLibrarySelection(clip) {
       librarySelection = clip;

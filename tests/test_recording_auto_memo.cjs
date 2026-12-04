@@ -122,6 +122,37 @@ function heldTimers() {
 
 const generationRequests = (tab) => tab.requests.filter(({ path, method }) => path === '/api/memo' && method === 'POST');
 
+test('clearing a transient recording keeps its memo visible while generation and saving finish', async () => {
+  const recordingInFlight = recording(81);
+  const generation = deferred();
+  const save = deferred();
+  const tab = setup({ beforeGeneration: () => generation.promise, beforeSave: () => save.promise });
+  const clip = tab.panel.createClip(recordingInFlight);
+  tab.panel.setRecording(clip);
+  const generate = tab.el('audio-memo-generate');
+  await until(() => !generate.hidden && !generate.disabled);
+  const generated = generate.click();
+  await until(() => generationRequests(tab).length === 1);
+
+  tab.panel.clearRecording(clip.key);
+  assert.equal(tab.el('audio-memo-panel').hidden, false);
+  assert.equal(tab.el('audio-memo-source').textContent, clip.name);
+  assert.match(tab.el('audio-memo-status').textContent, /正在生成/);
+
+  generation.resolve();
+  await until(() => tab.requests.some(({ path, method }) => path === '/api/memos' && method === 'POST'));
+  tab.panel.clearRecording(clip.key);
+  assert.equal(tab.el('audio-memo-editor').value, `# ${clip.name}\n`);
+  save.resolve();
+  await generated;
+  assert.equal(tab.saved[0].recording_sha256, recordingInFlight.digest);
+  assert.equal(tab.el('audio-memo-editor').value, `# ${clip.name}\n`);
+  assert.equal(tab.el('audio-memo-status').textContent, '已保存到本机纪要。');
+
+  tab.panel.clearRecording(clip.key);
+  assert.equal(tab.el('audio-memo-panel').hidden, true);
+});
+
 test('archive memo is recovered after losing the response to a single server save', async () => {
   const clip = recording(23);
   const settings = new Map([[preference, 'on'], [jobKey(clip), '1']]);

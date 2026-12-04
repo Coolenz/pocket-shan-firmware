@@ -898,9 +898,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function maybeTransfer(current) {
     if (!canTransfer(current)) return;
     const selected = selectedFile(current);
-    if (canResume(current, selected) && downloadState.resumeOnReconnect) {
+    if (downloadState?.resumeOnReconnect && matchesFile(current, selected)) {
       downloadState.resumeOnReconnect = false;
-      void downloadFile(current, selected);
+      void downloadFile(current, selected, downloadState.automatic);
       return;
     }
     if (!pausedTransfer(current, selected) &&
