@@ -11,78 +11,117 @@ function openArchive(indexedDB, locks) {
   return vm.runInNewContext(source + '\naudioArchive', { indexedDB, Blob, navigator: locks && { locks } });
 }
 
-function storageFixture(locks) {
-  let rows = [];
+function storageFixture(locks, { version = 0, recordings = [] } = {}) {
+  const tables = new Map(version ? [['recordings', recordings]] : []);
+  const created = [];
   let finishWrite;
   const nextWrite = () => new Promise((resolve) => { finishWrite = resolve; });
+  function matches([deviceId, id, digest]) {
+    return (row) => row.deviceId === deviceId && row.id === id && row.digest === digest;
+  }
   const db = {
     createObjectStore(name, { keyPath }) {
-      assert.equal(name, 'recordings');
+      assert.ok(['recordings', 'removed'].includes(name));
+      assert.equal(tables.has(name), false, 'upgrading must preserve existing object stores');
       assert.deepEqual(Array.from(keyPath), ['deviceId', 'id', 'digest']);
+      tables.set(name, []);
+      created.push(name);
       return {
         createIndex(index, key) {
+          assert.equal(name, 'recordings');
           assert.equal(index, 'byClip');
           assert.deepEqual(Array.from(key), ['deviceId', 'id']);
         },
       };
     },
-    transaction(name, mode, options) {
-      assert.equal(name, 'recordings');
+    transaction(scope, mode, options) {
+      const names = typeof scope === 'string' ? [scope] : Array.from(scope);
+      assert.deepEqual(names, mode === 'readwrite' ? ['recordings', 'removed'] : ['recordings']);
       if (mode === 'readwrite') assert.equal(options.durability, 'strict');
+      const mutations = [];
+      let reading = 0;
+      let completed = false;
       const tx = {
-        objectStore: () => ({
-          get([deviceId, id, digest]) {
-            const request = { result: rows.find((row) => row.deviceId === deviceId && row.id === id && row.digest === digest) };
-            queueMicrotask(() => request.onsuccess?.());
-            return request;
-          },
-          getAll: () => ({ result: rows.slice() }),
-          index: () => ({
-            getAll: ([deviceId, id]) => ({ result: rows.filter((row) => row.deviceId === deviceId && row.id === id) }),
-          }),
-          put(row) {
-            return write(() => {
-              rows = rows.filter((item) => item.deviceId !== row.deviceId || item.id !== row.id || item.digest !== row.digest);
-              rows.push(structuredClone(row));
-            });
-          },
-          delete([deviceId, id, digest]) {
-            return write(() => {
-              rows = rows.filter((row) => row.deviceId !== deviceId || row.id !== id || row.digest !== digest);
-            });
-          },
-        }),
+        objectStore(name) {
+          assert.ok(names.includes(name) && tables.has(name));
+          return {
+            get: (key) => read(tables.get(name).find(matches(key))),
+            getAll: () => read(tables.get(name).slice()),
+            index(index) {
+              assert.equal(name, 'recordings');
+              assert.equal(index, 'byClip');
+              return {
+                getAll: ([deviceId, id]) => read(tables.get(name).filter((row) => row.deviceId === deviceId && row.id === id)),
+              };
+            },
+            put(row) {
+              const discard = matches([row.deviceId, row.id, row.digest]);
+              return write(() => tables.set(name, [...tables.get(name).filter((item) => !discard(item)), structuredClone(row)]));
+            },
+            delete(key) {
+              const discard = matches(key);
+              return write(() => tables.set(name, tables.get(name).filter((item) => !discard(item))));
+            },
+          };
+        },
+        abort(error) {
+          completed = true;
+          tx.error = error;
+          queueMicrotask(() => tx.onabort());
+        },
       };
-      function write(apply) {
-        const request = {};
-        finishWrite({
-          request,
-          commit() {
-            apply();
-            tx.oncomplete();
-          },
-          abort(error) {
-            tx.error = error;
-            tx.onabort();
-          },
+      function finishRead() {
+        if (reading || mutations.length || completed) return;
+        completed = true;
+        tx.oncomplete();
+      }
+      function read(result) {
+        const request = { result };
+        ++reading;
+        queueMicrotask(() => {
+          request.onsuccess?.();
+          --reading;
+          finishRead();
         });
         return request;
       }
-      if (mode === 'readonly') queueMicrotask(() => tx.oncomplete());
+      function write(apply) {
+        assert.equal(mode, 'readwrite');
+        mutations.push(apply);
+        const request = {};
+        if (mutations.length === 1) {
+          finishWrite({
+            request,
+            commit() {
+              for (const mutation of mutations) mutation();
+              completed = true;
+              tx.oncomplete();
+            },
+            abort: tx.abort,
+          });
+        }
+        return request;
+      }
+      queueMicrotask(finishRead);
       return tx;
     },
   };
   const indexedDB = {
-    open() {
+    open(name, targetVersion) {
+      assert.equal(name, 'liukanshan-audio');
+      assert.equal(targetVersion, 2);
       const request = { result: db };
       queueMicrotask(() => {
-        request.onupgradeneeded();
+        if (targetVersion > version) {
+          request.onupgradeneeded({ oldVersion: version });
+          version = targetVersion;
+        }
         request.onsuccess();
       });
       return request;
     },
   };
-  return { archive: openArchive(indexedDB, locks), indexedDB, nextWrite };
+  return { archive: openArchive(indexedDB, locks), indexedDB, nextWrite, created, tables };
 }
 
 function entry(deviceId, digest, savedAt) {
@@ -129,6 +168,18 @@ test('keeps different content with the same device and clip ID and rejects inval
   await assert.rejects(openArchive().list());
 });
 
+test('adds the removal store to a version 1 archive and preserves its byClip index and audio', async () => {
+  const clip = { ...entry('old-s3', 'a'.repeat(64), 10), emotion: 3, emotionColor: 'ABCDEF' };
+  const { archive, created } = storageFixture(undefined, { version: 1, recordings: [clip] });
+
+  const saved = await archive.get(clip.deviceId, clip.id);
+  assert.deepEqual(created, ['removed']);
+  assert.equal(saved.digest, clip.digest);
+  assert.equal(saved.emotionColor, 'ABCDEF');
+  assert.equal(await saved.blob.text(), clip.digest);
+  assert.equal((await archive.list()).length, 1);
+});
+
 test('removes only the exact recording after commit and accepts repeated removal', async () => {
   const { archive, nextWrite } = storageFixture();
   const target = entry('s3', 'a'.repeat(64), 10);
@@ -171,7 +222,7 @@ test('removes only the exact recording after commit and accepts repeated removal
 });
 
 test('an aborted recording removal keeps the original recording', async () => {
-  const { archive, nextWrite } = storageFixture();
+  const { archive, nextWrite, tables } = storageFixture();
   const clip = entry('s3', 'c'.repeat(64), 10);
   const savingWrite = nextWrite();
   const saving = archive.put(clip);
@@ -184,6 +235,61 @@ test('an aborted recording removal keeps the original recording', async () => {
   (await pending).abort(new DOMException('Transaction aborted', 'AbortError'));
   await rejected;
   assert.equal(await (await archive.get(clip.deviceId, clip.id, clip.digest)).blob.text(), clip.digest);
+  assert.deepEqual(tables.get('removed'), []);
+});
+
+test('automatic receipt honors exact removal across pages until the corresponding manual save commits', async () => {
+  const { archive, indexedDB, nextWrite, tables } = storageFixture();
+  const clip = entry('s3', 'a'.repeat(64), 10);
+  const key = [clip.deviceId, clip.id, clip.digest];
+  const writing = nextWrite();
+  const saving = archive.put(clip);
+  (await writing).commit();
+  await saving;
+
+  const deleting = nextWrite();
+  const removal = archive.remove(...key);
+  const deletion = await deleting;
+  assert.equal((await archive.get(...key)).digest, clip.digest);
+  assert.deepEqual(tables.get('removed'), []);
+  deletion.commit();
+  await removal;
+  assert.equal(await archive.get(...key), undefined);
+  assert.deepEqual(tables.get('removed'), [{ deviceId: clip.deviceId, id: clip.id, digest: clip.digest }]);
+
+  const reopened = openArchive(indexedDB);
+  assert.equal(await reopened.put(clip, { automatic: true }), null);
+  assert.equal(await reopened.get(...key), undefined);
+  for (const other of [entry('s3', 'b'.repeat(64), 20), { ...clip, id: 8 }, { ...clip, deviceId: 'other' }]) {
+    const pending = nextWrite();
+    const saving = reopened.put(other, { automatic: true });
+    (await pending).commit();
+    assert.equal((await saving).digest, other.digest);
+  }
+  assert.equal((await reopened.list()).length, 3);
+
+  const attemptingRestore = nextWrite();
+  const abortedRestore = reopened.put(clip);
+  const rejected = assert.rejects(abortedRestore, { name: 'AbortError' });
+  (await attemptingRestore).abort(new DOMException('Transaction aborted', 'AbortError'));
+  await rejected;
+  assert.equal(await reopened.get(...key), undefined);
+  assert.equal(await reopened.put(clip, { automatic: true }), null);
+
+  const restoring = nextWrite();
+  const restored = reopened.put(clip, { automatic: false });
+  const restore = await restoring;
+  assert.equal(tables.get('removed').length, 1);
+  assert.equal(await reopened.get(...key), undefined);
+  restore.commit();
+  assert.equal((await restored).digest, clip.digest);
+  assert.equal((await archive.get(...key)).blob.size, clip.blob.size);
+  assert.deepEqual(tables.get('removed'), []);
+
+  const updating = nextWrite();
+  const update = archive.put({ ...clip, savedAt: 40 }, { automatic: true });
+  (await updating).commit();
+  assert.equal((await update).savedAt, 40);
 });
 
 test('serializes removal of the exact recording through confirmation and transaction commit', async (t) => {

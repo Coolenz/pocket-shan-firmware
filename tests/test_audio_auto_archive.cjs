@@ -122,7 +122,7 @@ function checkpointFixture({ failAppend = false } = {}) {
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
-  getFreeBytes = () => 1024 ** 2 } = {}) {
+  beforeArchiveAttempt = () => {}, getFreeBytes = () => 1024 ** 2 } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -137,6 +137,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const commands = [];
   const archive = [];
   const archiveReads = [];
+  const archiveAttempts = [];
+  const removalMarkers = new Set();
   const removalLocks = new Set();
   const removalKey = (deviceId, id, digest) => JSON.stringify([deviceId, id, digest]);
   const windows = [];
@@ -215,7 +217,11 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
           removalLocks.delete(key);
         }
       },
-      async put(entry) {
+      async put(entry, { automatic } = {}) {
+        const key = removalKey(entry.deviceId, entry.id, entry.digest);
+        archiveAttempts.push({ id: entry.id, digest: entry.digest, automatic });
+        await beforeArchiveAttempt(entry, automatic);
+        if (automatic && removalMarkers.has(key)) return null;
         writes.push(['ARCHIVE START', entry.id]);
         if (archiveUnavailable) throw new Error('IndexedDB unavailable');
         await saveToArchive(entry);
@@ -223,6 +229,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
           saved.digest === entry.digest);
         if (stored === -1) archive.push(entry);
         else archive[stored] = entry;
+        if (automatic === false) removalMarkers.delete(key);
         writes.push(['ARCHIVE COMMIT', entry.id]);
       },
     },
@@ -369,7 +376,10 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   return {
-    archive, archiveReads, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files, metadataReads, receipts,
+    archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, directoryReads, el, enqueueGatt, files,
+    metadataReads, receipts,
+    markRemoved: (...key) => removalMarkers.add(removalKey(...key)),
+    isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
     withRemovalLock: context.audioArchive.withRemovalLock,
     isRemovalLocked: (...key) => removalLocks.has(removalKey(...key)),
     memoSelections, reads, setupLookups, windows, streamStops, writes,
@@ -1088,6 +1098,130 @@ test('receives initial and newly listed recordings, committing bytes before ACK'
   assert.equal(panel.windows.filter(([id, offset]) => id === 7 && offset === 0).length, 1);
 });
 
+test('automatic receipt skips a marked recording, removes its checkpoint, and continues the queue', async () => {
+  const checkpoints = checkpointFixture();
+  const emitted = [];
+  const panel = makePanel({ checkpoints, onArchived: (clip) => emitted.push(clip.id) });
+  const original = recording(0xdf);
+  const digest = createHash('sha256').update(original).digest('hex');
+  const key = { deviceId: 'S3', id: 8, bytes: original.length };
+  panel.markRemoved('S3', 8, digest);
+  panel.files.set(8, original);
+  panel.files.set(7, recording(0xe0));
+  await panel.connect();
+  await until(() => panel.receipts.has(7), 'another recording must be accepted after the marked clip');
+  assert.deepEqual(panel.archiveAttempts.map(({ id, automatic }) => [id, automatic]), [[8, true], [7, true]]);
+  assert.equal(panel.archiveAttempts[0].digest, digest);
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.deepEqual(emitted, [7]);
+  assert.deepEqual(panel.memoSelections.map(({ id }) => id), [7]);
+  assert.equal(await checkpoints.get(key), undefined);
+  assert.ok(checkpoints.removals.length);
+});
+
+test('a user can restore a skipped recording without retaining its automatic preview or saving action', async () => {
+  const panel = makePanel();
+  const original = recording(0xe1);
+  const digest = createHash('sha256').update(original).digest('hex');
+  panel.markRemoved('S3', 7, digest);
+  panel.files.set(7, original);
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && /可手动下载恢复/.test(panel.el('audio-transfer-status').textContent),
+    'automatic receipt must finish without saving');
+  assert.equal(panel.el('audio-preview').hidden, true);
+  assert.equal(panel.el('audio-save').hidden, true);
+  assert.equal(panel.preview(), undefined);
+  assert.equal(download.textContent, '蓝牙下载');
+  assert.deepEqual(panel.writes, []);
+  assert.deepEqual(panel.memoSelections, []);
+
+  await download.emit('click');
+  assert.deepEqual(panel.archiveAttempts.map(({ automatic }) => automatic), [true, false]);
+  assert.equal(panel.isMarkedRemoved('S3', 7, digest), false);
+  assert.equal(panel.receipts.has(7), true);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
+});
+
+test('a marked checkpoint with matching sample regions cannot hide a different board recording', async () => {
+  const checkpoints = checkpointFixture();
+  const panel = makePanel({ checkpoints });
+  const original = recording(0xe2, 3500, 3000);
+  const replacement = recording(0xe3, 3500, 3000);
+  const originalDigest = createHash('sha256').update(original).digest('hex');
+  const replacementDigest = createHash('sha256').update(replacement).digest('hex');
+  assert.equal(original.length, replacement.length);
+  assert.deepEqual(original.subarray(0, 512), replacement.subarray(0, 512));
+  assert.deepEqual(original.subarray(-512), replacement.subarray(-512));
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  await checkpoints.append(key, 'old-link', 0, original);
+  panel.markRemoved('S3', 7, originalDigest);
+  panel.files.set(7, replacement);
+  await panel.connect();
+  await until(() => panel.receipts.has(7), 'the different board recording must be archived');
+  assert.deepEqual(panel.archiveAttempts.map(({ digest, automatic }) => [digest, automatic]),
+    [[originalDigest, true], [replacementDigest, true]]);
+  assert.equal(panel.windows[0][1], 0);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), replacement);
+  assert.equal(panel.isMarkedRemoved('S3', 7, originalDigest), true);
+  assert.equal(await checkpoints.get(key), undefined);
+});
+
+test('an old automatic skip cannot clear a new link preview or its adopted checkpoint', async () => {
+  const checkpoints = checkpointFixture();
+  const old = deferred();
+  const reopened = deferred();
+  let attempts = 0;
+  const panel = makePanel({ checkpoints, beforeArchiveAttempt() {
+    return [old.promise, reopened.promise][attempts++];
+  } });
+  const original = recording(0xe4);
+  const digest = createHash('sha256').update(original).digest('hex');
+  const key = { deviceId: 'S3', id: 7, bytes: original.length };
+  panel.markRemoved('S3', 7, digest);
+  panel.files.set(7, original);
+  await panel.connect();
+  await until(() => attempts === 1, 'old download must be awaiting the archive decision');
+  const previous = await checkpoints.get(key);
+  assert.equal(previous?.received, original.length);
+  panel.disconnect();
+  await panel.connect();
+  await until(() => attempts === 2, 'new link must have adopted the checkpoint');
+  const preview = panel.preview();
+  assert.ok(preview);
+  old.resolve();
+  await wait(0);
+  assert.equal((await checkpoints.get(key))?.token, previous.token);
+  assert.equal(panel.preview(), preview);
+  reopened.resolve();
+  await until(() => !panel.el('audio-download').disabled && /可手动下载恢复/.test(panel.el('audio-transfer-status').textContent),
+    'the new link must perform and then skip its own full verification');
+  assert.equal(attempts, 3);
+  assert.equal(panel.preview(), undefined);
+  assert.equal(await checkpoints.get(key), undefined);
+  assert.deepEqual(panel.writes, []);
+});
+
+test('retrying a completed automatic transfer for missing metadata is an explicit manual restore', async () => {
+  const panel = makePanel({ recordingColors: true });
+  const original = recording(0xe4);
+  const digest = createHash('sha256').update(original).digest('hex');
+  panel.markRemoved('S3', 7, digest);
+  panel.files.set(7, original);
+  panel.colors.set(7, [13, 14, 15]);
+  let metadataMissing = true;
+  await panel.connect({ metadataUnavailable: () => metadataMissing });
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && download.textContent === '重试保存到本机', 'completed download must offer a retry');
+  assert.deepEqual(panel.archiveAttempts, []);
+  const windows = [...panel.windows];
+  metadataMissing = false;
+  await download.emit('click');
+  assert.deepEqual(panel.archiveAttempts, [{ id: 7, digest, automatic: false }]);
+  assert.deepEqual(panel.windows, windows);
+  assert.equal(panel.receipts.has(7), true);
+});
+
 test('archives the recording color and passes it to the memo without changing the audio', async () => {
   const panel = makePanel({ recordingColors: true });
   const original = recording(0x89);
@@ -1578,6 +1712,38 @@ test('a pending acknowledgement cannot be retried after its local file is remove
   assert.equal(panel.el('audio-download').textContent, '蓝牙下载');
   assert.match(panel.el('audio-transfer-status').textContent, /请重新下载/);
   assert.equal(panel.el('audio-delete').disabled, true);
+});
+
+test('a competing local removal lock defers the first board receipt until a retry', async () => {
+  const gate = deferred();
+  let removal;
+  const panel = makePanel({ onArchived(clip) {
+    removal = panel.withRemovalLock('S3', clip.id, clip.digest, () => gate.promise);
+  } });
+  panel.files.set(7, recording(0xe6));
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && /另一个操作/.test(panel.el('audio-transfer-status').textContent),
+    'concurrent local removal must postpone the initial receipt');
+  assert.equal(download.textContent, '重试设备确认');
+  assert.equal(panel.receipts.has(7), false);
+  gate.resolve();
+  await removal;
+  await download.emit('click');
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
+  assert.equal(panel.receipts.has(7), true);
+});
+
+test('the first board receipt rechecks the exact archive before writing', async () => {
+  const panel = makePanel({ onArchived() { panel.archive.length = 0; } });
+  panel.files.set(7, recording(0xe7));
+  await panel.connect();
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled && /无法确认本机录音/.test(panel.el('audio-transfer-status').textContent),
+    'an archive removed before the first receipt must be detected');
+  assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7]]);
+  assert.equal(panel.receipts.has(7), false);
+  assert.equal(download.textContent, '蓝牙下载');
 });
 
 test('unavailable IndexedDB stops automatic receive and permits manual export without ACK', async () => {

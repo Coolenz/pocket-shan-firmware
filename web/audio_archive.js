@@ -1,6 +1,7 @@
 const audioArchive = (() => {
   const databaseName = 'liukanshan-audio';
   const storeName = 'recordings';
+  const removedStoreName = 'removed';
   const localRemovalLocks = new Set();
   let opening;
 
@@ -14,10 +15,13 @@ const audioArchive = (() => {
   function openDatabase() {
     if (!opening) {
       opening = new Promise((resolve, reject) => {
-        const request = indexedDB.open(databaseName, 1);
-        request.onupgradeneeded = () => {
-          request.result.createObjectStore(storeName, { keyPath: ['deviceId', 'id', 'digest'] })
-            .createIndex('byClip', ['deviceId', 'id']);
+        const request = indexedDB.open(databaseName, 2);
+        request.onupgradeneeded = ({ oldVersion }) => {
+          const keyPath = ['deviceId', 'id', 'digest'];
+          if (oldVersion === 0) {
+            request.result.createObjectStore(storeName, { keyPath }).createIndex('byClip', ['deviceId', 'id']);
+          }
+          request.result.createObjectStore(removedStoreName, { keyPath });
         };
         request.onerror = () => reject(request.error);
         request.onsuccess = () => {
@@ -40,11 +44,18 @@ const audioArchive = (() => {
   async function transact(mode, operation) {
     const db = await openDatabase();
     return new Promise((resolve, reject) => {
-      const options = mode === 'readwrite' ? { durability: 'strict' } : undefined;
-      const tx = db.transaction(storeName, mode, options);
-      const request = operation(tx.objectStore(storeName));
-      tx.oncomplete = () => resolve(request.result);
+      const writing = mode === 'readwrite';
+      const scope = writing ? [storeName, removedStoreName] : storeName;
+      const tx = db.transaction(scope, mode, writing ? { durability: 'strict' } : undefined);
+      let request;
+      tx.oncomplete = () => resolve(request?.result);
       tx.onabort = () => reject(tx.error || new Error('本地录音事务已中止'));
+      try {
+        request = operation(tx.objectStore(storeName), writing ? tx.objectStore(removedStoreName) : undefined);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
     });
   }
 
@@ -81,7 +92,8 @@ const audioArchive = (() => {
     return entries.sort(newestFirst);
   }
 
-  async function put({ deviceId, id, digest, bytes, name, blob, emotion, emotionColor, savedAt }) {
+  async function put({ deviceId, id, digest, bytes, name, blob, emotion, emotionColor, savedAt },
+                     { automatic = false } = {}) {
     const key = [...recordingKey(deviceId, id), checkedDigest(digest)];
     if (!(blob instanceof Blob) || !Number.isSafeInteger(bytes) || bytes <= 0 || bytes !== blob.size ||
         typeof name !== 'string' || !name.trim() || !Number.isSafeInteger(savedAt) || savedAt <= 0 ||
@@ -91,19 +103,30 @@ const audioArchive = (() => {
       throw new TypeError('本地录音内容或元数据无效');
     }
     let entry;
-    await transact('readwrite', (store) => {
-      const prior = store.get(key);
-      prior.onsuccess = () => {
-        const saved = prior.result;
-        const knownEmotion = emotion !== undefined && emotion <= 3 ? emotion : undefined;
-        const preservedColor = knownEmotion === undefined || knownEmotion === saved?.emotion
-          ? saved?.emotionColor : undefined;
-        const color = emotionColor ?? preservedColor;
-        entry = { deviceId, id, digest, bytes, name, blob, emotion: knownEmotion ?? saved?.emotion ?? emotion, savedAt };
-        if (color !== undefined) entry.emotionColor = color;
-        store.put(entry);
+    await transact('readwrite', (store, removed) => {
+      function saveRecording() {
+        const prior = store.get(key);
+        prior.onsuccess = () => {
+          const saved = prior.result;
+          const knownEmotion = emotion !== undefined && emotion <= 3 ? emotion : undefined;
+          const preservedColor = knownEmotion === undefined || knownEmotion === saved?.emotion
+            ? saved?.emotionColor : undefined;
+          const color = emotionColor ?? preservedColor;
+          entry = { deviceId, id, digest, bytes, name, blob, emotion: knownEmotion ?? saved?.emotion ?? emotion, savedAt };
+          if (color !== undefined) entry.emotionColor = color;
+          store.put(entry);
+          if (!automatic) removed.delete(key);
+        };
+      }
+      if (!automatic) {
+        saveRecording();
+        return;
+      }
+      const marker = removed.get(key);
+      marker.onsuccess = () => {
+        if (marker.result) entry = null;
+        else saveRecording();
       };
-      return prior;
     });
     return entry;
   }
@@ -129,7 +152,10 @@ const audioArchive = (() => {
   }
 
   async function remove(deviceId, id, digest) {
-    return withRemovalLock(deviceId, id, digest, () => transact('readwrite', (store) => store.delete([deviceId, id, digest])));
+    return withRemovalLock(deviceId, id, digest, () => transact('readwrite', (store, removed) => {
+      store.delete([deviceId, id, digest]);
+      removed.put({ deviceId, id, digest });
+    }));
   }
 
   return { get, list, put, remove, withRemovalLock };

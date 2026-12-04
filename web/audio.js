@@ -35,6 +35,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const recordingStatusReadDelays = [150, ...audioRetryDelays];
   const recordingHintReadDelays = [250, ...audioRetryDelays];
   const deletionResultWindow = 18000; // The board allows the final nose release before 15 seconds.
+  const verifyRemovalMarker = Symbol();
   const autoReceivePreference = 'zhihu-audio-auto-receive';
   try {
     autoReceive.checked = localStorage.getItem(autoReceivePreference) !== 'off';
@@ -377,10 +378,14 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   }
 
-  function exchange(current, request) {
+  function exchange(current, request, writeSettled) {
     return enqueueGatt(async () => {
       check(current);
-      await current.transfer.writeValueWithResponse(request);
+      try {
+        await current.transfer.writeValueWithResponse(request);
+      } finally {
+        writeSettled?.();
+      }
       check(current);
       return current.transfer.readValue();
     }, current.link);
@@ -407,9 +412,15 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function setPendingReceipt(current, file, receipt) {
     if (receipt) current.pendingReceipts.set(file.id, receipt);
     else current.pendingReceipts.delete(file.id);
+    if (connection !== current) return;
     for (const option of clips.options) {
       if (option.value === String(file.id)) option.textContent = clipLabel(current, file);
     }
+  }
+
+  function clearLocalCopy(current, file, digest) {
+    if (pendingReceipt(current, file)?.digest === digest) setPendingReceipt(current, file);
+    if (currentCopy(current, file)?.digest === digest) current.copies.delete(file.id);
   }
 
   function renderClipInfo(file) {
@@ -422,28 +433,32 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     clipInfo.hidden = !clipInfo.textContent;
   }
 
-  async function acknowledgeDelivery(current, file, verifyArchive = false) {
-    if (verifyArchive) {
-      const receipt = pendingReceipt(current, file);
-      if (!receipt) return;
-      let saved;
-      try {
-        saved = await audioArchive.get(current.session.device.id, file.id, receipt.digest);
-        check(current);
-      } catch {
-        if (connection === current) transferStatus('暂时无法核对本机录音，可以重试。');
-        return;
-      }
-      if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
-        setPendingReceipt(current, file);
-        current.copies.delete(file.id);
-        renderClipInfo(file);
-        transferStatus('无法确认本机录音，请重新下载。');
-        return;
-      }
-    }
+  async function acknowledgeDelivery(current, file) {
+    const receipt = pendingReceipt(current, file);
+    if (!receipt) return;
+    const deviceId = current.session.device.id;
+    let reply;
     try {
-      const response = await exchange(current, clipRequest(4, file, true));
+      await audioArchive.withRemovalLock(deviceId, file.id, receipt.digest, async () => {
+        check(current);
+        const saved = await audioArchive.get(deviceId, file.id, receipt.digest);
+        check(current);
+        if (pendingReceipt(current, file) !== receipt) return;
+        if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
+          clearLocalCopy(current, file, receipt.digest);
+          const selected = selectedFile(current);
+          if (selected?.id === file.id) renderClipInfo(selected);
+          transferStatus('无法确认本机录音，请重新下载。');
+          return;
+        }
+        let finishWrite;
+        const write = new Promise((resolve) => { finishWrite = resolve; });
+        // The board records the receipt on write. A stalled read must not keep the copy locked.
+        reply = exchange(current, clipRequest(4, file, true), finishWrite);
+        await Promise.race([write, reply]);
+      });
+      if (!reply) return;
+      const response = await reply;
       if (response.byteLength !== 1 || response.getUint8(0) !== 1) throw new Error('设备未返回下载确认');
       check(current);
       setPendingReceipt(current, file);
@@ -454,9 +469,14 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         renderClipInfo(selected);
       }
       transferStatus('已存入本机录音库，设备已确认。');
-    } catch {
+    } catch (error) {
       if (connection === current) {
-        transferStatus('已存入本机录音库。设备确认未完成，可以重试。');
+        if (error?.name === 'RecordingRemovalBusyError') {
+          transferStatus('这段录音正在另一个操作中处理。稍后可重试设备确认。');
+        } else {
+          transferStatus(reply ? '已存入本机录音库。设备确认未完成，可以重试。' :
+            '暂时无法核对本机录音，可以重试。');
+        }
       }
     }
   }
@@ -1193,7 +1213,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   async function archiveRecording(current, file, active) {
+    const attempt = active.attempt;
     if (current.supportsEmotionColor && !file.metadataReady && !await refreshMetadata(current, file)) {
+      if (active.attempt !== attempt) return;
       active.awaitingMetadata = true;
       if (connection === current) {
         pauseTransfer(current, active);
@@ -1201,6 +1223,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
       return;
     }
+    if (active.attempt !== attempt) return;
     active.awaitingMetadata = false;
     if (file.metadataReady) Object.assign(active.file, { emotion: file.emotion, emotionColor: file.emotionColor });
     let entry;
@@ -1210,7 +1233,26 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       entry = { deviceId: active.deviceId, id: file.id, bytes: file.bytes,
         name: active.name, blob: active.blob, emotion: active.file.emotion, emotionColor: active.file.emotionColor,
         savedAt: Date.now(), digest };
-      const saved = await audioArchive.put(entry);
+      const saved = await audioArchive.put(entry, { automatic: active.automatic });
+      if (saved === null) {
+        // A new download can reuse this object or reopen the same durable checkpoint after reconnecting.
+        if (active.attempt !== attempt || (connection && connection !== current && matchesFile(current, file))) return;
+        if (active.downloadLink !== current.copySession && isConnection(current) && downloadState === active) {
+          return verifyRemovalMarker;
+        }
+        clearLocalCopy(current, file, digest);
+        if (current.pausedTransfers.get(file.id) === active) current.pausedTransfers.delete(file.id);
+        if (downloadState === active) {
+          clearTransfer();
+          if (connection === current) {
+            const selected = selectedFile(current);
+            if (selected?.id === file.id) renderClipInfo(selected);
+            transferStatus('这段录音已从本机录音库移除。可手动下载恢复。');
+          }
+        }
+        await discardCheckpoint(active);
+        return;
+      }
       active.archived = true;
       const clip = recordingMemo.createClip(saved ?? entry);
       offerRecording(active, clip);
@@ -1251,21 +1293,55 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     progress.hidden = true;
   }
 
-  async function downloadFile(current, file, automatic = false) {
+  async function receiveAndArchive(current, file, active) {
+    const resumed = active.received > 0;
+    if (!resumed) active.downloadLink = current.copySession;
+    transferStatus(resumed ? '已核对上次进度，正在继续下载…' : '正在通过蓝牙下载…');
+    await receiveRecordingBytes(current, file, active);
+    try {
+      validateOgg(active.content);
+    } catch (error) {
+      if (!resumed) {
+        await discardCheckpoint(active);
+        active.received = 0;
+        throw error;
+      }
+      await restartFromZero(current, active);
+      transferStatus('续传录音校验失败，正在从头下载…');
+      await receiveRecordingBytes(current, file, active);
+      try {
+        validateOgg(active.content);
+      } catch (retryError) {
+        await discardCheckpoint(active);
+        active.received = 0;
+        throw retryError;
+      }
+    }
+    await saveCheckpoint(active, true);
+    check(current);
+    active.source = current.copySession;
+    previewRecording(active, active.content);
+    transferStatus('录音已收齐，正在保存到本机录音库…');
+    return archiveRecording(current, file, active);
+  }
+
+  async function downloadFile(current, file, automatic) {
     current.working = true;
     current.transferred.add(file.id);
     let active;
     try {
       selectPausedTransfer(current, file);
+      if (!automatic && matchesFile(current, file)) downloadState.automatic = false;
       current.pausedTransfers.delete(file.id);
       if (canRetryArchive(current, file)) {
+        downloadState.attempt = Symbol();
         controls();
         await archiveRecording(current, file, downloadState);
         return;
       }
       if (pendingReceipt(current, file)) {
         controls();
-        await acknowledgeDelivery(current, file, true);
+        await acknowledgeDelivery(current, file);
         return;
       }
       const keepProgress = canResume(current, file);
@@ -1274,6 +1350,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         downloadState = { deviceId: current.session.device.id, file, received: 0, content: new Uint8Array(file.bytes), automatic };
       }
       active = downloadState;
+      active.attempt = Symbol();
       current.downloading = active;
       controls();
       if (keepProgress) await active.checkpoint?.pending;
@@ -1287,35 +1364,18 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       if (active.received && !await matchesRetainedData(current, file, active)) {
         await restartFromZero(current, active);
       }
-      const resumed = active.received > 0;
-      if (!resumed) active.downloadLink = current.copySession;
-      transferStatus(resumed ? '已核对上次进度，正在继续下载…' : '正在通过蓝牙下载…');
-      await receiveRecordingBytes(current, file, active);
-      try {
-        validateOgg(active.content);
-      } catch (error) {
-        if (!resumed) {
-          await discardCheckpoint(active);
-          active.received = 0;
-          throw error;
-        }
+      if (await receiveAndArchive(current, file, active) === verifyRemovalMarker) {
+        // Checkpoints only compare sampled regions. Reread before treating the current clip as removed.
+        check(current);
+        if (downloadState !== active) return;
+        clearTransfer();
+        downloadState = active;
+        active.blob = undefined;
+        active.content = new Uint8Array(file.bytes);
         await restartFromZero(current, active);
-        transferStatus('续传录音校验失败，正在从头下载…');
-        await receiveRecordingBytes(current, file, active);
-        try {
-          validateOgg(active.content);
-        } catch (retryError) {
-          await discardCheckpoint(active);
-          active.received = 0;
-          throw retryError;
-        }
+        progress.hidden = false;
+        await receiveAndArchive(current, file, active);
       }
-      await saveCheckpoint(active, true);
-      check(current);
-      active.source = current.copySession;
-      previewRecording(active, active.content);
-      transferStatus('录音已收齐，正在保存到本机录音库…');
-      await archiveRecording(current, file, active);
     } catch (error) {
       if (active && active.received < file.bytes) await saveCheckpoint(active, true);
       if (connection === current) {
@@ -1342,7 +1402,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const file = selectedFile(current);
     if (download.disabled || !file?.bytes) return;
     if (downloadState) downloadState.resumeOnReconnect = false;
-    return downloadFile(current, file);
+    return downloadFile(current, file, false);
   });
 
   retryDirectoryButton.addEventListener('click', () => {
