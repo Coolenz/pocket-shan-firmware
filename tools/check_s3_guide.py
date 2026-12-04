@@ -15,6 +15,11 @@ IDLE_ACTIVITY_FLAGS = 0x3A
 EXPECTED_STANDBY_SECONDS = 10
 STANDBY_WAIT_SECONDS = 13
 ACTIVE_OBSERVATION_SECONDS = 11
+HAPTIC_PULSE_MS = 100
+HAPTIC_GAP_MS = 80
+# The app polls at 20 ms (10 ms in acoustic phases) and publishes motor changes.
+HAPTIC_START_TOLERANCE_MS = 60
+HAPTIC_INTERVAL_TOLERANCE_MS = 40
 IDLE, CALIBRATE, INHALE, HOLD, EXHALE, REST = 0, 1, 2, 3, 4, 6
 DIM_LEVEL, FULL_LEVEL = 20, 100
 PHASE_NAMES = {IDLE: "待机", CALIBRATE: "校准", INHALE: "吸气", HOLD: "屏息",
@@ -177,6 +182,50 @@ def check_brightness(state, duration=None, held_level=None):
         raise GuideCheckError(f"{PHASE_NAMES[state.phase]}亮度指令为 {state.brightness}%，预期 {expected}%")
 
 
+def check_haptic_interval(label, name, observed, minimum_possible, maximum_possible, expected):
+    shortest = expected - HAPTIC_INTERVAL_TOLERANCE_MS
+    longest = expected + HAPTIC_INTERVAL_TOLERANCE_MS
+    if shortest <= observed <= longest:
+        return
+    if minimum_possible > longest or maximum_possible < shortest:
+        raise GuideCheckError(f"{label}马达{name}不符，预期 {expected} ms，允差 ±{HAPTIC_INTERVAL_TOLERANCE_MS} ms")
+    raise GuideCheckError(f"{label}缺少可确认马达{name}的边沿通知")
+
+
+def check_phase_haptic_timing(samples, duration):
+    label = PHASE_NAMES[samples[0].phase]
+    total_ms = duration * 1000
+    runs = []
+    for state in samples:
+        elapsed = total_ms - state.remaining_ms
+        if runs and elapsed < runs[-1][2]:
+            raise GuideCheckError(f"{label}回传的剩余时长增加，引导可能已经重启")
+        if runs and state.motor == runs[-1][0]:
+            runs[-1] = (state.motor, runs[-1][1], elapsed)
+        else:
+            runs.append((state.motor, elapsed, elapsed))
+
+    first_pulse = True
+    for index, (motor, rise, last_on) in enumerate(runs):
+        if not motor:
+            continue
+        previous_off = runs[index - 1][2] if index else 0
+        if first_pulse and rise > HAPTIC_START_TOLERANCE_MS:
+            latest_possible_on = HAPTIC_START_TOLERANCE_MS + HAPTIC_PULSE_MS + HAPTIC_INTERVAL_TOLERANCE_MS
+            if previous_off > HAPTIC_START_TOLERANCE_MS or rise > latest_possible_on:
+                raise GuideCheckError(f"{label}首次马达指令未在阶段开始后 {HAPTIC_START_TOLERANCE_MS} ms 内开启")
+            raise GuideCheckError(f"{label}缺少可确认首次开启时刻的马达边沿通知")
+        first_pulse = False
+        if index + 1 == len(runs):
+            raise GuideCheckError(f"{label}缺少马达关闭沿通知")
+        _, fall, last_off = runs[index + 1]
+        # Consecutive samples with the same state bound the interval even if an edge notification was lost.
+        check_haptic_interval(label, "脉冲时长", fall - rise, last_on - rise, fall - previous_off, HAPTIC_PULSE_MS)
+        if index + 2 < len(runs):
+            _, next_rise, _ = runs[index + 2]
+            check_haptic_interval(label, "脉冲间隔", next_rise - fall, last_off - fall, next_rise - last_on, HAPTIC_GAP_MS)
+
+
 async def verify_phase(link, first, phase, duration, count, expected_pulses, held_level=None):
     check_state(first, phase, count, duration)
     label = PHASE_NAMES[phase]
@@ -189,6 +238,7 @@ async def verify_phase(link, first, phase, duration, count, expected_pulses, hel
     remaining_ms = first.remaining_ms
     pulses = 0
     middle_sample = late_sample = False
+    samples = []
     while True:
         check_state(state, phase, count, duration)
         check_brightness(state, duration, held_level)
@@ -200,14 +250,19 @@ async def verify_phase(link, first, phase, duration, count, expected_pulses, hel
         late_sample |= 4 * remaining_ms < total_ms
         pulses += state.motor and not motor
         motor = state.motor
+        samples.append(state)
         state = await link.next_state(deadline, f"{label}结束")
         if state.phase != phase:
             break
     measured = state.at - first.at
     if abs(measured - duration) > TIMING_TOLERANCE:
         raise GuideCheckError(f"{label}通知间隔 {measured:.2f} 秒，预期 {duration:g} 秒")
-    if pulses != expected_pulses or motor:
-        raise GuideCheckError(f"{label}阶段应收到 {expected_pulses} 个完整马达脉冲，收到 {pulses} 个开启沿")
+    if pulses > expected_pulses:
+        raise GuideCheckError(f"{label}阶段收到多余的马达脉冲，预期 {expected_pulses} 个，收到 {pulses} 个开启沿")
+    if pulses < expected_pulses or motor:
+        raise GuideCheckError(f"{label}阶段缺少马达脉冲的完整边沿通知，预期 {expected_pulses} 次，收到 {pulses} 个开启沿")
+    if expected_pulses:
+        check_phase_haptic_timing(samples, duration)
     if not middle_sample:
         raise GuideCheckError(f"{label}缺少中段亮度采样")
     if phase in (INHALE, EXHALE) and not late_sample:
@@ -221,17 +276,21 @@ async def verify_pulses(link, state, phase, count, expected, *, duration=None, h
     pulses = int(motor)
     check_state(state, phase, count, duration)
     check_brightness(state, duration, held_level)
+    samples = [state]
     while pulses < expected or motor:
         state = await link.next_state(deadline, f"{PHASE_NAMES[phase]}马达脉冲")
         check_state(state, phase, count, duration)
         check_brightness(state, duration, held_level)
         pulses += state.motor and not motor
         motor = state.motor
+        samples.append(state)
     for state in link.pending_states():
         check_state(state, phase, count, duration)
         check_brightness(state, duration, held_level)
         if state.motor:
             raise GuideCheckError(f"{PHASE_NAMES[phase]}收到多余的马达脉冲")
+    if duration is not None:
+        check_phase_haptic_timing(samples, duration)
 
 
 def matches_start_time(state, issued, pattern):
@@ -279,6 +338,7 @@ async def verify_one(link, preset_id, name, pattern, cycles, required_presets):
         state, max_error = await verify_phase(link, state, CALIBRATE, 2, 0, 0, calibration_level)
         if not await link.active_preset(preset_id):
             raise GuideCheckError("设备没有回传选定的引导节拍")
+        # Exhale completion and the next phase are published from the same device tick.
         continuous_transition = pattern[-1][0] == EXHALE
         for cycle in range(cycles):
             for phase, duration in pattern:
@@ -294,9 +354,9 @@ async def verify_one(link, preset_id, name, pattern, cycles, required_presets):
         stop_sent = True
         state = await link.stop_state(stop_issued)
         await verify_pulses(link, state, IDLE, cycles, 2, held_level=DIM_LEVEL)
-        print(f"引导验收  {name}，{cycles} 口，阶段通知最大时间偏差 {max_error:.2f} 秒，已收到阶段和停止的马达指令。",
+        print(f"引导验收  {name}，{cycles} 口，阶段通知最大时间偏差 {max_error:.2f} 秒，已核对阶段马达指令时序和停止提示次数。",
               flush=True)
-        print("阶段亮度与停止后的待机亮度指令符合预期。灯环实际出光需观察。", flush=True)
+        print("阶段亮度与停止后的待机亮度指令符合预期。灯环出光和马达震动由实物确认。", flush=True)
     finally:
         if not stop_sent and link.client.is_connected:
             await stop_if_owned(link, preset_id, issued, pattern, started, minimum_count)

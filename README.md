@@ -77,7 +77,7 @@ python .\tools\usb_ota.py --port COM9
 
 连接开发板后，可用 `python .\tools\check_s3.py --port COM9 --monitor 10` 只读检查 USB OTA、BLE 状态、录音区和已配置外设。USB 检查使用 `pyserial`，BLE 检查使用 `bleak`。只检查 USB 时添加 `--usb-only`。
 
-从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令，测试结束后停止引导。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
+从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令。阶段内按设备剩余时间核对 100 ms 脉冲及连续脉冲间的 80 ms 间隔。测试结束时发出停止指令，核对待机状态和两次停止提示。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
 
 运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
 

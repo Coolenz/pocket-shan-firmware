@@ -67,7 +67,7 @@ class FakeClient:
     def pulse_phase(self, at, phase, count, duration, pulses):
         duration_ms = duration * 1000
 
-        def sample(elapsed, motor=False):
+        def sample(elapsed, motor=False, received_ms=None):
             remaining_ms = max(0, duration_ms - elapsed)
             if self.fault == "constant_dark":
                 brightness = 0
@@ -87,12 +87,35 @@ class FakeClient:
                 brightness = 0
             else:
                 brightness = 20
-            self.emit(at + elapsed / 1000, phase, count, remaining_ms, motor, brightness)
+            received_ms = elapsed if received_ms is None else received_ms
+            self.emit(at + received_ms / 1000, phase, count, remaining_ms, motor, brightness)
 
         for pulse in range(pulses):
             rise_ms = 180 * pulse
+            width_ms = 100
+            if phase == guide.HOLD:
+                if self.fault == "late_hold_pulse":
+                    sample(0)
+                    rise_ms = 500
+                elif self.fault == "missing_rising_edge":
+                    rise_ms = 100
+                elif self.fault in ("overlong_hold_pulse", "missing_falling_edge"):
+                    width_ms = 800
+            if phase == guide.INHALE and pulse == 1 and self.fault == "wide_transition_gap":
+                sample(300)
+                rise_ms = 500
+            if phase != guide.IDLE and self.fault == "valid_haptic_jitter":
+                rise_ms += 20 if pulse == 0 else 40
+                width_ms = 120 if pulse == 0 else 80
+                # Windows can deliver both edges to the host together after queueing their reports.
+                arrival_ms = rise_ms + width_ms + 20
+                sample(rise_ms, True, received_ms=arrival_ms)
+                sample(rise_ms + width_ms, received_ms=arrival_ms)
+                continue
             sample(rise_ms, True)
-            sample(rise_ms + 100)
+            if phase == guide.HOLD and self.fault == "overlong_hold_pulse":
+                sample(rise_ms + 200, True)
+            sample(rise_ms + width_ms)
         if not pulses:
             sample(0)
         if duration:
@@ -188,6 +211,36 @@ class GuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
                     await self.verify(client, preset, 1)
                 self.assertEqual(client.commands[-1], b"\x01\x03")
                 self.assertIsNone(client.notifier)
+
+    async def test_command_width_start_and_transition_gap_use_device_phase_time(self):
+        cases = (("overlong_hold_pulse", 1, "屏息马达脉冲时长不符"),
+                 ("late_hold_pulse", 1, "屏息首次马达指令未在阶段开始"),
+                 ("wide_transition_gap", 1, "吸气马达脉冲间隔不符"),
+                 ("wide_transition_gap", 2, "吸气马达脉冲间隔不符"))
+        for fault, cycles, reason in cases:
+            with self.subTest(fault=fault, cycles=cycles):
+                client = FakeClient(cycles, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, reason):
+                    await self.verify(client, "default", cycles)
+                self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+                self.assertIsNone(client.notifier)
+
+    async def test_missing_motor_edges_are_distinguished_from_observed_bad_timing(self):
+        cases = (("missing_rising_edge", "屏息缺少可确认首次开启时刻的马达边沿通知"),
+                 ("missing_falling_edge", "屏息缺少可确认马达脉冲时长的边沿通知"))
+        for fault, reason in cases:
+            with self.subTest(fault=fault):
+                client = FakeClient(1, fault)
+                with self.assertRaisesRegex(guide.GuideCheckError, reason):
+                    await self.verify(client, "default", 1)
+                self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
+                self.assertIsNone(client.notifier)
+
+    async def test_all_presets_allow_polling_jitter_and_paired_notification_arrivals(self):
+        client = FakeClient(10, "valid_haptic_jitter")
+        await self.verify(client, "all", 10)
+        self.assertEqual(len(client.commands), 6)
+        self.assertIsNone(client.notifier)
 
     async def test_light_ignores_preflight_feed_animation_drift_but_not_calibration_drift(self):
         await self.verify(FakeClient(1, "changing_feed_light"), "default", 1)
