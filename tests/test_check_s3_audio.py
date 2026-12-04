@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import wave
 
 from tools.check_s3 import CheckError, DEVICE_NAME, UUID_STEM, check_ble, main
-from tools.check_s3_audio import RecordingCheckError, find_ffmpeg, verify_decoded_audio, verify_ogg, verify_recording
+from tools.check_s3_audio import (MIN_OFFLINE_RECORDING_SECONDS, OFFLINE_SAVE_GRACE, RecordingCheckError, find_ffmpeg,
+                                  verify_decoded_audio, verify_ogg, verify_recording)
 from tools.check_s3_inputs import NOSE_DOWN
 
 
@@ -853,6 +854,117 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output.read_bytes(), toy.content)
 
 
+class OfflineRecordingTests(unittest.IsolatedAsyncioTestCase):
+    async def verify_offline(self, output, *, fault=None, transfer_mode="block"):
+        seconds = MIN_OFFLINE_RECORDING_SECONDS
+        content = windowed_recording(frames=seconds * 50)
+        original, reconnected = (WindowToy(content) for _ in range(2))
+        original.address = "00:11:22:33:44:55"
+        reconnected.address = original.address if fault != "address" else "55:44:33:22:11:00"
+        reconnected.directory_marker = b"\x01"
+        reconnected.sample_count = seconds * 48_000
+        original.statuses = iter(((0x71, 1, 41, 0), (0x75 if fault == "saving" else 0x73, 1, 41, 0)))
+        reconnected.statuses = iter(((0x71, 1 if fault == "missing clip" else 2, 42, 0x103 if fault == "saved error" else 0),))
+        if fault == "digest":
+            reconnected.fingerprint_reply = reconnected.fingerprint_reply[:9] + bytes(32)
+        boot = b"thisboot"
+        events = self.events = []
+        self.clients = original, reconnected
+        clock = 100.0
+        original_read, reconnected_read = original.read_gatt_char, reconnected.read_gatt_char
+
+        async def read_original(characteristic, *, use_cached):
+            nonlocal clock
+            self.assertTrue(original.is_connected and not use_cached)
+            if characteristic == 0xA:
+                events.append("original boot")
+                return b"\x01\x00" + boot + bytes(6)
+            if characteristic == 2 and original.writes:
+                events.append("capturing")
+                clock += 0.25
+                state = bytearray(17)
+                state[0] = 1
+                state[6:10] = bytes((100, 255, 255, 255))
+                state[10] = 0x20
+                return state
+            return await original_read(characteristic, use_cached=use_cached)
+
+        async def disconnect():
+            nonlocal clock
+            events.append("disconnect")
+            clock += seconds if fault == "late disconnect" else 0.25
+            original.is_connected = fault == "no disconnect"
+
+        async def wait_offline(deadline):
+            nonlocal clock
+            self.assertFalse(original.is_connected)
+            self.assertEqual(deadline, 100.25 + seconds + OFFLINE_SAVE_GRACE)
+            events.append("wait offline")
+            clock = deadline
+            if fault == "early reconnect":
+                original.is_connected = True
+
+        async def read_reconnected(characteristic, *, use_cached):
+            self.assertGreaterEqual(clock, 100.25 + seconds + OFFLINE_SAVE_GRACE)
+            if characteristic == 0xA:
+                self.assertFalse(use_cached)
+                events.append("reconnected boot")
+                return b"\x01\x00" + (b"nextboot" if fault == "boot" else boot) + bytes(6)
+            return await reconnected_read(characteristic, use_cached=use_cached)
+
+        @asynccontextmanager
+        async def reconnect():
+            self.assertFalse(original.is_connected)
+            self.assertGreaterEqual(clock, 100.25 + seconds + OFFLINE_SAVE_GRACE)
+            events.append("reconnect")
+            try:
+                yield reconnected, reconnected
+            finally:
+                events.append("reconnect closed")
+
+        original.read_gatt_char = read_original
+        original.disconnect = disconnect
+        reconnected.read_gatt_char = read_reconnected
+        messages = []
+        with patch("tools.check_s3_audio.monotonic", side_effect=lambda: clock), \
+             patch("tools.check_s3_audio.wait_offline_until", side_effect=wait_offline):
+            await verify_recording(original, original, UUID_STEM, seconds, output, report=messages.append,
+                                   offline_reconnect=reconnect, transfer_mode=transfer_mode)
+        return messages
+
+    async def test_disconnect_during_capture_then_reconnect_and_verify_all_bytes(self):
+        with TemporaryDirectory() as temporary:
+            for mode in ("block", "window"):
+                with self.subTest(mode=mode):
+                    output = Path(temporary) / f"{mode}.opus"
+                    messages = await self.verify_offline(output, transfer_mode=mode)
+                    original, reconnected = self.clients
+                    self.assertEqual(self.events, ["original boot", "capturing", "disconnect", "wait offline",
+                                                   "reconnect", "reconnected boot", "reconnect closed"])
+                    self.assertEqual(original.writes, [(1, struct.pack("<BBH", 1, 9, MIN_OFFLINE_RECORDING_SECONDS))])
+                    self.assertEqual(original.actions, [])
+                    self.assertTrue(all(characteristic != 1 for characteristic, _ in reconnected.writes))
+                    self.assertIn((6, struct.pack("<BI", 7, 42)), reconnected.writes)
+                    self.assertEqual(reconnected.actions, ["subscribe", "unsubscribe"] if mode == "window" else [])
+                    self.assertEqual(output.read_bytes(), reconnected.content)
+                    self.assertTrue(any("离线后新增录音 42" in message for message in messages))
+
+    async def test_rejects_wrong_identity_or_unverified_capture_without_export(self):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "unverified.opus"
+            for fault, error in (("saving", "断开前未能确认"), ("late disconnect", "至少 1 秒"),
+                                 ("no disconnect", "至少 1 秒"), ("early reconnect", "计划重连前已恢复"), ("address", "原地址"),
+                                 ("boot", "期间重启"), ("missing clip", "唯一新增"),
+                                 ("saved error", "已保留录音编号 42"), ("digest", "SHA-256 指纹不符")):
+                with self.subTest(fault=fault), self.assertRaisesRegex(RecordingCheckError, error):
+                    try:
+                        await self.verify_offline(output, fault=fault)
+                    finally:
+                        self.assertFalse(output.exists())
+                        self.assertTrue(all(characteristic != 1 for characteristic, _ in self.clients[1].writes))
+            self.assertEqual(self.events[-1], "reconnect closed")
+
+
 class DecoderUnitTests(unittest.TestCase):
     def test_cli_exposes_nose_mode_and_its_recording_options(self):
         with TemporaryDirectory() as temporary:
@@ -884,6 +996,22 @@ class DecoderUnitTests(unittest.TestCase):
             self.assertEqual(failure.exception.code, 2)
             self.assertIn("--nose-auto-stop 需要 --nose-record-test", stderr.getvalue())
             ble.assert_not_called()
+
+    def test_cli_offline_capture_requires_sufficient_automatic_recording_and_own_reconnect_mode(self):
+        with TemporaryDirectory() as temporary, patch("tools.check_s3.find_ffmpeg", return_value=None):
+            output = str(Path(temporary) / "offline.opus")
+            automatic = ["--record-test", str(MIN_OFFLINE_RECORDING_SECONDS), "--output", output]
+            with patch("tools.check_s3.check_ble") as ble:
+                self.assertEqual(main([*automatic, "--record-offline-test"]), 0)
+                self.assertTrue(ble.await_args.kwargs["record_offline_test"])
+                self.assertFalse(ble.await_args.kwargs["reconnect_test"])
+            with patch("tools.check_s3.check_ble") as ble, redirect_stderr(io.StringIO()):
+                for command in ([], ["--nose-record-test", "--output", output],
+                                ["--record-test", "4", "--output", output], [*automatic, "--reconnect-test"]):
+                    with self.subTest(command=command), self.assertRaises(SystemExit) as error:
+                        main([*command, "--record-offline-test"])
+                    self.assertEqual(error.exception.code, 2)
+                ble.assert_not_called()
 
     def test_cli_passes_explicit_or_default_transfer_mode(self):
         with TemporaryDirectory() as temporary:

@@ -13,7 +13,7 @@ from pathlib import Path
 if __package__:
     from .check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
                                    read_snapshot, save_baseline, snapshot_text)
-    from .check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
+    from .check_s3_audio import MIN_OFFLINE_RECORDING_SECONDS, RecordingCheckError, find_ffmpeg, verify_recording
     from .check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
     from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                  GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
@@ -22,7 +22,7 @@ if __package__:
 else:
     from check_s3_archive import (ArchiveCheckError, compare_baseline, load_baseline, parse_archive_page,
                                   read_snapshot, save_baseline, snapshot_text)
-    from check_s3_audio import RecordingCheckError, find_ffmpeg, verify_recording
+    from check_s3_audio import MIN_OFFLINE_RECORDING_SECONDS, RecordingCheckError, find_ffmpeg, verify_recording
     from check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
     from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
@@ -407,8 +407,9 @@ async def reconnect_s3(original, address, scanner, create_client, bleak_error, *
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
                     nose_guide_test=False, address=None, record_test=None, output=None,
-                    input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block",
-                    reconnect_test=False, require_fingerprint=False, nose_auto_stop=False, breath_archive_check=False,
+                    input_test=False, input_hold_test=False, standby_test=False, nose_record_test=False, ffmpeg=None,
+                    transfer_mode="block", reconnect_test=False, record_offline_test=False, require_fingerprint=False,
+                    nose_auto_stop=False, breath_archive_check=False,
                     save_breath_baseline=None, compare_breath_baseline=None, emotion_link_test=False,
                     usb_capture=None):
     try:
@@ -509,6 +510,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
                                            transfer_mode=transfer_mode, reconnect=reconnect if reconnect_test else None,
+                                           offline_reconnect=reconnect if record_offline_test else None,
                                            require_fingerprint=require_fingerprint, nose_auto_stop=nose_auto_stop,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
@@ -516,7 +518,8 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 return
             if input_test:
                 try:
-                    await verify_inputs(client, service, UUID_STEM, report=lambda message: print(message, flush=True))
+                    await verify_inputs(client, service, UUID_STEM, hold_test=input_hold_test,
+                                        report=lambda message: print(message, flush=True))
                 except InputCheckError as error:
                     raise CheckError(str(error)) from error
                 return
@@ -626,10 +629,14 @@ def main(argv=None):
                         help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
     parser.add_argument("--reconnect-test", action="store_true",
                         help="录音下载期间断开 BLE，重连同一设备并验收续传")
+    parser.add_argument("--record-offline-test", action="store_true",
+                        help="录制期间断开 BLE，验收设备离线保存后重连导出")
     parser.add_argument("--require-fingerprint", action="store_true",
                         help="验收设备返回的录音 SHA-256，并与完整下载文件核对")
     parser.add_argument("--nose-auto-stop", action="store_true",
                         help="配合 --nose-record-test 等待鼻键录音自动停止")
+    parser.add_argument("--input-hold-test", action="store_true",
+                        help="配合 --input-test，用可控持续气流验收 GPIO9 只计一次及释放后再次触发")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--save-breath-baseline", type=Path, metavar="文件.json",
                           help="配合 --breath-archive-check 保存重启前的板载记录")
@@ -658,6 +665,8 @@ def main(argv=None):
         parser.error("录音验收不能和 --usb-only 或 --monitor 同时使用")
     if args.input_test and (args.usb_only or args.monitor):
         parser.error("--input-test 不能和 --usb-only 或 --monitor 同时使用")
+    if args.input_hold_test and not args.input_test:
+        parser.error("--input-hold-test 需要 --input-test")
     if args.standby_test and (args.usb_only or args.monitor):
         parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.breath_archive_check and (args.usb_only or args.monitor):
@@ -678,6 +687,10 @@ def main(argv=None):
         parser.error("--transfer 需要 --record-test 或 --nose-record-test")
     if args.reconnect_test and not audio_check:
         parser.error("--reconnect-test 需要 --record-test 或 --nose-record-test")
+    if args.record_offline_test and (args.record_test is None or args.record_test < MIN_OFFLINE_RECORDING_SECONDS):
+        parser.error(f"--record-offline-test 需要 --record-test，录制至少 {MIN_OFFLINE_RECORDING_SECONDS} 秒")
+    if args.record_offline_test and args.reconnect_test:
+        parser.error("--record-offline-test 与 --reconnect-test 请分别运行")
     if args.require_fingerprint and not audio_check:
         parser.error("--require-fingerprint 需要 --record-test 或 --nose-record-test")
     if args.output is not None and args.output.exists():
@@ -714,9 +727,11 @@ def main(argv=None):
                                   guide_three_rounds=args.guide_three_rounds, nose_guide_test=args.nose_guide_test,
                                   address=args.address or (previous_breaths.address if previous_breaths else None),
                                   record_test=args.record_test, output=args.output,
-                                  input_test=args.input_test, standby_test=args.standby_test,
+                                  input_test=args.input_test, input_hold_test=args.input_hold_test,
+                                  standby_test=args.standby_test,
                                   nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
                                   transfer_mode=args.transfer or "block", reconnect_test=args.reconnect_test,
+                                  record_offline_test=args.record_offline_test,
                                   require_fingerprint=args.require_fingerprint, nose_auto_stop=args.nose_auto_stop,
                                   breath_archive_check=args.breath_archive_check,
                                   save_breath_baseline=args.save_breath_baseline, compare_breath_baseline=previous_breaths,

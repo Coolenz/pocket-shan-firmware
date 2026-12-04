@@ -1,6 +1,7 @@
 """Record and verify a new board Opus file, optionally across a BLE reconnection."""
 
 import asyncio
+from contextlib import AsyncExitStack
 from hashlib import sha256
 import io
 from pathlib import Path
@@ -8,6 +9,7 @@ from secrets import randbits
 import shutil
 import struct
 import subprocess
+from time import monotonic
 import wave
 
 if __package__:
@@ -42,6 +44,9 @@ NOSE_REPORT_DELAY = 1
 NOSE_DURATION_MARGIN = 2
 NOSE_RECORDING_LIMIT = 60
 NOSE_AUTO_SAVE_MARGIN = 12
+MIN_OFFLINE_RECORDING_SECONDS = 5
+OFFLINE_CAPTURE_MARGIN = 1
+OFFLINE_SAVE_GRACE = 2
 
 
 class RecordingCheckError(Exception):
@@ -582,14 +587,69 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
                 await source.windows.close()
 
 
+def capturing_output(state):
+    # The app emits white at full halo after observing the first captured packet.
+    return state[6:10] == bytes((100, 255, 255, 255))
+
+
+async def recording_boot(client, service, uuid_stem):
+    observation = service.get_characteristic(f"{uuid_stem}000a")
+    if observation is None:
+        raise RecordingCheckError("离线录音验收需要 000A 启动标识")
+    packet = await gatt(client.read_gatt_char(observation, use_cached=False), "读取 000A 启动标识")
+    if len(packet) != 16 or packet[0] != 1:
+        raise RecordingCheckError("000A 启动标识格式无效")
+    return bytes(packet[2:10])
+
+
+async def wait_offline_until(deadline):
+    await asyncio.sleep(max(0, deadline - monotonic()))
+
+
+async def record_offline(source, state, control, seconds, latest_id, initial_error, report):
+    client = source.client
+    started_at = monotonic()
+    await gatt(client.write_gatt_char(control, struct.pack("<BBH", 1, 9, seconds), response=True), "开始录音")
+    disconnect_deadline = started_at + seconds - OFFLINE_CAPTURE_MARGIN
+    observe_until = min(disconnect_deadline, monotonic() + 5)
+    while monotonic() < observe_until:
+        live = await gatt(client.read_gatt_char(state, use_cached=False), "读取采集反馈")
+        if len(live) != 17 or live[0] != 1 or live[10] & MOCK_PROFILE:
+            raise RecordingCheckError("离线录音验收需要有效的 0002 实物状态")
+        flags, _, observed_id, error = await source.read_status()
+        if (not flags & STATUS_AVAILABLE or flags & (STATUS_STOPPING | STATUS_USB_CAPTURE) or observed_id != latest_id
+                or (error and error != initial_error)):
+            raise RecordingCheckError("断开前未能确认本次录音正在采集")
+        captured_at = monotonic()
+        if (flags & STATUS_RECORDING and live[1] == 0 and live[10] & STATE_RECORDING and capturing_output(live)
+                and captured_at < disconnect_deadline):
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise RecordingCheckError("断开前未能在录音时限内观察到采集状态")
+
+    report("已确认设备正在采集，断开 BLE，让录音在离线状态下自行结束和保存。")
+    if not client.is_connected:
+        raise RecordingCheckError("采集确认后连接已提前断开，无法验证断开时机")
+    await gatt(client.disconnect(), "断开采集中的 BLE 连接")
+    if client.is_connected or monotonic() >= disconnect_deadline:
+        raise RecordingCheckError("未能确认在仍有至少 1 秒录音时断开 BLE")
+    await wait_offline_until(captured_at + seconds + OFFLINE_SAVE_GRACE)
+    if client.is_connected:
+        raise RecordingCheckError("原 BLE 连接在计划重连前已恢复，无法确认离线录制")
+
+
 async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, transfer_mode="block",
-                           report=print, reconnect=None, require_fingerprint=False, nose_auto_stop=False):
+                           report=print, reconnect=None, offline_reconnect=None, require_fingerprint=False,
+                           nose_auto_stop=False):
     if transfer_mode not in ("block", "window"):
         raise RecordingCheckError("未知的录音验收传输方式")
     state = service.get_characteristic(f"{uuid_stem}0002")
     nose_mode = seconds is None
     if nose_auto_stop and not nose_mode:
         raise RecordingCheckError("自动停录验收需要从实体鼻键开始")
+    if offline_reconnect is not None and (nose_mode or seconds < MIN_OFFLINE_RECORDING_SECONDS or reconnect is not None):
+        raise RecordingCheckError(f"离线录音验收需要至少 {MIN_OFFLINE_RECORDING_SECONDS} 秒的自动录音，且不能同时测试下载续传")
     command_or_diagnostics = service.get_characteristic(f"{uuid_stem}{'0004' if nose_mode else '0001'}")
     if state is None or command_or_diagnostics is None:
         raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
@@ -601,55 +661,77 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
         current = await gatt(client.read_gatt_char(state, use_cached=False), "读取当前状态")
         if len(current) != 17 or current[0] != 1 or current[1] != 0 or current[10] & 0x30:
             raise RecordingCheckError("板载录音验收需要设备处于待机")
-        flags, _, latest_id, error = await source.read_status()
-        if not flags & STATUS_AVAILABLE or flags & STATUS_BUSY:
+        flags, initial_count, latest_id, error = await source.read_status()
+        if not flags & STATUS_AVAILABLE or flags & (STATUS_BUSY | STATUS_USB_CAPTURE):
             raise RecordingCheckError("录音区未就绪或仍在录音和保存")
 
-    try:
-        if source.windows is not None:
-            await source.windows.subscribe()
-        if nose_mode:
-            async with NoseRecorder(client, state, command_or_diagnostics, source.status) as recorder:
-                try:
-                    count, clip_id, flags, elapsed = await recorder.capture(report, auto_stop=nose_auto_stop)
-                except (RecordingCheckError, asyncio.CancelledError):
-                    if recorder.started_at is not None and recorder.status[0] & STATUS_RECORDING:
-                        report("如果设备仍在录音，请单击鼻键结束。")
-                    raise
-        else:
-            report(f"开始录制 {seconds} 秒板载录音。")
-            await gatt(client.write_gatt_char(command_or_diagnostics, struct.pack("<BBH", 1, 9, seconds), response=True),
-                       "开始录音")
-            count, clip_id, flags = await wait_for_clip(source.read_status, latest_id, error, seconds)
-        size = await source.read_clip_size(count, clip_id)
-        metadata = await source.read_metadata(clip_id, flags)
-        samples, rate = struct.unpack_from("<II", metadata)
-        if rate != SAMPLE_RATE or (not nose_mode and samples != seconds * SAMPLE_RATE):
-            raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
-        if nose_mode:
-            duration = samples / SAMPLE_RATE
-            if nose_auto_stop:
-                if samples != NOSE_RECORDING_LIMIT * SAMPLE_RATE:
-                    raise RecordingCheckError(f"自动停录保存了 {duration:.2f} 秒，预期 {NOSE_RECORDING_LIMIT:g} 秒")
-                report(f"观察到双击开始并自动停录，设备已保存 {duration:g} 秒录音。")
-            elif (samples % OPUS_FRAME_SAMPLES or not 1 <= duration < NOSE_RECORDING_LIMIT
-                    or abs(duration - elapsed) > NOSE_DURATION_MARGIN):
-                raise RecordingCheckError(f"录音时长 {duration:.2f} 秒与单击提前停录的观测不符")
-            else:
-                report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
+    async with AsyncExitStack() as links:
+        if offline_reconnect is not None:
+            if current[10] & MOCK_PROFILE or capturing_output(current):
+                raise RecordingCheckError("离线录音验收需要空闲的真实设备，请松开玩具")
+            address = client.address.casefold()
+            boot = await recording_boot(client, service, uuid_stem)
+            await record_offline(source, state, command_or_diagnostics, seconds, latest_id, error, report)
+            new_client, new_service = await links.enter_async_context(offline_reconnect())
+            if new_client is client or new_client.address.casefold() != address:
+                raise RecordingCheckError("离线录音验收未重新连接原地址的设备")
+            if await recording_boot(new_client, new_service, uuid_stem) != boot:
+                raise RecordingCheckError("原设备在离线录音期间重启，无法确认连续录制")
+            source = RecordingTransfer(new_client, new_service, uuid_stem, transfer_mode)
+            flags, count, clip_id, error = await source.read_status()
+            if not flags & STATUS_AVAILABLE or flags & (STATUS_BUSY | STATUS_USB_CAPTURE):
+                raise RecordingCheckError("重连后录音区未就绪或录音尚未离线保存")
+            if count != initial_count + 1 or clip_id <= latest_id:
+                raise RecordingCheckError("重连后未找到唯一新增的板载录音")
+            if error:
+                raise saved_recording_error(clip_id, error)
+            report(f"已确认同一设备及启动标识，离线后新增录音 {clip_id}。")
+        try:
+            if source.windows is not None:
+                await source.windows.subscribe()
+            if nose_mode:
+                async with NoseRecorder(client, state, command_or_diagnostics, source.status) as recorder:
+                    try:
+                        count, clip_id, flags, elapsed = await recorder.capture(report, auto_stop=nose_auto_stop)
+                    except (RecordingCheckError, asyncio.CancelledError):
+                        if recorder.started_at is not None and recorder.status[0] & STATUS_RECORDING:
+                            report("如果设备仍在录音，请单击鼻键结束。")
+                        raise
+            elif offline_reconnect is None:
+                report(f"开始录制 {seconds} 秒板载录音。")
+                await gatt(client.write_gatt_char(command_or_diagnostics, struct.pack("<BBH", 1, 9, seconds), response=True),
+                           "开始录音")
+                count, clip_id, flags = await wait_for_clip(source.read_status, latest_id, error, seconds)
+            size = await source.read_clip_size(count, clip_id)
+            metadata = await source.read_metadata(clip_id, flags)
+            samples, rate = struct.unpack_from("<II", metadata)
+            if rate != SAMPLE_RATE or (not nose_mode and samples != seconds * SAMPLE_RATE):
+                raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
+            if nose_mode:
+                duration = samples / SAMPLE_RATE
+                if nose_auto_stop:
+                    if samples != NOSE_RECORDING_LIMIT * SAMPLE_RATE:
+                        raise RecordingCheckError(f"自动停录保存了 {duration:.2f} 秒，预期 {NOSE_RECORDING_LIMIT:g} 秒")
+                    report(f"观察到双击开始并自动停录，设备已保存 {duration:g} 秒录音。")
+                elif (samples % OPUS_FRAME_SAMPLES or not 1 <= duration < NOSE_RECORDING_LIMIT
+                      or abs(duration - elapsed) > NOSE_DURATION_MARGIN):
+                    raise RecordingCheckError(f"录音时长 {duration:.2f} 秒与单击提前停录的观测不符")
+                else:
+                    report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
 
-        fingerprint = await source.read_fingerprint(clip_id, size) if require_fingerprint else None
-        method = "0007 窗口通知" if source.windows is not None else "0006 分块读取"
-        report(f"通过 BLE {method}下载录音 {clip_id}，共 {size:,} 字节。")
-        if reconnect is None:
-            content = await read_audio(source.read_chunk, clip_id, size)
-        else:
-            content = bytearray(await source.read_chunk(clip_id, size, 0))
-            if len(content) == size:
-                raise RecordingCheckError(f"录音 {clip_id} 已在首次读取中收齐。请录制较长一段后重新验收续传。")
-    finally:
-        if source.windows is not None:
-            await source.windows.close()
+            fingerprint = (await source.read_fingerprint(clip_id, size)
+                           if require_fingerprint or offline_reconnect is not None else None)
+            method = "0007 窗口通知" if source.windows is not None else "0006 分块读取"
+            report(f"通过 BLE {method}下载录音 {clip_id}，共 {size:,} 字节。")
+            if reconnect is None:
+                content = await read_audio(source.read_chunk, clip_id, size)
+            else:
+                content = bytearray(await source.read_chunk(clip_id, size, 0))
+                if len(content) == size:
+                    raise RecordingCheckError(f"录音 {clip_id} 已在首次读取中收齐。请录制较长一段后重新验收续传。")
+        finally:
+            if source.windows is not None:
+                await source.windows.close()
     if reconnect is not None:
         await resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, metadata, content,
                                fingerprint=fingerprint, report=report)

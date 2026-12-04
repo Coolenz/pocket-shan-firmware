@@ -11,6 +11,7 @@ STATE, BREATH, HARDWARE, PERIPHERALS = 2, 3, 4, 8
 PRESSURE_UNAVAILABLE = -32768
 GATT_TIMEOUT = 8
 HUMAN_TIMEOUT = 20
+HARDWARE_REPORT_TIMEOUT = 3
 READY_INPUTS = 0x0d
 MOCK_PROFILE = 0x04
 BUSY_FLAGS = 0x38
@@ -93,6 +94,8 @@ class InputObserver:
         self.state = self.hardware = self.breath = None
         self.breath_reports = {}
         self.calibration_seen = False
+        self.hardware_reports = 0
+        self.blow_after_count = 1
         self.blow_edges = None
         self.blow_seen = False
         self.peak = 0
@@ -143,8 +146,9 @@ class InputObserver:
             self.calibration_seen |= self.state.phase == CALIBRATION
         elif channel == HARDWARE:
             self.hardware = parse_hardware(data)
+            self.hardware_reports += 1
             self.peak = max(self.peak, self.hardware.peak)
-            if (self.blow_edges is not None and self.state.phase == EXHALE and self.state.count == 1
+            if (self.blow_edges is not None and self.state.phase == EXHALE and self.state.count == self.blow_after_count
                     and self.hardware.flags & AIRFLOW_ACTIVE
                     and change(self.hardware.airflow_edges, self.blow_edges, 16)):
                 self.blow_seen = True
@@ -167,6 +171,11 @@ class InputObserver:
             if at >= self.before_actions:
                 self.observe(channel, data)
 
+    async def next_hardware(self, label):
+        previous = self.hardware_reports
+        await self.until(lambda: self.hardware_reports > previous, HARDWARE_REPORT_TIMEOUT, label)
+        return self.hardware
+
     async def close(self):
         if not self.client.is_connected:
             return
@@ -178,9 +187,50 @@ class InputObserver:
                 continue
 
 
-async def verify_inputs(client, service, uuid_stem, *, report):
+async def verify_airflow_hold(observer, blown, report):
+    hardware = await observer.next_hardware("第二口结束后新的 GPIO9 诊断")
+    if not hardware.flags & AIRFLOW_ACTIVE or change(hardware.airflow_edges, observer.blow_edges, 16) != 1:
+        raise InputCheckError("第二口结束后 GPIO9 应保持有效，且只出现一次触发边沿")
+
+    await observer.until(lambda: observer.state.phase == EXHALE and observer.state.count == 2,
+                         10, "第三口进入呼气")
+    await observer.until(lambda: 3 in observer.breath_reports, 9, "持续气流下的第三口呼吸回报")
+    held = observer.breath_reports[3]
+    hardware = await observer.next_hardware("第三口结束后新的 GPIO9 诊断")
+    if not hardware.flags & AIRFLOW_ACTIVE or change(hardware.airflow_edges, observer.blow_edges, 16) != 1:
+        raise InputCheckError("持续阶段未证明同一次 GPIO9 触发跨过两次呼气且中间没有释放")
+    if change(held.sequence, blown.sequence, 16) != 1 or held.peak_pa != PRESSURE_UNAVAILABLE:
+        raise InputCheckError("第三口回报与本次连续 GPIO9 验收不符")
+    if held.valid:
+        raise InputCheckError("同一次持续气流被第三口重复判为有效")
+
+    report("请关闭外部气流源并保持静止，等下一条提示后再重新启动。")
+    active_edges = hardware.airflow_edges
+    await observer.until(lambda: observer.hardware.airflow_edges != active_edges, 8, "GPIO9 的气流释放边沿")
+    release_edges = observer.hardware.airflow_edges
+    if observer.hardware.flags & AIRFLOW_ACTIVE or change(release_edges, active_edges, 16) != 1:
+        raise InputCheckError("关闭外部气流后应只观察到一次 GPIO9 释放边沿")
+    await observer.until(lambda: observer.state.phase == EXHALE and observer.state.count == 3,
+                         10, "第四口进入呼气")
+    if observer.hardware.flags & AIRFLOW_ACTIVE or observer.hardware.airflow_edges != release_edges:
+        raise InputCheckError("第四口提示前应保持 GPIO9 静止")
+    observer.blow_after_count = 3
+    observer.blow_edges = release_edges
+    observer.blow_seen = False
+    report("现在再次启动外部气流，保持至少一秒后关闭。")
+    await observer.until(lambda: 4 in observer.breath_reports, 9, "释放后再次触发的第四口呼吸回报")
+    repeated = observer.breath_reports[4]
+    if change(repeated.sequence, held.sequence, 16) != 1 or repeated.peak_pa != PRESSURE_UNAVAILABLE:
+        raise InputCheckError("第四口回报与本次连续 GPIO9 验收不符")
+    if not observer.blow_seen or not repeated.valid:
+        raise InputCheckError("释放后再次触发 GPIO9 未计入第四口有效呼吸")
+
+
+async def verify_inputs(client, service, uuid_stem, *, report, hold_test=False):
     observer = InputObserver(client, service, uuid_stem)
     try:
+        if hold_test:
+            report("请准备能随时开启和关闭的持续外部气流源，例如小风扇。开始前保持关闭。")
         await observer.initialize()
         baseline = observer.hardware
         prior_breath = observer.breath
@@ -204,13 +254,18 @@ async def verify_inputs(client, service, uuid_stem, *, report):
         if observer.hardware.flags & AIRFLOW_ACTIVE:
             raise InputCheckError("吹气前 GPIO9 应已释放到静止电平")
         observer.blow_edges = observer.hardware.airflow_edges
-        report("现在朝气流传感器持续吹气至少一秒，再停止吹气。")
+        if hold_test:
+            report("现在启动可控的持续外部气流源，保持开启直到收到关闭提示。")
+        else:
+            report("现在朝气流传感器持续吹气至少一秒，再停止吹气。")
         await observer.until(lambda: 2 in observer.breath_reports, 9, "吹气后的第二口呼吸回报")
         blown = observer.breath_reports[2]
         if change(blown.sequence, quiet.sequence, 16) != 1 or blown.peak_pa != PRESSURE_UNAVAILABLE:
             raise InputCheckError("第二口回报与本次 GPIO9 验收不符")
         if not observer.blow_seen or not blown.valid:
             raise InputCheckError("本口未同时观察到 GPIO9 有效电平跳变和一口有效吹气")
+        if hold_test:
+            await verify_airflow_hold(observer, blown, report)
 
         report("再按一次鼻键并松开，结束引导。")
         await observer.until(lambda: observer.state.phase == IDLE and not observer.hardware.flags & (NOSE_DOWN | AIRFLOW_ACTIVE)
@@ -219,6 +274,8 @@ async def verify_inputs(client, service, uuid_stem, *, report):
                              HUMAN_TIMEOUT, "鼻键停止引导以及 GPIO9 恢复静止")
         if change(observer.hardware.presses, baseline.presses, 16) != 2:
             raise InputCheckError("测试期间应只收到启动和停止两次鼻键操作")
+        if hold_test and change(observer.hardware.airflow_edges, observer.blow_edges, 16) != 2:
+            raise InputCheckError("释放后应只观察到一次 GPIO9 重新触发和一次关闭释放")
         samples = change(observer.hardware.samples, baseline.samples, 32)
         nonzero = change(observer.hardware.nonzero, baseline.nonzero, 32)
         if not 0 < nonzero <= samples:
@@ -230,9 +287,12 @@ async def verify_inputs(client, service, uuid_stem, *, report):
             report(f"起止静止电平一致。GPIO13={nose}，GPIO9={airflow}。")
         else:
             report("起止静止电平不一致，请保持鼻键松开和气流静止后重测极性。")
-        report(f"接线验收通过。GPIO13 启停 2 次，GPIO9 静止无效且吹气有效，"
+        gpio_result = "持续气流跨两口仅一次有效，释放后再次触发有效" if hold_test else "静止无效且吹气有效"
+        report(f"接线验收通过。GPIO13 启停 2 次，GPIO9 {gpio_result}，"
                f"INMP441 新增 {samples:,} 个样本，其中 {nonzero:,} 个非零，区间峰值 {observer.peak}。")
     except (InputCheckError, asyncio.CancelledError):
+        if hold_test and observer.blow_edges is not None:
+            report("如外部气流源仍在运行，请关闭后再重测。")
         if observer.state is not None and observer.state.phase != IDLE and observer.calibration_seen:
             report("如设备仍在引导，请在设备上单击鼻键结束。")
         raise

@@ -28,13 +28,14 @@ static uint32_t board_ms;
 static bool board_record_end_edge;
 static bool board_short_capture_succeeded;
 static uint32_t board_capture_sequence;
+static uint32_t board_saved_clip;
 static uint32_t board_next_guide_at;
 static bool board_starts_guiding, board_skips_click_deadline;
 static uint32_t board_guide_started_at, board_guide_stopped_at;
 static uint8_t board_flags, board_mode, board_mood;
 typedef enum {
     BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
-    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY,
+    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY, BOARD_RECORD_OFFLINE,
 } board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
@@ -78,7 +79,8 @@ void bsp_sim_squeeze(uint8_t strength) { assert(false); }
 esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3])
 {
     if (board_running) {
-        assert(seconds == AUDIO_STORE_MAX_SECONDS && emotion == TOY_CALM && rgb[0] == 169);
+        const unsigned expected_seconds = board_scenario == BOARD_RECORD_OFFLINE ? 10 : AUDIO_STORE_MAX_SECONDS;
+        assert(seconds == expected_seconds && emotion == TOY_CALM && rgb[0] == 169);
         board_recording = true;
     } else {
         assert(seconds == 10 && emotion == TOY_HAPPY && rgb[0] == 232);
@@ -281,6 +283,24 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
             board_recording = false;
         }
         if (board_ms == 700) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_RECORD_OFFLINE) {
+        if (board_ms == 240) {
+            assert(board_recording && (board_flags & 32) && (extended_audio_wire[1] & 2));
+            const uint8_t stop[] = {WIRE_VERSION, CMD_STOP_RECORDING};
+            assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+            current_session = 0;
+        }
+        if (board_ms == 980) {
+            assert(current_session == 0 && board_recording && (board_flags & 32));
+            board_recording = false;
+            board_saved_clip = 42;
+        }
+        if (board_ms == 1100) {
+            assert(current_session == 0 && !(extended_audio_wire[1] & 6));
+            assert(read_u16(extended_audio_wire + 2) == 1 && read_u32(extended_audio_wire + 8) == 42);
+            current_session = 92;
+        }
+        if (board_ms == 1220) longjmp(board_done, 1);
     } else if (board_scenario == BOARD_SHUTDOWN) {
         assert(board_ms <= 14000 && "The last cycle must park before its next delay");
     } else {
@@ -315,6 +335,7 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
     if (board_scenario == BOARD_SHORT_RECORD) {
         return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 60 || now == 100 || now == 140 };
     }
+    if (board_scenario == BOARD_RECORD_OFFLINE) return (bsp_inputs_t){0};
     if (now == 14000 && board_scenario != BOARD_SHUTDOWN) {
         assert(++board_readings_at_deadline == 1);
         if (board_scenario == BOARD_BLE_STOP_DISCONNECT) current_session = 0;
@@ -367,8 +388,11 @@ audio_store_status_t audio_store_status(void)
 {
     assert(board_running);
     return (audio_store_status_t){ .ready = true, .recording = board_recording,
-                                  .capturing = board_scenario == BOARD_RECORD_END && board_recording,
-                                  .capture_sequence = board_capture_sequence };
+                                  .capturing = (board_scenario == BOARD_RECORD_END || board_scenario == BOARD_RECORD_OFFLINE)
+                                               && board_recording,
+                                  .capture_sequence = board_capture_sequence,
+                                  .count = board_scenario == BOARD_RECORD_OFFLINE && board_saved_clip != 0,
+                                  .latest_id = board_scenario == BOARD_RECORD_OFFLINE ? board_saved_clip : 0 };
 }
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
 esp_err_t audio_store_list_after(uint32_t after_id, audio_store_clip_t *clips, size_t max, size_t *count)
@@ -450,7 +474,9 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         memcpy(delete_wire, packet, length);
         return;
     }
-    if (collect_audio_status) {
+    const bool recording_fixture = board_running && board_scenario == BOARD_RECORD_OFFLINE &&
+        (channel == CONNECTIVITY_BLE_AUDIO_STATUS || channel == CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED);
+    if (collect_audio_status || recording_fixture) {
         if (channel == CONNECTIVITY_BLE_AUDIO_STATUS) {
             assert(length == sizeof(audio_wire));
             memcpy(audio_wire, packet, length);
@@ -970,6 +996,24 @@ static void check_capture_between_polls(bool captured)
     board_running = false;
 }
 
+static void check_recording_completes_offline(void)
+{
+    board_scenario = BOARD_RECORD_OFFLINE;
+    board_ms = 0;
+    current_session = 91;
+    board_recording = false;
+    board_saved_clip = 0;
+    board_running = true;
+    const unsigned previous_starts = record_starts, previous_stops = record_stops;
+    const uint8_t record[] = {WIRE_VERSION, CMD_RECORD_AUDIO, 10, 0};
+    assert(queue_command(record, sizeof(record), current_session) == ESP_OK);
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(board_ms == 1220 && current_session == 92 && !queued && !board_recording && board_mode == MODE_IDLE);
+    assert(record_starts == previous_starts + 1 && record_stops == previous_stops);
+    assert(read_u16(audio_wire + 2) == 1 && read_u32(audio_wire + 8) == 42);
+    board_running = false;
+}
+
 static void check_nose_press_after_click_boundary(bool starts_guiding, bool late_poll)
 {
     board_scenario = BOARD_CLICK_BOUNDARY;
@@ -1134,6 +1178,7 @@ int main(void)
     check_nose_press_at_recording_end(false);
     check_capture_between_polls(true);
     check_capture_between_polls(false);
+    check_recording_completes_offline();
     check_nose_press_after_click_boundary(true, false);
     check_nose_press_after_click_boundary(true, true);
     check_nose_press_after_click_boundary(false, false);
@@ -1156,6 +1201,7 @@ int main(void)
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
     puts("Nose boundary passed: a later independent press follows the new mode even when the deadline poll is late");
     puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");
+    puts("Offline recording passed: a stale stop cannot end the capture; the saved clip status is available on reconnect");
     puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");
     puts("Microphone startup passed: bounded cached DMA progress and optional-board bypass");
     return 0;

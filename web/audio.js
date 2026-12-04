@@ -275,21 +275,18 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       request.waiting = true;
       deletionStatus(`删除录音 ${request.id}。请先松开鼻键，再长按 2 秒后松开，在 15 秒内完成确认。`);
       controls();
-    } else if (state === 2) {
-      if (current.files) current.files = current.files.filter(({ id }) => id !== request.id);
+    } else if (state === 2 || state === 5) {
+      // Even a failed SPIFFS cleanup can change the visible catalog or storage mode.
       current.reloadDirectory = true;
-      finishDeletion(request, `已删除板上的录音 ${request.id}。`);
-      void enqueueGatt(async () => {
-        check(current);
-        await readStatus(current);
-      }, current.link).catch(() => {});
+      current.readDirectoryStatus = true;
+      const label = state === 2 ? `已删除板上的录音 ${request.id}。` :
+        `删除失败 · 错误 0x${data.getUint32(10, true).toString(16)}。`;
+      finishDeletion(request, label);
+      refreshDirectory(current);
     } else if (state === 3) {
       finishDeletion(request, '已取消删除。');
     } else if (state === 4) {
       finishDeletion(request, '确认已超时。');
-    } else if (state === 5) {
-      const code = data.getUint32(10, true);
-      finishDeletion(request, `删除失败 · 错误 0x${code.toString(16)}。`);
     }
   }
 
@@ -744,6 +741,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.listedCount = count;
     current.listedLatestId = latestId;
     current.directoryStale = false;
+    current.readDirectoryStatus = false;
     resetDirectoryRetry(current);
     controls();
     void refreshMetadata(current);
@@ -764,12 +762,36 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     if (!isConnection(current) || !current.ready || current.recording || current.stopping || current.listing) return;
     if (current.reloadDirectory) resetDirectoryRetry(current);
     if (current.directoryTimer !== undefined || directoryRetriesExhausted(current) || hasCurrentDirectory(current)) return;
-    const count = current.count;
-    const latestId = current.latestId;
+    let count = current.count;
+    let latestId = current.latestId;
     current.listing = true;
     current.directoryStale = true;
     current.reloadDirectory = false;
-    listFiles(current, count, latestId).catch((error) => {
+    async function load() {
+      if (current.readDirectoryStatus) {
+        await enqueueGatt(async () => {
+          check(current);
+          const stillListing = () => !current.reloadDirectory;
+          if (!stillListing()) return;
+          const canReadLegacy = () => stillListing() && current.legacyStatus && current.storageMode === undefined;
+          let verified;
+          try {
+            verified = await readStatus(current, stillListing);
+          } catch (error) {
+            if (!canReadLegacy()) throw error;
+          }
+          if (!verified && canReadLegacy()) verified = await readStatus(current, canReadLegacy, current.legacyStatus);
+          if (!verified && stillListing()) {
+            throw new Error('无法核对当前设备录音状态');
+          }
+        }, current.link);
+      }
+      if (!isConnection(current) || current.reloadDirectory || !current.ready || current.recording || current.stopping) return;
+      count = current.count;
+      latestId = current.latestId;
+      await listFiles(current, count, latestId);
+    }
+    load().catch((error) => {
       if (!isConnection(current) || current.reloadDirectory || current.count !== count || current.latestId !== latestId) return;
       current.directoryError = error.message;
       current.directoryFailures = (current.directoryFailures ?? 0) + 1;
@@ -888,6 +910,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     refreshDirectory(current);
     controls();
     maybeTransfer(current);
+    return true;
   }
 
   function statusChanged(current, data) {
@@ -904,20 +927,22 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }, 0));
   }
 
-  async function readStatus(current, isExpected = () => true) {
+  async function readStatus(current, isExpected = () => true, status = current.status) {
     const revision = current.statusRevision;
     const events = current.statusReadEvents = new Map();
     let data;
+    let received = false;
     try {
-      data = await current.status.readValue();
+      data = await status.readValue();
     } finally {
       current.statusReadEvents = undefined;
       for (const [value, timer] of events) {
         clearTimeout(timer);
-        if (value !== data) receiveStatus(current, value);
+        if (value !== data && receiveStatus(current, value)) received = true;
       }
     }
-    if (current.statusRevision === revision && isExpected()) receiveStatus(current, data);
+    if (current.statusRevision === revision && isExpected()) return receiveStatus(current, data, status !== current.status);
+    return received;
   }
 
   function clearRecordingStatusRecovery(current) {
@@ -1839,6 +1864,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   retryDirectoryButton.addEventListener('click', () => {
     if (retryDirectoryButton.disabled || !connection) return;
     connection.reloadDirectory = true;
+    connection.readDirectoryStatus = true;
     refreshDirectory(connection);
     controls();
   });
@@ -1974,7 +2000,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
                 check(current);
                 if (current.statusRevision !== undefined) return;
                 const data = await legacyStatus.readValue();
-                if (current.statusRevision === undefined) receiveStatus(current, data, true);
+                if (current.statusRevision === undefined && receiveStatus(current, data, true)) {
+                  current.legacyStatus = legacyStatus;
+                }
                 if (current.statusRevision === undefined) throw error;
               });
             }

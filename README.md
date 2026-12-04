@@ -107,6 +107,8 @@ python .\tools\usb_ota.py --port COM9
 
 要验收断线续传，可运行 `python .\tools\check_s3.py --record-test 10 --transfer window --reconnect-test --output .\recordings\ble-resumed.opus`。工具收完第一个窗口后主动断开，重连同一 BLE 地址，核对录音的编号、大小、元数据。默认会复读已接收的字节，再从原偏移下载剩余部分。该选项也适用于分块模式和 `--nose-record-test`。使用窗口模式时录音需要超过一个 4 KiB 窗口，太短时可延长录制并对麦克风说话。验收只在校验成功后导出文件，板上的录音可继续由网页接收。
 
+要验收录制中断开蓝牙后仍能保存，可运行 `python .\tools\check_s3.py --record-test 10 --record-offline-test --output .\recordings\ble-offline.opus`。工具等到实际采集开始便断开蓝牙，设备离线完成录音后再重连。它会核对同一设备和启动标识、新录音的样本数和整段 SHA-256，通过后才导出。录制时长至少 5 秒，可使用 `--transfer window` 验收窗口下载。录制中断线和下载续传分别运行。
+
 验收新版固件的 SHA-256 时，在录音验收命令中加入 `--require-fingerprint`。工具要求设备返回对应录音的摘要并校验完整文件。配合 `--reconnect-test` 使用时，工具要求两次连接返回相同摘要，再从原偏移下载剩余部分，最后核对整段文件。
 
 设备报告录音错误时，即使已保存新文件，本次验收仍记为失败。工具会显示已保存的板载编号，便于在上位机按编号找到并导出这段录音。
@@ -120,6 +122,8 @@ python .\tools\usb_ota.py --port COM9
 在同一块开发板上联合验收 USB 原声和 BLE 引导，可运行 `python .\tools\check_s3.py --usb-guide-test --port COM9 --output .\recordings\usb-guide.wav`。先断开网页蓝牙连接并让开发板待机；发现多个同名设备时，增加 `--address` 指定与 USB 串口对应的设备。工具在首个呼气阶段启动 10 秒原声录音，检查呼吸历史在录音结束后补写，再核对 USB OTA 仍可查询。通过后才输出 WAV。
 
 验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
+
+加上 `--input-hold-test` 可实物验收持续气流。按提示用小风扇等可控气流源跨两次呼气保持气流，检查 GPIO9 只记一口。停气等待释放，随后在下一口重新触发，工具检查能再次计入。
 
 可以用 `python -m unittest discover -s tests -p 'test_usb_ota*.py' -v` 运行模拟串口回归测试。
 

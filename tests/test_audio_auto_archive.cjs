@@ -1187,17 +1187,26 @@ test('atomic audio status is the only provider and lets a read-only clip downloa
 test('an unverified 0013 falls back to a readable snapshot without subscribing to or trusting 0005 for writes', async () => {
   const timers = controlledTimers();
   let mode = 7;
+  let directoryUnavailable = true;
   const panel = makePanel({ timers, autoReceive: false, storageAccess: () => ({ mode }) });
   panel.files.set(7, recording(0x2a));
-  const connecting = panel.connect();
+  const connecting = panel.connect({ directoryUnavailable: () => directoryUnavailable });
   for (const delay of [500, 1500]) {
     await until(() => timers.pending.size === 1, 'invalid 0013 did not schedule an initial retry');
     timers.fire(delay);
   }
   await connecting;
+  for (const delay of [500, 1500]) {
+    await until(() => [...timers.pending.values()].includes(delay), 'the readable directory did not retry');
+    timers.fire(delay);
+  }
+  const retry = panel.el('audio-directory-retry');
+  await until(() => !retry.disabled, 'the directory should offer a manual retry');
+  directoryUnavailable = false;
+  retry.emit('click');
   const download = panel.el('audio-download');
   await until(() => download.disabled === false, 'the legacy catalog did not become available');
-  assert.deepEqual(panel.statusRequests, [0x13, 0x13, 0x13, 5]);
+  assert.deepEqual(panel.statusRequests, [0x13, 0x13, 0x13, 5, 0x13, 5]);
   assert.deepEqual(panel.statusSubscriptions, [0x13]);
   assert.match(panel.el('audio-status').textContent, /无法核对录音区写入状态/);
   assert.equal(panel.el('audio-record').disabled, true);
@@ -3016,6 +3025,82 @@ test('cleanup readback opens physical confirmation after its waiting notificatio
   assert.deepEqual(panel.commands.map((packet) => packet[1]), [14, 15]);
   assert.equal(timers.pending.size, 0);
   assert.equal(panel.archive[0].id, 7);
+});
+
+test('the physical deletion result recovers the catalog when the separate audio state is lost', async (t) => {
+  for (const result of ['deleted', 'failed']) {
+    await t.test(result, async () => {
+      const timers = controlledTimers();
+      const panel = makePanel({ timers, autoReceive: false, storageAccess: () => ({ mode }),
+        readDeletion: async () => deletionReport(0) });
+      let mode = 0;
+      let failures = 0;
+      let initialStatus;
+      let returnStale = false;
+      panel.files.set(7, recording(0xe7));
+      panel.files.set(8, recording(0xe8));
+      await panel.connect({
+        directoryMarker: view(Uint8Array.of(1)),
+        readStatus(value) {
+          initialStatus ??= value;
+          if (failures > 0) {
+            failures--;
+            if (result === 'failed' && failures === 1) return new DataView(new ArrayBuffer(1));
+            throw new Error('Audio status temporarily unavailable');
+          }
+          if (returnStale) {
+            returnStale = false;
+            return initialStatus;
+          }
+          return value;
+        },
+      });
+      const download = panel.el('audio-download');
+      const clips = panel.el('audio-clips');
+      const retry = panel.el('audio-directory-retry');
+      const remove = panel.el('audio-delete');
+      await until(() => !download.disabled && clips.value === '8', 'the two audio clips should be available');
+      await download.emit('click');
+      await until(() => !remove.disabled, 'the local archive should permit requesting deletion');
+      await remove.emit('click');
+      await until(() => panel.commands.length === 1, 'the deletion should have reached the board once');
+      const token = Buffer.from(panel.commands[0]).readUInt32LE(6);
+      panel.notifyDeletion(deletionReport(1, 8, token));
+      assert.equal(panel.el('audio-delete-cancel').hidden, false);
+
+      // SPIFFS can hide the file even when its removal reports a failure.
+      panel.files.delete(8);
+      failures = result === 'deleted' ? 1 : 3;
+      returnStale = result === 'deleted';
+      mode = result === 'deleted' ? 0 : 1;
+      const terminal = deletionReport(result === 'deleted' ? 2 : 5, 8, token);
+      terminal.setUint32(10, 0x102, true);
+      panel.notifyDeletion(terminal);
+      const label = result === 'deleted' ? '已删除板上的录音 8。' : '删除失败 · 错误 0x102。';
+      assert.equal(panel.el('audio-delete-status').textContent, label);
+      const fire = async (delay) => {
+        await until(() => [...timers.pending.values()].includes(delay), 'status or catalog should retry');
+        assert.ok(download.disabled, 'the old catalog must stay disabled during recovery');
+        timers.fire(delay);
+      };
+      await fire(500);
+      await fire(1500);
+      if (result === 'failed') {
+        await until(() => !retry.disabled, 'a persistent state error should offer manual retry');
+        assert.deepEqual(clips.options.map(({ value }) => value), ['8', '7']);
+        assert.deepEqual(panel.directoryCursors, [0], 'unverified status must not settle the catalog');
+        retry.emit('click');
+      }
+      await until(() => !download.disabled && clips.value === '7', 'status readback should restore the remaining clip');
+      assert.equal(panel.statusReads, 4 + Number(result === 'failed'));
+      assert.deepEqual(clips.options.map(({ value }) => value), ['7']);
+      assert.ok(panel.el('audio-directory-status').hidden && retry.hidden);
+      assert.equal(panel.el('audio-delete-status').textContent, label);
+      assert.equal(panel.commands.length, 1);
+      assert.deepEqual(panel.archive.map(({ id }) => id), [8]);
+      assert.equal(panel.el('audio-record').disabled, result === 'failed');
+    });
+  }
 });
 
 test('cleanup polling stops on disconnect and cannot prompt confirmation on the new link', async () => {
