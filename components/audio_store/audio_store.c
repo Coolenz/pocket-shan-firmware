@@ -1755,6 +1755,12 @@ static esp_err_t save_sync_marker(const char *path, const uint8_t stamp[SYNC_STA
     return ESP_FAIL;
 }
 
+// The caller holds lock. The blocked ID is set only for verified space failures.
+static bool can_reclaim_space_with_clip(uint32_t id)
+{
+    return recovery_pending && id < space_blocked_capture_id;
+}
+
 static esp_err_t acknowledge_clip(uint32_t id, uint32_t bytes)
 {
     uint8_t stamp[SYNC_STAMP_BYTES];
@@ -1773,7 +1779,10 @@ static esp_err_t acknowledge_clip(uint32_t id, uint32_t bytes)
     result = sync_marker_matches(path, stamp, &matches);
     if (result == ESP_OK && !matches) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (status.usb_capture || update_reserved || mounting || recovery_pending) {
+        // A durable receipt for an older clip can make it eligible to free space for the staged capture.
+        const bool reclaim_receipt = status.ready && sequence_error == ESP_OK && can_reclaim_space_with_clip(id);
+        if (status.usb_capture || update_reserved || mounting || publishing_recovery ||
+            (recovery_pending && !reclaim_receipt)) {
             xSemaphoreGive(lock);
             return ESP_ERR_INVALID_STATE;
         }
@@ -1891,7 +1900,7 @@ static void retry_capture_after_delete(void *arg)
     vTaskDelete(NULL);
 }
 
-esp_err_t audio_store_delete(uint32_t id)
+static esp_err_t check_or_delete_clip(uint32_t id, bool remove_clip)
 {
     if (id == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -1902,14 +1911,16 @@ esp_err_t audio_store_delete(uint32_t id)
     esp_err_t result = clip_sync_state(id, &synced);
     if (result == ESP_OK) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        const bool can_reclaim = space_blocked_capture_id && id < space_blocked_capture_id;
-        if (!synced || status.recording || status.stopping || status.usb_capture ||
-            update_reserved || mounting || publishing_recovery ||
+        const bool can_reclaim = can_reclaim_space_with_clip(id);
+        if (!synced) {
+            result = remove_clip ? ESP_ERR_INVALID_STATE : ESP_ERR_NOT_ALLOWED;
+        } else if (status.recording || status.stopping || status.usb_capture || update_reserved ||
+            mounting || publishing_recovery ||
             (recovery_pending && !can_reclaim)) {
             result = ESP_ERR_INVALID_STATE;
         } else if (sequence_error != ESP_OK) {
             result = sequence_error;
-        } else {
+        } else if (remove_clip) {
             result = remove_acknowledged_clip(id);
             retry_capture = result == ESP_OK && can_reclaim;
             publishing_recovery = retry_capture;
@@ -1924,4 +1935,14 @@ esp_err_t audio_store_delete(uint32_t id)
         xSemaphoreGive(lock);
     }
     return result;
+}
+
+esp_err_t audio_store_check_delete(uint32_t id)
+{
+    return check_or_delete_clip(id, false);
+}
+
+esp_err_t audio_store_delete(uint32_t id)
+{
+    return check_or_delete_clip(id, true);
 }

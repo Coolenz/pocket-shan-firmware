@@ -18,6 +18,8 @@ enum {
 extern unsigned host_actions[HOST_ACTION_COUNT];
 extern unsigned host_color_rename_failures;
 extern unsigned host_marker_write_failures;
+extern bool host_assert_read_only;
+extern bool host_fail_receipt_open;
 extern bool host_fail_receipt_rename;
 extern bool host_fail_catalog_list;
 void host_probe_clip_mutation(const char *path);
@@ -83,6 +85,11 @@ static inline bool host_space_tight(void)
 
 static inline FILE *host_fopen(const char *path, const char *mode)
 {
+    assert(!host_assert_read_only || (*mode == 'r' && !strchr(mode, '+')));
+    if (*mode == 'w' && strcmp(path, "/audio/sync.tmp") == 0 && host_fail_receipt_open) {
+        errno = ENOSPC;
+        return NULL;
+    }
     if (*mode == 'w' && strcmp(path, "/audio/digest.tmp") == 0 && host_fail_at("fingerprint-space")) {
         errno = ENOSPC;
         return NULL;
@@ -233,6 +240,7 @@ static inline size_t host_fwrite(const void *bytes, size_t size, size_t count, F
 
 static inline int host_rename(const char *source, const char *target)
 {
+    assert(!host_assert_read_only);
     if (strcmp(source, "/audio/sync.tmp") == 0) {
         host_probe_clip_mutation(source);
         if (host_fail_receipt_rename) {
@@ -295,6 +303,7 @@ static inline int host_rename(const char *source, const char *target)
 
 static inline int host_unlink(const char *path)
 {
+    assert(!host_assert_read_only);
     const size_t length = strlen(path);
     if (length >= 5 && strcmp(path + length - 5, ".opus") == 0) {
         host_probe_clip_mutation(path);

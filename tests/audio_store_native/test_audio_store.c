@@ -43,6 +43,8 @@ static esp_audio_err_t encoder_open_error;
 unsigned host_actions[HOST_ACTION_COUNT];
 unsigned host_color_rename_failures;
 unsigned host_marker_write_failures;
+bool host_assert_read_only;
+bool host_fail_receipt_open;
 bool host_fail_receipt_rename;
 bool host_fail_catalog_list;
 static const char *mutation_probe_path;
@@ -211,6 +213,7 @@ esp_err_t nvs_open(const char *space, nvs_open_mode_t mode, nvs_handle_t *handle
     assert(strcmp(space, "audio_store") == 0);
     if (host_fail_at("sequence-unavailable")) return ESP_FAIL;
     if (mode == NVS_READWRITE) {
+        assert(!host_assert_read_only);
         *handle = 2;
         return ESP_OK;
     }
@@ -538,6 +541,13 @@ static void check_receipt(uint32_t id, bool expected)
     assert(audio_store_sync_state(id, &synced) == ESP_OK && synced == expected);
 }
 
+static void check_delete_preflight(uint32_t id, esp_err_t expected)
+{
+    host_assert_read_only = true;
+    assert(audio_store_check_delete(id) == expected);
+    host_assert_read_only = false;
+}
+
 static void check_color(uint32_t id, const uint8_t expected[3])
 {
     audio_store_metadata_t metadata;
@@ -749,6 +759,10 @@ static void check_ota_mutation_guard(void)
 
     mutation_probe_path = "/audio/sync.tmp";
     assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
+    check_delete_preflight(0, ESP_ERR_INVALID_ARG);
+    check_delete_preflight(1, ESP_OK);
+    check_delete_preflight(2, ESP_ERR_NOT_ALLOWED);
+    check_delete_preflight(3, ESP_ERR_NOT_FOUND);
     const struct {
         bool (*reserve)(void);
         void (*release)(void);
@@ -761,6 +775,7 @@ static void check_ota_mutation_guard(void)
         assert(audio_store_status().usb_capture == (reservations[i].reserve == audio_store_reserve_usb_capture));
         assert(audio_store_acknowledge(2, second_bytes) == ESP_ERR_INVALID_STATE && mutation_probes == 1);
         assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
+        check_delete_preflight(1, ESP_ERR_INVALID_STATE);
         assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
         struct stat receipt_temp;
         assert(stat("/audio/sync.tmp", &receipt_temp) != 0);
@@ -966,21 +981,28 @@ static void stage_space_blocked_capture(esp_err_t expected)
 
 static void delete_for_space(uint32_t id, unsigned expected_count)
 {
+    check_delete_preflight(id, ESP_OK);
     assert(audio_store_reserve_update());
     check_storage_mode(AUDIO_STORE_OTA_RESERVED, ESP_ERR_NO_MEM, 0);
+    check_delete_preflight(id, ESP_ERR_INVALID_STATE);
     assert(audio_store_delete(id) == ESP_ERR_INVALID_STATE && !pending_task);
     audio_store_release_update();
     check_storage_mode(AUDIO_STORE_RECLAIM_ONLY, ESP_ERR_NO_MEM, 3);
     // Paused recovery is compatible with raw capture. Its deletion and restart can wait for a new request.
     assert(audio_store_reserve_usb_capture());
+    check_delete_preflight(id, ESP_ERR_INVALID_STATE);
     assert(audio_store_delete(id) == ESP_ERR_INVALID_STATE && !pending_task);
     check_receipt(id, true);
     audio_store_release_usb_capture();
+    check_delete_preflight(id, ESP_OK);
     assert(audio_store_delete(id) == ESP_OK && pending_task && !audio_store_reserve_update());
     assert(!audio_store_reserve_usb_capture());
     assert(audio_store_status().count == expected_count && !audio_store_status().recording);
     assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE);
     check_storage_mode(AUDIO_STORE_RECLAIM_PUBLISHING, ESP_ERR_NO_MEM, 0);
+    if (id == 1 && (host_fail_at("space-repeated") || host_fail_at("space-retry-io"))) {
+        check_delete_preflight(2, ESP_ERR_INVALID_STATE);
+    }
     const unsigned before = mutation_probes;
     mutation_probe_path = "/audio/commit.tmp";
     finish_task();
@@ -1009,6 +1031,7 @@ static void check_reclaiming_space(void)
         // The original space failure was known. The new failure no longer authorizes reclamation.
         check_idle(1, 2, ESP_MUXER_ERR_WRITE_DATA);
         check_storage_mode(AUDIO_STORE_RECOVERY_READ_ONLY, ESP_MUXER_ERR_WRITE_DATA, 0);
+        check_delete_preflight(2, ESP_ERR_INVALID_STATE);
         assert(audio_store_delete(2) == ESP_ERR_INVALID_STATE && !pending_task);
         return;
     }
@@ -1034,6 +1057,58 @@ static void check_reclaiming_space(void)
     check_idle(repeated ? 2 : 3, 4, ESP_OK);
 }
 
+static void seed_without_receipts(void)
+{
+    assert(audio_store_record(LONG_SECONDS, 3) == ESP_OK);
+    finish_task();
+    frames_before_stop = SHORT_FRAMES;
+    assert(audio_store_record_with_color(1, 1, recording_color) == ESP_OK);
+    finish_task();
+    check_idle(2, 2, ESP_OK);
+    check_receipt(1, false);
+    check_receipt(2, false);
+}
+
+static void check_acknowledging_during_reclaim(void)
+{
+    stage_space_blocked_capture(ESP_ERR_NO_MEM);
+    const uint32_t length = check_recording(1, 3, LONG_FRAMES);
+    check_receipt(1, false);
+    check_receipt(2, false);
+    check_delete_preflight(1, ESP_ERR_NOT_ALLOWED);
+    check_delete_preflight(3, ESP_ERR_NOT_FOUND);
+    assert(audio_store_acknowledge(3, length) == ESP_ERR_NOT_FOUND);
+    assert(audio_store_acknowledge(1, length - 1) == ESP_ERR_INVALID_SIZE);
+
+    assert(audio_store_reserve_update());
+    assert(audio_store_acknowledge(1, length) == ESP_ERR_INVALID_STATE);
+    audio_store_release_update();
+    assert(audio_store_reserve_usb_capture());
+    assert(audio_store_acknowledge(1, length) == ESP_ERR_INVALID_STATE);
+    audio_store_release_usb_capture();
+
+    host_fail_receipt_open = true;
+    assert(audio_store_acknowledge(1, length) == ESP_FAIL);
+    host_fail_receipt_open = false;
+    check_receipt(1, false);
+    check_delete_preflight(1, ESP_ERR_NOT_ALLOWED);
+    assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE && !pending_task);
+    struct stat info;
+    assert(stat("/audio/sync.tmp", &info) != 0);
+    assert(stat("/audio/capture.tmp", &info) == 0);
+
+    mutation_probe_path = "/audio/sync.tmp";
+    const unsigned before = mutation_probes;
+    assert(audio_store_acknowledge(1, length) == ESP_OK && mutation_probes == before + 1);
+    assert(audio_store_acknowledge(1, length) == ESP_OK && mutation_probes == before + 1);
+    mutation_probe_path = NULL;
+    check_receipt(1, true);
+    check_delete_preflight(1, ESP_OK);
+    check_storage_mode(AUDIO_STORE_RECLAIM_ONLY, ESP_ERR_NO_MEM, 3);
+    check_idle(2, 2, ESP_ERR_NO_MEM);
+    assert(!pending_task);
+}
+
 static void check_catalog_scan_retried(void)
 {
     assert(host_actions[HOST_CATALOG_READ_ERRORS] == 1 && mount_calls == 1 && format_calls == 0);
@@ -1048,6 +1123,13 @@ static void check_catalog_unavailable(void)
     const audio_store_status_t unavailable = audio_store_status();
     assert(!unavailable.ready && unavailable.count == 0 && unavailable.latest_id == 0 && unavailable.last_error == ESP_FAIL);
     assert(audio_store_record(1, 0) == ESP_ERR_INVALID_STATE && !pending_task);
+    check_delete_preflight(1, ESP_ERR_INVALID_STATE);
+    assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
+    struct stat older_clip;
+    assert(stat("/audio/00000002.opus", &older_clip) == 0 && older_clip.st_size > 0);
+    bool synced;
+    assert(audio_store_sync_state(2, &synced) == ESP_ERR_INVALID_STATE);
+    assert(audio_store_acknowledge(2, (uint32_t)older_clip.st_size) == ESP_ERR_INVALID_STATE);
     audio_store_clip_t clips[2];
     size_t count;
     assert(audio_store_list(0, clips, 2, &count) == ESP_ERR_INVALID_STATE);
@@ -1134,6 +1216,7 @@ static void check_read_only(unsigned count, uint32_t latest)
     bool synced;
     assert(audio_store_sync_state(1, &synced) == ESP_OK);
     if (synced) {
+        check_delete_preflight(1, ESP_ERR_INVALID_STATE);
         assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE);
     } else {
         assert(audio_store_acknowledge(1, bytes) == ESP_ERR_INVALID_STATE);
@@ -1154,6 +1237,7 @@ static void check_id_protection(bool exhausted)
     assert(audio_store_record(1, 0) == error && !pending_task);
     check_storage_mode(mode, error, 0);
     assert(audio_store_acknowledge(1, length) == ESP_OK);
+    check_delete_preflight(1, exhausted ? ESP_OK : error);
     assert(audio_store_delete(1) == (exhausted ? ESP_OK : error));
     check_storage_mode(mode, error, 0);
 }
@@ -1388,6 +1472,10 @@ int main(int argc, char **argv)
         check_same_boot_publication_retry(RETRY_DAMAGED_STAGE);
     } else if (strcmp(argv[1], "space-stage") == 0) {
         stage_space_blocked_capture(ESP_ERR_NO_MEM);
+    } else if (strcmp(argv[1], "seed-without-receipts") == 0) {
+        seed_without_receipts();
+    } else if (strcmp(argv[1], "space-ack-stage") == 0) {
+        check_acknowledging_during_reclaim();
     } else if (strcmp(argv[1], "space-live") == 0) {
         stage_space_blocked_capture(ESP_ERR_NO_MEM);
         check_reclaiming_space();
@@ -1396,6 +1484,8 @@ int main(int argc, char **argv)
     } else if (strcmp(argv[1], "space-read-only") == 0) {
         stage_space_blocked_capture(ESP_MUXER_ERR_WRITE_DATA);
         check_receipt(1, true);
+        check_delete_preflight(1, ESP_ERR_INVALID_STATE);
+        assert(audio_store_acknowledge(2, check_recording(2, 1, SHORT_FRAMES)) == ESP_ERR_INVALID_STATE);
         assert(audio_store_delete(1) == ESP_ERR_INVALID_STATE && !pending_task);
         assert(audio_store_reserve_update());
         audio_store_release_update();

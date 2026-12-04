@@ -19,6 +19,10 @@ static unsigned guide_updates;
 static bool collect_audio_status;
 static uint8_t audio_wire[WIRE_AUDIO_STATUS_LEN], extended_audio_wire[WIRE_AUDIO_STATUS_EXTENDED_LEN];
 static unsigned audio_status_updates, extended_audio_status_updates;
+static bool collect_delete_status;
+static uint8_t delete_wire[WIRE_DELETE_LEN];
+static esp_err_t delete_check_result;
+static unsigned delete_checks;
 static bool board_running, board_recording;
 static uint32_t board_ms;
 static bool board_record_end_edge;
@@ -97,8 +101,14 @@ esp_err_t audio_store_stop(void)
 
 esp_err_t audio_store_sync_state(uint32_t id, bool *synced)
 {
-    assert(false && "No deletion should be dispatched by this fixture");
-    return ESP_FAIL;
+    abort();
+}
+
+esp_err_t audio_store_check_delete(uint32_t id)
+{
+    assert(collect_delete_status && id == 7);
+    ++delete_checks;
+    return delete_check_result;
 }
 
 int64_t esp_timer_get_time(void)
@@ -427,6 +437,11 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (collect_delete_status) {
+        assert(channel == CONNECTIVITY_BLE_AUDIO_DELETE && length == sizeof(delete_wire));
+        memcpy(delete_wire, packet, length);
+        return;
+    }
     if (collect_audio_status) {
         if (channel == CONNECTIVITY_BLE_AUDIO_STATUS) {
             assert(length == sizeof(audio_wire));
@@ -785,6 +800,32 @@ static void check_stale_stop_leaves_input_unread(void)
     assert(!dispatch(&toy, 14000, &mode) && toy.phase == TOY_EXHALE && toy.count == 0);
 }
 
+static void check_delete_request_preflight(void)
+{
+    toy_t toy;
+    toy_init(&toy, 10);
+    uint8_t mode = MODE_IDLE;
+    uint8_t packet[] = {WIRE_VERSION, CMD_DELETE_CLIP, 7, 0, 0, 0, 0, 0, 0, 0};
+    const esp_err_t outcomes[] = {ESP_ERR_INVALID_STATE, ESP_ERR_NOT_ALLOWED, ESP_OK};
+    collect_delete_status = true;
+    for (unsigned i = 0; i < sizeof(outcomes) / sizeof(outcomes[0]); ++i) {
+        const uint32_t token = i + 1;
+        delete_check_result = outcomes[i];
+        write_u32(packet + 6, token);
+        assert(queue_command(packet, sizeof(packet), current_session) == ESP_OK);
+        const bool waiting = outcomes[i] == ESP_OK;
+        assert(dispatch(&toy, 20 + i, &mode) == waiting);
+        publish_clip_delete();
+        assert(delete_wire[0] == WIRE_VERSION && delete_wire[1] == (waiting ? CLIP_DELETE_WAITING : CLIP_DELETE_FAILED));
+        assert(read_u32(delete_wire + 2) == 7 && read_u32(delete_wire + 6) == token);
+        assert(read_u32(delete_wire + 10) == (uint32_t)outcomes[i]);
+        assert(delete_checks == i + 1);
+    }
+    collect_delete_status = false;
+    clip_delete = (clip_delete_t){0};
+    clip_delete_result = ESP_OK;
+}
+
 static void check_usb_capture_guards(void)
 {
     archive_write_busy = true;
@@ -1078,6 +1119,7 @@ int main(void)
     check_nose_press_after_click_boundary(true, true);
     check_nose_press_after_click_boundary(false, false);
     check_nose_press_after_click_boundary(false, true);
+    check_delete_request_preflight();
     check_usb_capture_guards();
     check_archive_startup();
     check_microphone_startup();

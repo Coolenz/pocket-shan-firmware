@@ -65,5 +65,7 @@ esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t c
 // Confirms receipt of the complete file. The clip and its recording metadata stay on the board.
 esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes);
 esp_err_t audio_store_sync_state(uint32_t id, bool *synced);
+// Check the current deletion policy and matching receipt without modifying storage.
+esp_err_t audio_store_check_delete(uint32_t id);
 // Delete an individually acknowledged clip while the recorder is idle.
 esp_err_t audio_store_delete(uint32_t id);

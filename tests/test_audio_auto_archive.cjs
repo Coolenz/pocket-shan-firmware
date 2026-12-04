@@ -146,6 +146,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const colors = new Map();
   const receipts = new Set();
   const receiptCommands = [];
+  const receiptReads = [];
   const writes = [];
   const commands = [];
   const archiveReads = [];
@@ -375,7 +376,10 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
         }
         return data;
       }
-      if (code === 5) return view(Uint8Array.of(Number(receipts.has(id))));
+      if (code === 5) {
+        receiptReads.push(id);
+        return view(Uint8Array.of(Number(receipts.has(id))));
+      }
       assert.equal(code, 4);
       assert.equal(request.getUint32(5, true), files.get(id).length);
       writes.push(['ACK', id]);
@@ -427,7 +431,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
 
   return {
     archive, archiveReads, archiveAttempts, colors, commands, connect, disconnect, digestQueries, directoryReads, el, enqueueGatt, files,
-    metadataReads, receipts, receiptCommands,
+    metadataReads, receipts, receiptCommands, receiptReads,
     markRemoved: (...key) => removalMarkers.add(removalKey(...key)),
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
     withRemovalLock: context.audioArchive.withRemovalLock,
@@ -1124,6 +1128,54 @@ test('sequence protection and exhausted IDs still permit verified delivery recei
       assert.equal(panel.el('audio-delete').disabled, mode === 4);
     });
   }
+});
+
+test('reclaim-only mode acknowledges older recordings but defers receipts at or above its cutoff', async () => {
+  let access = { mode: 2, reclaimBefore: 8 };
+  const panel = makePanel({ storageAccess: () => access });
+  for (const id of [7, 8, 9]) panel.files.set(id, recording(id));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const download = panel.el('audio-download');
+  await until(() => panel.archive.length === 3 && !download.disabled, 'the reclaim-mode recordings did not archive');
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.equal(panel.el('audio-record').disabled, true);
+  const windows = panel.windows.slice();
+
+  const clips = panel.el('audio-clips');
+  clips.value = '8';
+  clips.emit('change');
+  assert.equal(download.textContent, '检查录音区写入状态');
+  await download.emit('click');
+  assert.deepEqual(panel.receiptCommands, [7], 'manual receipt check still honors the exclusive cutoff');
+
+  access = { mode: 0 };
+  panel.notify();
+  await until(() => panel.receipts.size === 3 && !download.disabled, 'the newer receipts did not resume');
+  assert.deepEqual(panel.receiptCommands, [7, 9, 8]);
+  assert.deepEqual(panel.windows, windows);
+});
+
+test('a rejected reclaim-mode receipt remains retryable and does not immediately resend', async () => {
+  let access = { mode: 2, reclaimBefore: 8 };
+  let fail = true;
+  const panel = makePanel({ storageAccess: () => access, failReceipt: () => fail });
+  panel.files.set(7, recording(0x2d));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const download = panel.el('audio-download');
+  await until(() => panel.receiptCommands.length === 1 && !download.disabled, 'the first receipt did not settle');
+  panel.notify();
+  await panel.enqueueGatt(async () => {});
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.equal(download.textContent, '重试设备确认');
+  await download.emit('click');
+  assert.deepEqual(panel.receiptCommands, [7, 7], 'the user may explicitly retry while reclaiming');
+
+  fail = false;
+  access = { mode: 0 };
+  panel.notify();
+  await until(() => panel.receipts.has(7) && !download.disabled, 'the receipt did not resume once normal writes returned');
+  assert.deepEqual(panel.receiptCommands, [7, 7, 7]);
+  assert.equal(panel.archiveAttempts.length, 1);
 });
 
 test('a storage mode change stops a queued recording request and a receipt waiting to write', async () => {
@@ -2655,6 +2707,131 @@ test('an older link receipt and cached copy never authorize deletion on reconnec
   assert.deepEqual(panel.windows.slice(3), [[7, 0], [7, 4096], [7, 8192]]);
   assert.equal(panel.el('audio-delete').disabled, false);
   assert.equal(panel.archive.length, 1);
+});
+
+async function archiveClipBeforeReconnect(panel) {
+  panel.files.set(7, recording(0x4e));
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const download = panel.el('audio-download');
+  await until(() => !download.disabled, 'the board clip became available');
+  await download.emit('click');
+  assert.equal(panel.receipts.has(7), true);
+  panel.disconnect();
+}
+
+test('verifying a saved backup on reconnect authorizes only the existing physical cleanup flow', async () => {
+  let mode = 0;
+  const timers = controlledTimers();
+  const panel = makePanel({ autoReceive: false, timers,
+    storageAccess: () => mode ? { mode, reclaimBefore: 8 } : { mode }, readDeletion: async () => deletionReport(0) });
+  await archiveClipBeforeReconnect(panel);
+  mode = 2;
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const verify = panel.el('audio-verify-backup');
+  const remove = panel.el('audio-delete');
+  await until(() => verify.disabled === false, 'the previous device receipt did not show the backup action');
+  assert.equal(remove.disabled, true);
+  const windows = panel.windows.slice();
+  const reads = panel.reads.slice();
+  const fingerprints = panel.digestQueries.length;
+  const receipts = panel.receiptReads.length;
+
+  await verify.emit('click');
+  assert.equal(remove.disabled, false);
+  assert.equal(verify.hidden, true);
+  assert.match(panel.el('audio-transfer-status').textContent, /已核对本机备份/);
+  assert.deepEqual(panel.digestQueries.slice(fingerprints), [7]);
+  assert.deepEqual(panel.receiptReads.slice(receipts), [7]);
+  assert.deepEqual(panel.receiptCommands, [7], 'backup verification cannot create a receipt');
+  assert.deepEqual(panel.commands, [], 'backup verification cannot request deletion');
+  assert.deepEqual(panel.windows, windows);
+  assert.deepEqual(panel.reads, reads);
+  assert.equal(panel.archiveAttempts.length, 1);
+
+  await remove.emit('click');
+  await until(() => panel.commands.length === 1, 'explicit cleanup did not reach the device');
+  assert.deepEqual(panel.digestQueries.slice(fingerprints), [7, 7], 'deletion rechecks the fingerprint under its removal lock');
+  const command = Buffer.from(panel.commands[0]);
+  assert.deepEqual([...command.subarray(0, 2)], [1, 14]);
+  assert.equal(command.readUInt32LE(2), 7);
+  const token = command.readUInt32LE(6);
+  panel.notifyDeletion(deletionReport(1, 7, token));
+  assert.equal(panel.el('audio-delete-cancel').hidden, false);
+  panel.notifyDeletion(deletionReport(3, 7, token));
+  assert.equal(panel.el('audio-delete-cancel').hidden, true);
+});
+
+test('backup verification rejects unsupported or different fingerprints, altered bytes, and lost board receipts', async (t) => {
+  for (const failure of ['missing digest', 'different recording', 'corrupt local blob', 'missing receipt']) {
+    await t.test(failure, async () => {
+      const panel = makePanel({ autoReceive: false });
+      await archiveClipBeforeReconnect(panel);
+      const wrongAudio = recording(0x4f);
+      if (failure === 'different recording') panel.files.set(7, wrongAudio);
+      if (failure === 'corrupt local blob') panel.archive[0].blob = new Blob([wrongAudio]);
+      await panel.connect({ clipDigest: failure === 'missing digest' ? undefined : clipDigestResponse });
+      const verify = panel.el('audio-verify-backup');
+      const remove = panel.el('audio-delete');
+      await until(() => !verify.disabled, 'the backup action was not available');
+      if (failure === 'missing receipt') panel.receipts.delete(7);
+      const windows = panel.windows.slice();
+      await verify.emit('click');
+      assert.equal(remove.disabled, true);
+      assert.deepEqual(panel.commands, []);
+      assert.deepEqual(panel.receiptCommands, [7]);
+      assert.deepEqual(panel.windows, windows, 'the explicit check never starts a download');
+      assert.match(panel.el('audio-transfer-status').textContent, /重新下载后再清理/);
+
+      const download = panel.el('audio-download');
+      assert.equal(download.textContent, '蓝牙下载');
+      assert.equal(download.disabled, false);
+      await download.emit('click');
+      assert.deepEqual(panel.windows.slice(windows.length), [[7, 0], [7, 4096], [7, 8192]]);
+      assert.equal(remove.disabled, false);
+    });
+  }
+});
+
+test('cleanup rechecks actual local bytes after a successful backup verification', async () => {
+  const panel = makePanel({ autoReceive: false, timers: controlledTimers() });
+  await archiveClipBeforeReconnect(panel);
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const verify = panel.el('audio-verify-backup');
+  const remove = panel.el('audio-delete');
+  await until(() => !verify.disabled, 'waiting for a delivered clip');
+  await verify.emit('click');
+  assert.equal(remove.disabled, false);
+  panel.archive[0].blob = new Blob([recording(0x51)]);
+  await remove.emit('click');
+  await until(() => !verify.disabled && remove.disabled, 'the earlier proof survived a change to the local backup');
+  assert.deepEqual(panel.commands, []);
+  assert.match(panel.el('audio-delete-status').textContent, /备份或板端录音已变化/);
+});
+
+test('an in-flight backup check cannot authorize cleanup on a different BLE connection', async () => {
+  const finishRead = deferred();
+  let holdRead = false;
+  let reading = false;
+  const panel = makePanel({ autoReceive: false, beforeArchiveRead: async (deviceId, _id, digest) => {
+    if (holdRead && deviceId === 'S3' && digest) {
+      reading = true;
+      await finishRead.promise;
+    }
+  } });
+  await archiveClipBeforeReconnect(panel);
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const verify = panel.el('audio-verify-backup');
+  await until(() => !verify.disabled, 'the old board has a verifiable backup');
+  holdRead = true;
+  const verifying = verify.emit('click');
+  await until(() => reading, 'backup verification did not begin');
+  panel.disconnect();
+  await panel.connect({ deviceId: 'Different-S3', clipDigest: clipDigestResponse });
+  await until(() => !verify.disabled, 'the new board exposed its entry');
+  finishRead.resolve();
+  await verifying;
+  assert.equal(panel.el('audio-delete').disabled, true);
+  assert.deepEqual(panel.commands, []);
 });
 
 function deletionReport(state, id = 0, token = 0) {

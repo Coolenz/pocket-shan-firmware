@@ -348,13 +348,8 @@ static bool request_clip_delete(const toy_t *toy, uint32_t id, uint32_t token, u
     if (toy->phase != TOY_IDLE || toy->recording) {
         return false;
     }
-    bool synced;
-    clip_delete_result = audio_store_sync_state(id, &synced);
+    clip_delete_result = audio_store_check_delete(id);
     if (clip_delete_result == ESP_OK) {
-        if (!synced) {
-            clip_delete_result = ESP_ERR_NOT_ALLOWED;
-            return false;
-        }
         clip_delete.state = CLIP_DELETE_WAITING;
         return true;
     }

@@ -200,6 +200,18 @@ class AudioStoreNativeTests(unittest.TestCase):
                     run(directory, "space-read-only", fault=fault)
                     self.assertTrue((directory / "audio" / "00000001.opus").is_file())
 
+            directory = seeded_store("space-no-prior-receipts", "seed-without-receipts")
+            audio = directory / "audio"
+            self.assertFalse(tuple(audio.glob("*.sync")))
+            run(directory, "space-ack-stage", fault="space-marker")
+            captured = (audio / "capture.tmp").read_bytes()
+            retained = {path: path.read_bytes() for path in audio.glob("00000002.*")}
+            self.assertTrue((audio / "00000001.sync").is_file())
+            run(directory, "space-resume", fault="space-marker")
+            self.assertFalse((audio / "00000001.opus").exists())
+            self.assertEqual((audio / "00000003.opus").read_bytes(), captured)
+            self.assertEqual({path: path.read_bytes() for path in retained}, retained)
+
             directory = seeded_store("space-then-io", "record")
             run(directory, "space-stage", fault="space-retry-io")
             check_preserved(directory, "space-resume", fault="space-retry-io")

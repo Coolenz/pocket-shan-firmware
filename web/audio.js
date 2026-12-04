@@ -18,6 +18,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const retryDirectoryButton = el('audio-directory-retry');
   const directoryStatus = el('audio-directory-status');
   const download = el('audio-download');
+  const verifyBackup = el('audio-verify-backup');
   const autoReceive = el('audio-auto-receive');
   const deleteClip = el('audio-delete');
   const cancelDeletion = el('audio-delete-cancel');
@@ -185,9 +186,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return current.ready && !current.usbCapture && (!current.extendedStatus || current.storageMode === storageModes.writable);
   }
 
-  function canWriteReceipt(current) {
+  function canWriteReceipt(current, file) {
     return current.ready && !current.usbCapture && (!current.extendedStatus ||
-      [storageModes.writable, storageModes.sequenceProtected, storageModes.idExhausted].includes(current.storageMode));
+      [storageModes.writable, storageModes.sequenceProtected, storageModes.idExhausted].includes(current.storageMode) ||
+      (current.storageMode === storageModes.reclaimOnly && file?.id < current.reclaimBefore));
   }
 
   function canDeleteArchived(current, file) {
@@ -218,7 +220,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const file = selectedFile(connection);
     const paused = pausedTransfer(connection, file);
     const receiptAction = connection?.usbCapture ? '检查 USB 录音状态' :
-      connection && !canWriteReceipt(connection) ? '检查录音区写入状态' : '重试设备确认';
+      connection && !canWriteReceipt(connection, file) ? '检查录音区写入状态' : '重试设备确认';
     download.disabled = clips.disabled || !file?.bytes;
     download.textContent = canRetryArchive(connection, file) || paused?.blob ? '重试保存到本机' :
       pendingReceipt(connection, file) ? receiptAction :
@@ -226,6 +228,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     deleteClip.hidden = !connection?.supportsDeletion || !connection.deletionStatus;
     deleteClip.disabled = deleteClip.hidden || clips.disabled || Boolean(deletion) || guiding || !file?.acknowledged ||
       !currentCopy(connection, file) || !canDeleteArchived(connection, file);
+    verifyBackup.hidden = deleteClip.hidden || !file?.acknowledged || Boolean(currentCopy(connection, file));
+    verifyBackup.disabled = verifyBackup.hidden || clips.disabled || Boolean(deletion) || guiding || !canDeleteArchived(connection, file);
     cancelDeletion.hidden = !pending?.waiting;
     cancelDeletion.disabled = cancelDeletion.hidden || pending.canceling;
   }
@@ -504,7 +508,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const receipt = file.acknowledged ? '设备已收到下载确认' :
       pendingReceipt(connection, file) ? '本机已保存，待设备确认' : '';
     const removal = connection?.supportsDeletion && canDeleteArchived(connection, file)
-      ? (file.acknowledged && !currentCopy(connection, file) ? '清理前请在本次连接中重新下载核对' :
+      ? (file.acknowledged && !currentCopy(connection, file) ? '清理前请核对本机备份，或在本次连接重新下载' :
         '完整录音存入本机录音库并确认后可以清理板上录音') : '';
     clipInfo.textContent = [file.details, receipt, removal].filter(Boolean).join(' · ');
     clipInfo.hidden = !clipInfo.textContent;
@@ -516,7 +520,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   }
 
   function waitForReceiptWrites(current, file, receipt) {
-    if (canWriteReceipt(current)) return false;
+    if (canWriteReceipt(current, file)) return false;
     receipt.waitingForWrites = true;
     rememberDeferredReceipt(current, file, receipt.digest);
     receiptStatus(current, file, current.usbCapture ? '已存入本机录音库。USB 原声录音结束后将自动确认。' :
@@ -541,6 +545,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const receipt = pendingReceipt(current, file);
     if (!receipt || !isConnection(current) || waitForReceiptWrites(current, file, receipt)) return;
     receipt.waitingForWrites = false;
+    receipt.waitForWritableMode = false;
     const deviceId = current.session.device.id;
     let reply;
     try {
@@ -576,6 +581,12 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       confirmReceipt(current, file, receipt);
     } catch (error) {
       if (isConnection(current) && pendingReceipt(current, file) === receipt && !waitForReceiptWrites(current, file, receipt)) {
+        if (reply && current.storageMode === storageModes.reclaimOnly) {
+          // Recovery might still lack room for a receipt, or the board may have older reclaim firmware.
+          receipt.waitingForWrites = true;
+          receipt.waitForWritableMode = true;
+          rememberDeferredReceipt(current, file, receipt.digest);
+        }
         if (error?.name === 'RecordingRemovalBusyError') {
           receiptStatus(current, file, '这段录音正在另一个操作中处理。稍后可重试设备确认。');
         } else {
@@ -606,6 +617,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function digestHex(bytes) {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function digestBlob(blob) {
+    return digestHex(new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())));
   }
 
   async function readClipDigest(current, file) {
@@ -1088,6 +1103,70 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     void refreshMetadata(connection);
   });
 
+  verifyBackup.addEventListener('click', async () => {
+    const current = connection;
+    const file = selectedFile(current);
+    if (verifyBackup.disabled || !file?.acknowledged) return;
+    const deviceId = current.session.device.id;
+    const canVerify = () => isConnection(current) && current.session.device.id === deviceId && hasCurrentDirectory(current) &&
+      selectedFile(current) === file && current.supportsDeletion && current.deletionStatus && file.acknowledged &&
+      !current.startRequest && !current.recording && !current.stopping && !guiding && !deletion && canDeleteArchived(current, file);
+    let resultShown = false;
+    const showResult = (message) => {
+      if (isConnection(current) && selectedFile(current) === file) {
+        resultShown = true;
+        transferStatus(message);
+      }
+    };
+    current.working = true;
+    transferStatus('正在核对本机备份…');
+    controls();
+    try {
+      const digest = await readClipDigest(current, file);
+      if (!canVerify()) return;
+      if (!digest) {
+        showResult('暂未读到板端录音摘要，请重新下载后再清理。');
+        return;
+      }
+      await audioArchive.withRemovalLock(deviceId, file.id, digest, async () => {
+        if (!canVerify()) return;
+        const saved = await audioArchive.get(deviceId, file.id, digest);
+        if (!canVerify()) return;
+        if (saved?.bytes !== file.bytes || saved.blob?.size !== file.bytes) {
+          showResult('找不到与板端摘要对应的本机备份，请重新下载后再清理。');
+          return;
+        }
+        const actual = await digestBlob(saved.blob);
+        if (!canVerify()) return;
+        if (actual !== digest) {
+          showResult('本机备份内容与板端摘要不符，请重新下载后再清理。');
+          return;
+        }
+        const acknowledged = await readReceipt(current, file);
+        if (!canVerify()) return;
+        file.acknowledged = acknowledged;
+        if (acknowledged) {
+          current.transferred.add(file.id);
+          current.copies.set(file.id, { bytes: file.bytes, digest, verifiedBackup: true });
+          showResult('已核对本机备份，可以清理板上录音。');
+        } else {
+          showResult('设备未确认这段录音已备份，请重新下载后再清理。');
+        }
+        renderClipInfo(file);
+      });
+    } catch (error) {
+      showResult(error?.name === 'RecordingRemovalBusyError' ? '这段本机录音正在清理，请稍后再核对。' :
+        '无法核对本机备份，可以重试核对或重新下载。');
+    } finally {
+      if (isConnection(current)) {
+        if (!resultShown) showResult('录音或设备状态已更改，请重新核对本机备份。');
+        current.working = false;
+        controls();
+        maybeTransfer(current);
+      }
+    }
+  });
+
   async function submitDeletion(current, file, copy, request) {
     const canSubmit = () => deletion === request && isConnection(current) && hasCurrentDirectory(current) &&
       selectedFile(current) === file && currentCopy(current, file) === copy && file.acknowledged &&
@@ -1108,6 +1187,24 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       renderClipInfo(file);
       finishDeletion(request, '无法确认本机录音，请重新下载后再清理。');
       return;
+    }
+    if (copy.verifiedBackup) {
+      const actual = await digestBlob(saved.blob).catch(() => undefined);
+      if (!canSubmit()) {
+        finishDeletion(request, selectionChanged);
+        return;
+      }
+      const digest = actual === copy.digest && await readClipDigest(current, file);
+      if (!canSubmit()) {
+        finishDeletion(request, selectionChanged);
+        return;
+      }
+      if (digest !== copy.digest) {
+        current.copies.delete(file.id);
+        renderClipInfo(file);
+        finishDeletion(request, '备份或板端录音已变化，请重新核对后再清理。');
+        return;
+      }
     }
     const command = packet(14, 0, 0, 0, 0, 0, 0, 0, 0);
     const fields = new DataView(command.buffer);
@@ -1365,7 +1462,11 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function maybeTransfer(current) {
     if (!canTransfer(current)) return;
-    const deferred = canWriteReceipt(current) && current.files.find((file) => pendingReceipt(current, file)?.waitingForWrites);
+    const deferred = current.files.find((file) => {
+      const receipt = pendingReceipt(current, file);
+      return receipt?.waitingForWrites && canWriteReceipt(current, file) &&
+        (!receipt.waitForWritableMode || current.storageMode !== storageModes.reclaimOnly);
+    });
     if (deferred) {
       void retryDeferredReceipt(current, deferred);
       return;
@@ -1406,7 +1507,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   async function matchesArchivedEdges(current, file, blob) {
     const tail = Math.max(0, file.bytes - 32);
-    // A cache hit skips background work. Deletion still requires a complete transfer on this link.
+    // Matching sampled bytes may skip automatic reception without authorizing deletion.
     for (const offset of tail ? [0, tail] : [0]) {
       const bytes = await readBlock(current, file, offset);
       const expected = new Uint8Array(await blob.slice(offset, offset + bytes.length).arrayBuffer());
@@ -1542,7 +1643,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         return;
       }
       active.archived = true;
-      if (current.supportsDeliveryAck && !file.acknowledged && !canWriteReceipt(current)) {
+      if (current.supportsDeliveryAck && !file.acknowledged && !canWriteReceipt(current, file)) {
         rememberDeferredReceipt(current, file, digest);
       }
       const clip = recordingMemo.createClip(saved ?? entry);
@@ -1636,7 +1737,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
       if (pendingReceipt(current, file)) {
         controls();
-        if (!canWriteReceipt(current)) {
+        if (!canWriteReceipt(current, file)) {
           try {
             await enqueueGatt(() => {
               check(current);
