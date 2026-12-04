@@ -19,10 +19,12 @@ static uint32_t board_capture_sequence;
 static uint32_t board_next_guide_at;
 static uint8_t board_flags, board_mode, board_mood;
 typedef enum {
-    BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN,
+    BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
+    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN,
 } board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
+static unsigned board_readings_at_deadline;
 static unsigned archive_starts, archive_submissions, archive_flushes, archive_warning_count;
 static esp_err_t archive_init_result, archive_submit_result, archive_flush_result;
 static uint32_t expected_flush_budget;
@@ -102,10 +104,16 @@ esp_err_t breath_archive_init(const uint8_t nonce[BREATH_ARCHIVE_NONCE_LEN])
     ++archive_starts;
     return archive_init_result;
 }
+
+static int16_t expected_peak(void)
+{
+    return board_scenario == BOARD_BLE_STOP_AND_NOSE ? 35 : BSP_PRESSURE_UNAVAILABLE;
+}
+
 esp_err_t breath_archive_submit(uint32_t sequence, uint64_t completed_at_ms, uint8_t flags, int16_t peak_pa)
 {
     assert(board_running && board_ms == 14000 && sequence == 1 && completed_at_ms == 14000);
-    assert(flags == breath_observation_flags(true, TOY_GUIDE_426) && peak_pa == BSP_PRESSURE_UNAVAILABLE);
+    assert(flags == breath_observation_flags(true, TOY_GUIDE_426) && peak_pa == expected_peak());
     ++archive_submissions;
     return archive_submit_result;
 }
@@ -201,11 +209,14 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
     } else if (board_scenario == BOARD_SHUTDOWN) {
         assert(board_ms <= 14000 && "The last cycle must park before its next delay");
     } else {
-        if ((board_scenario != BOARD_NOSE_STOP && board_ms == 14000) || board_ms == 14020) {
+        if ((board_scenario != BOARD_NOSE_STOP && board_ms == 14000) ||
+            (board_scenario != BOARD_BLE_STOP_DISCONNECT && board_ms == 14020)) {
             const uint8_t stop[] = {WIRE_VERSION, CMD_STOP};
             assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
         }
-        if (board_ms == (board_scenario == BOARD_MIXED_STOP ? 14620u : 14400u)) longjmp(board_done, 1);
+        const uint32_t finish_at = board_scenario == BOARD_MIXED_STOP ? 14620 :
+                                   board_scenario == BOARD_BLE_STOP_AND_NOSE ? 14420 : 14400;
+        if (board_ms == finish_at) longjmp(board_done, 1);
     }
 }
 
@@ -226,11 +237,20 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
     if (board_scenario == BOARD_SHORT_RECORD) {
         return (bsp_inputs_t){ .nose_pressed = now == 20 || now == 60 || now == 100 || now == 140 };
     }
+    if (now == 14000 && board_scenario != BOARD_SHUTDOWN) {
+        assert(++board_readings_at_deadline == 1);
+        if (board_scenario == BOARD_BLE_STOP_DISCONNECT) current_session = 0;
+    }
+    if (board_scenario == BOARD_BLE_STOP_AND_NOSE) {
+        return (bsp_inputs_t){ .nose_pressed = now == 14000, .airflow_unavailable = true,
+                               .pressure_pa = now < 13500 ? 5 : now < 14000 ? 35 : 40,
+                               .pressure_sample_ms = now, .pressure_available = true, .battery = 82 };
+    }
     const bool nose_stop = board_scenario == BOARD_NOSE_STOP && now == 13600;
     const bool mixed_press = board_scenario == BOARD_MIXED_STOP &&
                              (now == 13780 || now == 14160 || now == 14180 || now == 14200);
     return (bsp_inputs_t){ .nose_pressed = nose_stop || mixed_press,
-                           .airflow_active = now >= 9000 && now <= 9600, .battery = 82 };
+                            .airflow_active = now >= 13500 && now <= 14000, .battery = 82 };
 }
 void bsp_write_outputs(const bsp_outputs_t *outputs)
 {
@@ -331,8 +351,9 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
     if (channel == CONNECTIVITY_BLE_BREATH) {
         assert(board_scenario != BOARD_FEED && board_ms == 14000 && length == WIRE_BREATH_LEN);
         assert(packet[0] == WIRE_VERSION && packet[1] == 1 && packet[2] == 1);
-        assert((int16_t)read_u16(packet + 3) == BSP_PRESSURE_UNAVAILABLE && packet[5] == 82);
-        assert(packet[6] == (board_scenario == BOARD_SHUTDOWN ? TOY_INHALE : TOY_IDLE) && read_u16(packet + 7) == 1);
+        assert((int16_t)read_u16(packet + 3) == expected_peak() && packet[5] == 82);
+        const bool continues_guide = board_scenario == BOARD_SHUTDOWN || board_scenario == BOARD_BLE_STOP_DISCONNECT;
+        assert(packet[6] == (continues_guide ? TOY_INHALE : TOY_IDLE) && read_u16(packet + 7) == 1);
         ++board_breath_reports;
     }
     if (channel == CONNECTIVITY_BLE_BREATH_OBSERVATION) {
@@ -348,7 +369,8 @@ static bool dispatch(toy_t *toy, uint32_t now, uint8_t *last_mode)
     assert(queued);
     queued = false;
     stop_breath_t stopped = {0};
-    return handle_command(toy, &pending, now, last_mode, &stopped);
+    input_poll_t poll = {0};
+    return handle_command(toy, &pending, now, last_mode, &poll, &stopped);
 }
 
 static void expect_feed(feed_status_t status, uint32_t token)
@@ -427,7 +449,7 @@ static void check_feed_transactions(void)
     expect_feed(FEED_ENDED, 50);
     assert(enqueue_feed(CMD_FEED_START, 60, 0) == ESP_OK && !dispatch(&toy, 10240, &last_mode));
     expect_feed(FEED_REJECTED_BUSY, 60);
-    toy_stop(&toy, 10260, NULL);
+    toy_stop(&toy, NULL, 10260, NULL);
     assert(enqueue_feed(CMD_FEED_START, 70, 0) == ESP_OK && dispatch(&toy, 10280, &last_mode));
     assert(enqueue_feed(CMD_FEED_APPLY, 70, TOY_CALM) == ESP_OK);
     current_session = 0;
@@ -456,6 +478,7 @@ static void check_guide_stop_reports_breath(board_scenario_t scenario)
     ++current_session;
     board_ms = 0;
     board_breath_reports = board_observations = 0;
+    board_readings_at_deadline = 0;
     archive_submissions = 0;
     board_recording = false;
     board_running = true;
@@ -464,9 +487,10 @@ static void check_guide_stop_reports_breath(board_scenario_t scenario)
     const uint8_t start[] = {WIRE_VERSION, CMD_START};
     assert(queue_command(start, sizeof(start), current_session) == ESP_OK);
     if (setjmp(board_done) == 0) run_toy(&ready_storage);
-    const bool mixed = scenario == BOARD_MIXED_STOP;
-    assert(board_ms == (mixed ? 14620u : 14400u) && !queued && !board_recording);
-    assert(board_mode == (mixed ? MODE_GUIDE : MODE_IDLE));
+    const bool restarts = scenario == BOARD_MIXED_STOP || scenario == BOARD_BLE_STOP_AND_NOSE;
+    const uint32_t finish_at = scenario == BOARD_MIXED_STOP ? 14620 : restarts ? 14420 : 14400;
+    assert(board_ms == finish_at && !queued && !board_recording && board_readings_at_deadline == 1);
+    assert(board_mode == ((restarts || scenario == BOARD_BLE_STOP_DISCONNECT) ? MODE_GUIDE : MODE_IDLE));
     assert(board_breath_reports == 1 && board_observations == 1 && archive_submissions == 1);
     const uint8_t request[] = {WIRE_VERSION, 0, 0, 0, 0};
     uint8_t history[25];
@@ -474,7 +498,21 @@ static void check_guide_stop_reports_breath(board_scenario_t scenario)
     assert(breath_history_read(board_ms, request, sizeof(request), history, sizeof(history), &written) == ESP_OK);
     assert(written == sizeof(history) && history[1] == 1 && read_u32(history + 14) == 1);
     assert(history[18] == breath_observation_flags(true, TOY_GUIDE_426) && read_u32(history + 21) == board_ms - 14000);
+    assert((int16_t)read_u16(history + 19) == expected_peak());
     board_running = false;
+}
+
+static void check_stale_stop_leaves_input_unread(void)
+{
+    toy_t toy;
+    toy_init(&toy, 0);
+    toy.phase = TOY_EXHALE;
+    toy.phase_at = 8000;
+    const uint8_t stop[] = {WIRE_VERSION, CMD_STOP};
+    assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+    ++current_session;
+    uint8_t mode = MODE_GUIDE;
+    assert(!dispatch(&toy, 14000, &mode) && toy.phase == TOY_EXHALE && toy.count == 0);
 }
 
 static void check_archive_startup(void)
@@ -624,12 +662,15 @@ int main(void)
     assert(!dispatch(&toy, 290, &last_mode) && !toy.feed_waiting);
     check_feed_transactions();
     check_nose_recording_precedes_queued_feed();
+    check_stale_stop_leaves_input_unread();
     check_guide_stop_reports_breath(BOARD_BLE_STOP);
     archive_submit_result = ESP_ERR_NO_MEM;
     check_guide_stop_reports_breath(BOARD_NOSE_STOP);
     assert(archive_warning_count == 1);
     archive_submit_result = ESP_OK;
     check_guide_stop_reports_breath(BOARD_MIXED_STOP);
+    check_guide_stop_reports_breath(BOARD_BLE_STOP_AND_NOSE);
+    check_guide_stop_reports_breath(BOARD_BLE_STOP_DISCONNECT);
     check_nose_press_at_recording_end(true);
     check_nose_press_at_recording_end(false);
     check_capture_between_polls(true);
@@ -638,7 +679,9 @@ int main(void)
     check_restart_finishes_current_breath();
     puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
     puts("Feed control passed: tagged results, busy and expired waits, and nose recording priority");
-    puts("Guide stop passed: BLE and nose retain the completed exhale once, with stop haptics and history replay");
+    puts("Guide stop passed: BLE and nose retain the deadline sample once, with stop haptics and history replay");
+    puts("Pressure stop passed: one snapshot also delivers the independent nose press");
+    puts("Guide disconnect passed: stale stops never sample early, an interrupted stop leaves guiding active");
     puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
     puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");

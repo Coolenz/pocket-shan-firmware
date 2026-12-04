@@ -181,32 +181,6 @@ static void complete_exhale(toy_t *toy, toy_breath_t *breath)
     }
 }
 
-bool toy_stop(toy_t *toy, uint32_t now, toy_breath_t *breath)
-{
-    if (toy->phase == TOY_IDLE) {
-        return false;
-    }
-    const bool completed = toy->phase == TOY_EXHALE && now - toy->phase_at >= phase_duration(toy);
-    if (completed) {
-        complete_exhale(toy, breath);
-    }
-    const bool interrupting_pulse = motor_on(toy);
-    clear_haptics(toy);
-    toy->reminder = false;
-    toy->pressure_valid = false;
-    toy->peak_valid = false;
-    enter(toy, TOY_IDLE, now, now);
-    if (interrupting_pulse) {
-        // The odd queue position gives the two stop pulses a clean leading off interval.
-        toy->haptic_head = 1;
-        toy->haptic_count = 1;
-        toy->haptic_at = now;
-        toy->haptics[1] = HAPTIC_GAP_MS;
-    }
-    haptic(toy, now, HAPTIC_SHORT_MS, true);
-    return completed;
-}
-
 void toy_emotion(toy_t *toy, toy_emotion_t emotion, uint32_t now)
 {
     if ((unsigned)emotion >= TOY_EMOTION_COUNT || emotion == toy->emotion) {
@@ -396,6 +370,54 @@ static void sample_exhale(toy_t *toy, const bsp_inputs_t *input, uint32_t now, b
     toy->flow_sample_ms = sample_ms;
 }
 
+static void sample_exhale_window(toy_t *toy, const bsp_inputs_t *input, uint32_t now, uint16_t duration,
+                                 bool new_mic_window)
+{
+    const bool phase_pressure = toy->pressure_valid && input->pressure_sample_ms - toy->phase_at <= duration;
+    const uint32_t mic_age = toy->mic_airflow_at - toy->phase_at;
+    const uint32_t haptic_end = toy->haptic_at - toy->phase_at;
+    const bool phase_mic = input->airflow_unavailable && toy->mic_airflow_calibrated &&
+        (new_mic_window || toy->flow_source == TOY_FLOW_MIC) && mic_window_fresh(input, now) &&
+        mic_age >= MIC_AIRFLOW_SETTLE_MS && mic_age <= duration && !toy->haptic_count &&
+        (haptic_end > duration || mic_age >= haptic_end);
+    if (now - toy->phase_at <= duration || phase_pressure || phase_mic) {
+        sample_exhale(toy, input, now, phase_pressure, phase_mic);
+    }
+}
+
+bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t *breath)
+{
+    if (toy->phase == TOY_IDLE) {
+        return false;
+    }
+    const uint16_t duration = phase_duration(toy);
+    const bool completed = toy->phase == TOY_EXHALE && now - toy->phase_at >= duration;
+    const bool interrupting_pulse = motor_on(toy);
+    if (completed) {
+        if (input) {
+            advance_haptics(toy, now);
+            const bool new_mic_window = observe_mic_airflow(toy, input, now);
+            update_pressure(toy, input);
+            sample_exhale_window(toy, input, now, duration, new_mic_window);
+        }
+        complete_exhale(toy, breath);
+    }
+    clear_haptics(toy);
+    toy->reminder = false;
+    toy->pressure_valid = false;
+    toy->peak_valid = false;
+    enter(toy, TOY_IDLE, now, now);
+    if (interrupting_pulse) {
+        // The odd queue position gives the two stop pulses a clean leading off interval.
+        toy->haptic_head = 1;
+        toy->haptic_count = 1;
+        toy->haptic_at = now;
+        toy->haptics[1] = HAPTIC_GAP_MS;
+    }
+    haptic(toy, now, HAPTIC_SHORT_MS, true);
+    return completed;
+}
+
 static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool new_mic_window, toy_breath_t *breath)
 {
     const uint32_t age = now - toy->phase_at;
@@ -405,16 +427,7 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
     }
     const uint32_t end = toy->phase_at + duration;
     if (toy->phase == TOY_EXHALE) {
-        const bool phase_pressure = toy->pressure_valid && input->pressure_sample_ms - toy->phase_at <= duration;
-        const uint32_t mic_age = toy->mic_airflow_at - toy->phase_at;
-        const uint32_t haptic_end = toy->haptic_at - toy->phase_at;
-        const bool phase_mic = input->airflow_unavailable && toy->mic_airflow_calibrated &&
-            (new_mic_window || toy->flow_source == TOY_FLOW_MIC) && mic_window_fresh(input, now) &&
-            mic_age >= MIC_AIRFLOW_SETTLE_MS && mic_age <= duration && !toy->haptic_count &&
-            (haptic_end > duration || mic_age >= haptic_end);
-        if (age <= duration || phase_pressure || phase_mic) {
-            sample_exhale(toy, input, now, phase_pressure, phase_mic);
-        }
+        sample_exhale_window(toy, input, now, duration, new_mic_window);
     }
     if (age < duration) {
         return false;

@@ -138,7 +138,7 @@ static void test_breathing(void)
         }
     }
     assert(reports == 10 && toy.phase == TOY_INHALE);
-    toy_stop(&toy, 122020, NULL);
+    toy_stop(&toy, NULL, 122020, NULL);
     assert(toy.phase == TOY_IDLE && !toy_outputs(&toy, 122020).motor);
     const bsp_inputs_t quiet = {0};
     assert(!toy_step(&toy, &quiet, 122100, &report));
@@ -161,6 +161,8 @@ static void test_stop_at_exhale_deadline(void)
         {13999, 9000, 9600, false, false},
         {14000, 9000, 9600, true, true},
         {14000, 13500, 13980, true, false},
+        {14000, 13500, 14000, true, true},
+        {14007, 13500, 14007, true, false},
         {14007, 9000, 9600, true, true},
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -174,17 +176,65 @@ static void test_stop_at_exhale_deadline(void)
         }
         assert(toy.phase == TOY_EXHALE && toy.count == 0);
         const uint32_t stopped_at = started_at + cases[i].stop_after;
-        assert(toy_stop(&toy, stopped_at, &report) == cases[i].complete);
+        const bsp_inputs_t terminal = {.airflow_active = cases[i].stop_after <= cases[i].flow_until};
+        assert(toy_stop(&toy, &terminal, stopped_at, &report) == cases[i].complete);
         assert(toy.phase == TOY_IDLE && toy.count == (unsigned)cases[i].complete);
         assert(report.count == (cases[i].complete ? 1u : 99u));
         if (cases[i].complete) {
             assert(report.completed_at == started_at + 14000 && report.preset == TOY_GUIDE_426);
             assert(report.valid == cases[i].valid && !report.peak_valid);
         }
-        assert(!toy_stop(&toy, stopped_at, &report));
+        assert(!toy_stop(&toy, &terminal, stopped_at, &report));
         const bsp_inputs_t late_flow = {.airflow_active = true};
         assert(!toy_step(&toy, &late_flow, stopped_at + 20, &report));
         assert(toy.count == (unsigned)cases[i].complete && report.count == (cases[i].complete ? 1u : 99u));
+    }
+}
+
+static void test_timestamped_sample_when_stopping(void)
+{
+    const uint32_t started_at = UINT32_MAX - 13000;
+    const struct { bool microphone; uint32_t sample_at, poll_at; bool valid; } cases[] = {
+        {false, 14000, 14020, true},
+        {false, 14020, 14020, false},
+        {true, 14000, 14020, true},
+        {true, 14020, 14020, false},
+        {true, 14000, 14080, false},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        toy_t toy;
+        toy_init(&toy, started_at);
+        toy_start(&toy, started_at);
+        const bool mic = cases[i].microphone;
+        bsp_inputs_t input = { .airflow_unavailable = true, .pressure_available = !mic,
+                               .mic_airflow_enabled = mic, .mic_airflow_available = mic, .mic_airflow_epoch = 1 };
+        for (uint32_t elapsed = 20; elapsed < 14000; elapsed += 20) {
+            const bool blowing = elapsed >= 13500;
+            input.pressure_pa = blowing ? 35 : 5;
+            input.pressure_sample_ms = started_at + elapsed;
+            input.mic_airflow_sequence = elapsed / 20;
+            input.mic_airflow_sample_ms = started_at + elapsed;
+            input.mic_airflow_low = blowing ? 130 : 5;
+            input.mic_airflow_total = blowing ? 160 : 10;
+            assert(!toy_step(&toy, &input, started_at + elapsed, NULL));
+        }
+        assert(toy.phase == TOY_EXHALE && !toy.breath_valid);
+        input.pressure_pa = 40;
+        input.pressure_sample_ms = started_at + cases[i].sample_at;
+        input.mic_airflow_sample_ms = input.pressure_sample_ms;
+        input.mic_airflow_sequence = cases[i].sample_at / 20;
+        const uint32_t poll_at = started_at + cases[i].poll_at;
+        toy_t running = toy;
+        toy_breath_t stopped, natural;
+        assert(toy_step(&running, &input, poll_at, &natural));
+        assert(toy_stop(&toy, &input, poll_at, &stopped));
+        assert(stopped.count == 1 && stopped.completed_at == started_at + 14000);
+        assert(stopped.valid == cases[i].valid && stopped.valid == natural.valid);
+        assert(stopped.peak_valid == !mic && stopped.peak_valid == natural.peak_valid);
+        if (!mic) {
+            assert(stopped.peak == (cases[i].valid ? 35 : 30) && stopped.peak == natural.peak);
+        }
+        assert(toy.phase == TOY_IDLE && toy.haptic_count == 4);
     }
 }
 
@@ -202,7 +252,7 @@ static void test_breath_count_beyond_legacy_limit(void)
         assert(toy_step(&toy, &quiet, 12000 + cycle, &report));
         assert(report.count == count && toy.count == count);
     }
-    toy_stop(&toy, 2603000, NULL);
+    toy_stop(&toy, NULL, 2603000, NULL);
     assert(toy_start_preset(&toy, TOY_GUIDE_426, 2603020));
     assert(toy.count == 0);
 }
@@ -282,7 +332,7 @@ static void test_box_guide(void)
             assert(!toy_update_standby(&toy, now, false));
         }
     }
-    toy_stop(&toy, 30020, NULL);
+    toy_stop(&toy, NULL, 30020, NULL);
     assert(toy.phase == TOY_IDLE && toy_remaining(&toy, 30020) == 0 && !toy_outputs(&toy, 30020).motor);
     toy_set_recording(&toy, true, true, 30400);
     assert(!toy_start_preset(&toy, TOY_GUIDE_BOX, 30420));
@@ -350,7 +400,7 @@ static void test_calibrated_pressure(void)
     }
 
     assert(reports == sizeof(expected) / sizeof(expected[0]));
-    toy_stop(&toy, 50020, NULL);
+    toy_stop(&toy, NULL, 50020, NULL);
     assert(!toy.pressure_valid && !toy.peak_valid);
 }
 
@@ -913,7 +963,7 @@ static void test_emotion_profile_during_guide_and_recording(void)
     assert(toy.phase == TOY_INHALE && toy_remaining(&toy, 2300) == 3900);
     assert(toy.haptic_count == 2 && toy.haptic_at == 2200);
     assert_emotion_color(&toy, 2300, 210, 10, 20);
-    toy_stop(&toy, 2400, NULL);
+    toy_stop(&toy, NULL, 2400, NULL);
     toy_set_recording(&toy, true, true, 2500);
     assert(toy_set_emotion_profile(&toy, TOY_ANXIOUS, -1000, 1000, second, 2550));
     assert(toy.phase == TOY_IDLE && toy.recording && toy.recording_at == 2500);
@@ -950,7 +1000,7 @@ static void test_guide_haptic_priority(void)
         }
         if (nose_click(&nose, now == 14320, now) == NOSE_SINGLE_CLICK) {
             assert(now == 14720 && toy.guide_mood_haptic_pending);
-            toy_stop(&toy, now, NULL);
+            toy_stop(&toy, NULL, now, NULL);
             assert(toy.phase == TOY_IDLE && !toy.guide_mood_haptic_pending);
             nose_set_mode(&nose, NOSE_IDLE);
         }
@@ -981,7 +1031,7 @@ static void test_standby(void)
 
     toy_start(&toy, 20000);
     assert(!toy_update_standby(&toy, 30000, false));
-    toy_stop(&toy, 30020, NULL);
+    toy_stop(&toy, NULL, 30020, NULL);
     assert(!toy_update_standby(&toy, 30020, false));
     assert(!toy_step(&toy, &quiet, 30420, &report));
     assert(toy_update_standby(&toy, 40020, false));
@@ -1006,6 +1056,7 @@ int main(void)
     test_nose_external_guide_stop();
     test_breathing();
     test_stop_at_exhale_deadline();
+    test_timestamped_sample_when_stopping();
     test_breath_count_beyond_legacy_limit();
     test_long_exhale_guide();
     test_box_guide();

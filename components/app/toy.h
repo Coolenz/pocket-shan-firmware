@@ -71,8 +71,8 @@ typedef struct {
 void toy_init(toy_t *toy, uint32_t now);
 void toy_start(toy_t *toy, uint32_t now);
 bool toy_start_preset(toy_t *toy, toy_guide_preset_t preset, uint32_t now);
-// Returns true when the current exhale reached its deadline before stopping.
-bool toy_stop(toy_t *toy, uint32_t now, toy_breath_t *breath);
+// Returns true when the current exhale reached its deadline before stopping. The latest input may be null.
+bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t *breath);
 void toy_emotion(toy_t *toy, toy_emotion_t emotion, uint32_t now);
 // Returns true when a valid profile changes. Valence is -1000 to 1000 and arousal is 0 to 1000.
 bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence, uint16_t arousal, toy_rgb_t color,

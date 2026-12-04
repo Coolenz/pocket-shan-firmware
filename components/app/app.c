@@ -65,6 +65,7 @@ static const toy_emotion_t feed_emotions[] = {
 
 typedef struct { uint8_t bytes[WIRE_EMOTION_COMMAND_LEN]; uint32_t session; } command_t;
 typedef struct { bool ready; toy_breath_t breath; } stop_breath_t;
+typedef struct { bsp_inputs_t input; uint32_t at; bool ready; } input_poll_t;
 typedef enum { FEED_IDLE, FEED_WAITING, FEED_APPLIED, FEED_ENDED, FEED_REJECTED_BUSY } feed_status_t;
 enum { TOY_RUNNING, TOY_RESTART_REQUESTED, TOY_RESTART_QUIESCED };
 static QueueHandle_t commands;
@@ -367,15 +368,24 @@ static void publish_feed_status(void)
     }
 }
 
-static void stop_guide(toy_t *toy, uint32_t now, stop_breath_t *stopped)
+static void poll_inputs(input_poll_t *poll)
 {
-    if (toy_stop(toy, now, &stopped->breath)) {
+    if (!poll->ready) {
+        poll->input = bsp_read_inputs((uint32_t)uptime_ms());
+        poll->at = (uint32_t)uptime_ms();
+        poll->ready = true;
+    }
+}
+
+static void stop_guide(toy_t *toy, uint32_t now, const input_poll_t *poll, stop_breath_t *stopped)
+{
+    if (toy_stop(toy, poll->ready ? &poll->input : NULL, now, &stopped->breath)) {
         stopped->ready = true;
     }
 }
 
 static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, uint8_t *last_mode,
-                           stop_breath_t *stopped)
+                           input_poll_t *poll, stop_breath_t *stopped)
 {
     // A GATT response only acknowledges enqueueing. Apply the command if its link is still current.
     const uint32_t session = connectivity_ble_control_session();
@@ -401,7 +411,17 @@ static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, u
                                        (toy_rgb_t){{packet[8], packet[9], packet[10]}}, now);
     case CMD_START: toy_start(toy, now); break;
     case CMD_START_GUIDE: return toy_start_preset(toy, packet[2], now);
-    case CMD_STOP: stop_guide(toy, now, stopped); break;
+    case CMD_STOP:
+        if (toy->phase == TOY_EXHALE && toy_remaining(toy, now) == 0) {
+            // Settle the exhale with this tick's input. The nose still sees the same edge.
+            poll_inputs(poll);
+            if (session != connectivity_ble_control_session()) {
+                return false;
+            }
+            now = poll->at;
+        }
+        stop_guide(toy, now, poll, stopped);
+        break;
     case CMD_REMIND: toy_remind(toy); break;
     case CMD_FEED:
     case CMD_CANTEEN_EMOTION: {
@@ -696,6 +716,7 @@ static void run_toy(void *arg)
         const bool delete_was_waiting = clip_delete.state == CLIP_DELETE_WAITING;
         bool interaction = false;
         stop_breath_t stopped = {0};
+        input_poll_t poll = {0};
         command_t command;
         command_t feed_commands[QUEUE_DEPTH];
         unsigned feed_count = 0;
@@ -704,16 +725,16 @@ static void run_toy(void *arg)
                 feed_commands[feed_count++] = command;
                 continue;
             }
-            const bool handled = handle_command(&toy, &command, now, &last_mode, &stopped);
+            const bool handled = handle_command(&toy, &command, now, &last_mode, &poll, &stopped);
             interaction |= handled;
             if (handled && command.bytes[1] == CMD_STOP) {
                 nose_cancel_guide_click(&nose);
             }
             nose_set_mode(&nose, nose_mode(&toy));
         }
-        now = (uint32_t)uptime_ms();
-        const bsp_inputs_t input = bsp_read_inputs(now);
-        now = (uint32_t)uptime_ms();
+        poll_inputs(&poll);
+        const bsp_inputs_t input = poll.input;
+        now = poll.at;
         interaction |= input.nose_pressed || input.airflow_active != last_airflow;
         last_airflow = input.airflow_active;
         nose_click_t click = NOSE_NO_CLICK;
@@ -739,7 +760,7 @@ static void run_toy(void *arg)
             if (toy.recording) {
                 stop_recording();
             } else if (toy.phase != TOY_IDLE) {
-                stop_guide(&toy, now, &stopped);
+                stop_guide(&toy, now, &poll, &stopped);
             } else {
                 toy_start(&toy, now);
             }
@@ -749,7 +770,7 @@ static void run_toy(void *arg)
         nose_set_mode(&nose, nose_mode(&toy));
         // Complete a physical recording gesture before applying a queued feed result in this tick.
         for (unsigned i = 0; i < feed_count; ++i) {
-            interaction |= handle_command(&toy, &feed_commands[i], now, &last_mode, &stopped);
+            interaction |= handle_command(&toy, &feed_commands[i], now, &last_mode, &poll, &stopped);
         }
         if (stopped.ready) {
             report_breath(&stopped.breath, TOY_IDLE, input.battery, &breath_sequence);
