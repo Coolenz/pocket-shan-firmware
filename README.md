@@ -42,6 +42,8 @@ python -m http.server 8765 --bind 127.0.0.1 --directory web
 
 麦克风由独立的 I²S 任务接收 DMA 数据，USB 原声录音使用 48 kHz、24 位单声道 PCM。设备在空闲待机 10 秒后暂停麦克风时钟，开始交互、USB 原声录音或板载录音会恢复采样。USB OTA 和鼻键扫描在待机期间保持工作。
 
+真实板在确认启动前会检查麦克风 DMA 是否持续交付新帧。启动自检失败时可用 BLE 查看硬件诊断，并按 USB OTA 恢复流程处理。有意在麦克风不可用的板子上调试时，可在 `Zhihu board` 菜单关闭 `TOY_BSP_REQUIRE_MIC_ON_STARTUP`。[麦克风启动自检](docs/功能框图.md#麦克风启动自检)
+
 可使用 `sdkconfig.standby-dfs.defaults` 单独构建待机动态调频版本。构建命令、蓝牙联调和整机电流测量步骤见[功能框图](docs/功能框图.md#待机动态调频)。
 
 S3 联调页和 `tools/check_s3.py` 可查看麦克风的 DMA 丢块、录音缓冲区溢出、I²S 读取错误和本次采集故障。闪存写入期间的录音对照测试可使用[独立 I²S IRAM 构建](docs/功能框图.md#闪存写入与录音诊断)。

@@ -327,7 +327,8 @@ static void handle_command(const char *command, usb_ota_boot_status_t status)
         return;
     }
 
-    const usb_ota_update_guard_t *guard = status == USB_OTA_BOOT_READY ? update_guard : NULL;
+    // App startup may succeed before a microphone self-test selects USB recovery.
+    const usb_ota_update_guard_t *guard = update_guard;
     if (guard && !guard->reserve()) {
         send_reply("UOTA ERROR RECORDING\n");
         return;

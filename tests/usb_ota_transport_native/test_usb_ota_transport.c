@@ -433,7 +433,7 @@ static void check_chip_revision_preflight(void)
         serial.recovery = cases[i].recovery;
         drive_bytes(BEGIN_SMALL, image, sizeof(image));
         assert(serial.chip_validation_calls == 1);
-        assert(serial.reserve_calls == (serial.recovery ? 0u : 1u));
+        assert(serial.reserve_calls == 1);
         if (cases[i].accepted) {
             assert(strcmp(serial.output, "UOTA READY\nUOTA DONE\n") == 0);
             assert(serial.begin_calls == 1 && serial.write_calls == 1 && serial.boot_calls == 1 && serial.restarted);
@@ -619,10 +619,24 @@ int main(void)
 
     memset(&serial, 0, sizeof(serial));
     serial.recovery = serial.recording = true;
+    drive("UOTA INFO\n" BEGIN_SMALL);
+    assert(strcmp(serial.output, "UOTA INFO 1 ota_0 2097152 " TEST_HASH " RECOVERY_APP\n"
+                  "UOTA ERROR RECORDING\n") == 0);
+    assert(serial.reserve_calls == 1 && !serial.begin_calls && !serial.release_calls && !serial.restarted);
+
+    memset(&serial, 0, sizeof(serial));
+    serial.recovery = true;
+    drive_bytes(BEGIN_SMALL, small, sizeof(small));
+    assert(strcmp(serial.output, "UOTA READY\nUOTA DONE\n") == 0);
+    assert(serial.reserve_calls == 1 && !serial.release_calls && serial.restarted && serial.boot_calls == 1);
+
+    memset(&serial, 0, sizeof(serial));
+    serial.recovery = true;
+    usb_ota_set_update_guard(NULL);
     drive_bytes(BEGIN_SMALL, small, sizeof(small));
     assert(strcmp(serial.output, "UOTA READY\nUOTA DONE\n") == 0);
     assert(!serial.reserve_calls && !serial.release_calls && serial.restarted && serial.boot_calls == 1);
-    puts("USB OTA guard passed: refuse before flash, release after transfer errors, hold through reboot, bypass in recovery");
+    puts("USB OTA guard passed: block before flash, release on errors, protect live-app recovery, repair without an app");
     puts("USB OTA preflight passed: missing, partial and malformed first blocks preserve the backup; valid blocks stream");
     puts("USB OTA chip revision passed: application bounds and SDK maximum override checked before touching the backup");
 

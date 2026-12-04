@@ -9,6 +9,13 @@ menu "Zhihu board"
 
     if !TOY_BSP_USE_MOCK
 
+        config TOY_BSP_REQUIRE_MIC_ON_STARTUP
+            bool "Require microphone DMA progress at startup"
+            default y
+            help
+                Wait for fresh microphone samples before confirming the running
+                image. Disable for board bring-up without a working microphone.
+
         config TOY_BSP_STANDBY_DFS
             bool "Allow 80 MHz CPU clock during standby"
             depends on PM_ENABLE && !PM_DFS_INIT_AUTO

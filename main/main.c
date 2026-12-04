@@ -32,11 +32,17 @@ void app_main(void)
         if (result != ESP_OK) {
             ESP_LOGE("startup", "Application startup failed: %s", esp_err_to_name(result));
             status = USB_OTA_BOOT_APP_FAILED;
+        } else {
+            usb_ota_set_update_guard(&update_guard);
+            result = app_check_startup_microphone();
+            if (result != ESP_OK) {
+                ESP_LOGE("startup", "Microphone startup check failed: %s", esp_err_to_name(result));
+                status = USB_OTA_BOOT_APP_FAILED;
+            }
         }
     }
     if (status == USB_OTA_BOOT_READY) {
         usb_ota_set_pcm_source(&microphone);
-        usb_ota_set_update_guard(&update_guard);
     }
     result = usb_ota_start(status);
     if (result != ESP_OK) {

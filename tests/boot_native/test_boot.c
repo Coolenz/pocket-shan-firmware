@@ -14,11 +14,12 @@ void app_main(void);
 static struct {
     esp_err_t bsp_result;
     esp_err_t app_result;
+    esp_err_t microphone_result;
     esp_err_t usb_result;
     usb_ota_boot_status_t status;
     const usb_ota_pcm_source_t *source;
     const usb_ota_update_guard_t *guard;
-    char calls[6];
+    char calls[8];
     size_t call_count;
     unsigned logged_errors;
 } boot;
@@ -39,6 +40,12 @@ esp_err_t app_start(void)
 {
     note_call('A');
     return boot.app_result;
+}
+
+esp_err_t app_check_startup_microphone(void)
+{
+    note_call('M');
+    return boot.microphone_result;
 }
 
 bool app_reserve_firmware_update(void)
@@ -121,19 +128,24 @@ _Noreturn void test_esp_error_check_failed(esp_err_t error)
     exit(EXIT_FAILURE);
 }
 
-static void simulate_boot(esp_err_t bsp_result, esp_err_t app_result, esp_err_t usb_result)
+static void simulate_boot(esp_err_t bsp_result, esp_err_t app_result, esp_err_t microphone_result, esp_err_t usb_result)
 {
     memset(&boot, 0, sizeof(boot));
     boot.bsp_result = bsp_result;
     boot.app_result = app_result;
+    boot.microphone_result = microphone_result;
     boot.usb_result = usb_result;
     app_main();
 }
 
 static void test_healthy_boot(void)
 {
-    simulate_boot(ESP_OK, ESP_OK, ESP_OK);
-    assert(strcmp(boot.calls, "BAPGU") == 0 && boot.status == USB_OTA_BOOT_READY);
+    simulate_boot(ESP_OK, ESP_OK, ESP_OK, ESP_OK);
+    assert(strncmp(boot.calls, "BA", 2) == 0 && strcmp(boot.calls + 5, "U") == 0);
+    const char *mic_check = strchr(boot.calls, 'M');
+    const char *pcm_source = strchr(boot.calls, 'P');
+    assert(mic_check && pcm_source && mic_check < pcm_source);
+    assert(boot.status == USB_OTA_BOOT_READY);
     assert(boot.logged_errors == 0);
     assert(boot.source != NULL && boot.source->sample_rate == 48000 && boot.source->sample_bytes == 3);
     assert(boot.source->begin == bsp_mic_record_begin && boot.source->read == bsp_mic_record_read);
@@ -144,29 +156,42 @@ static void test_healthy_boot(void)
 
 static void test_bsp_failure(void)
 {
-    simulate_boot(ESP_FAIL, ESP_OK, ESP_OK);
+    simulate_boot(ESP_FAIL, ESP_OK, ESP_OK, ESP_OK);
     assert(strcmp(boot.calls, "BU") == 0 && boot.status == USB_OTA_BOOT_BSP_FAILED);
     assert(boot.logged_errors == 1 && boot.source == NULL && boot.guard == NULL);
 }
 
 static void test_app_failure(void)
 {
-    simulate_boot(ESP_OK, ESP_FAIL, ESP_OK);
+    simulate_boot(ESP_OK, ESP_FAIL, ESP_OK, ESP_OK);
     assert(strcmp(boot.calls, "BAU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
     assert(boot.logged_errors == 1 && boot.source == NULL && boot.guard == NULL);
 }
 
+static void test_failed_microphone_keeps_device_available_for_usb_recovery(void)
+{
+    const esp_err_t failures[] = { ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        simulate_boot(ESP_OK, ESP_OK, failures[i], ESP_OK);
+        assert(strncmp(boot.calls, "BA", 2) == 0 && strcmp(boot.calls + 4, "U") == 0);
+        assert(strchr(boot.calls, 'M') && strchr(boot.calls, 'G'));
+        assert(boot.status == USB_OTA_BOOT_APP_FAILED && boot.logged_errors == 1);
+        assert(boot.source == NULL && boot.guard != NULL);
+        assert(boot.guard->reserve == app_reserve_firmware_update && boot.guard->release == app_release_firmware_update);
+    }
+}
+
 static void test_usb_failure_returns(void)
 {
-    simulate_boot(ESP_OK, ESP_OK, ESP_ERR_NO_MEM);
-    assert(strcmp(boot.calls, "BAPGU") == 0 && boot.status == USB_OTA_BOOT_READY);
+    simulate_boot(ESP_OK, ESP_OK, ESP_OK, ESP_ERR_NO_MEM);
+    assert(strcmp(boot.calls + 5, "U") == 0 && boot.status == USB_OTA_BOOT_READY);
     assert(boot.logged_errors == 1);
 
-    simulate_boot(ESP_FAIL, ESP_OK, ESP_ERR_NO_MEM);
+    simulate_boot(ESP_FAIL, ESP_OK, ESP_OK, ESP_ERR_NO_MEM);
     assert(strcmp(boot.calls, "BU") == 0 && boot.status == USB_OTA_BOOT_BSP_FAILED);
     assert(boot.logged_errors == 2 && boot.source == NULL);
 
-    simulate_boot(ESP_OK, ESP_FAIL, ESP_ERR_NO_MEM);
+    simulate_boot(ESP_OK, ESP_FAIL, ESP_OK, ESP_ERR_NO_MEM);
     assert(strcmp(boot.calls, "BAU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
     assert(boot.logged_errors == 2 && boot.source == NULL);
 }
@@ -176,6 +201,7 @@ int main(void)
     test_healthy_boot();
     test_bsp_failure();
     test_app_failure();
+    test_failed_microphone_keeps_device_available_for_usb_recovery();
     test_usb_failure_returns();
     puts("Firmware startup order, PCM contract, USB recovery and nonfatal USB errors passed");
     return 0;

@@ -40,14 +40,23 @@ class AppLogicNativeTests(unittest.TestCase):
     def test_recording_delete_confirmation(self):
         self.run_fixture("clip_delete_test.c", ("clip_delete.c",))
 
-    def test_queued_control_stays_with_originating_link(self):
-        self.run_fixture(
-            "app_control_native_test.c", ("toy.c", "canteen.c", "nose.c", "breath_history.c", "clip_delete.c"),
-            includes=(self.app / "include", self.components / "bsp" / "include",
-                      self.components / "audio_store" / "include", self.components / "connectivity" / "include",
-                      self.tests / "ble_stream_native" / "stubs", self.tests / "i2s_mic_native" / "stubs"),
-            options=("-Wno-unused-parameter",),
-        )
+    def test_app_control_and_startup(self):
+        require_microphone = "-DCONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP=1"
+        profiles = {
+            "required": (require_microphone,),
+            "opt_out": (),
+            "mock": (require_microphone, "-DCONFIG_TOY_BSP_USE_MOCK=1"),
+        }
+        for name, options in profiles.items():
+            with self.subTest(profile=name):
+                self.run_fixture(
+                    "app_control_native_test.c", ("toy.c", "canteen.c", "nose.c", "breath_history.c", "clip_delete.c"),
+                    includes=(self.app / "include", self.components / "bsp" / "include",
+                              self.components / "audio_store" / "include", self.components / "connectivity" / "include",
+                              self.tests / "app_control_native" / "stubs", self.tests / "ble_stream_native" / "stubs",
+                              self.tests / "i2s_mic_native" / "stubs"),
+                    options=("-Wno-unused-parameter", *options),
+                )
 
 
 if __name__ == "__main__":

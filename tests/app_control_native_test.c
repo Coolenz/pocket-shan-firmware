@@ -37,6 +37,10 @@ static esp_err_t archive_init_result, archive_submit_result, archive_flush_resul
 static uint32_t expected_flush_budget;
 static unsigned shutdown_yields, shutdown_ack_at;
 static bool checking_startup, simulation_available, archive_can_read;
+static bool checking_microphone, publishing_microphone;
+static bsp_diagnostics_t microphone_diagnostics;
+static uint32_t microphone_counts[3];
+static unsigned microphone_publications;
 static shutdown_handler_t registered_shutdown;
 static jmp_buf board_done;
 
@@ -92,7 +96,11 @@ esp_err_t audio_store_sync_state(uint32_t id, bool *synced)
     return ESP_FAIL;
 }
 
-int64_t esp_timer_get_time(void) { assert(board_running || checking_startup); return (int64_t)board_ms * 1000; }
+int64_t esp_timer_get_time(void)
+{
+    assert(board_running || checking_startup || checking_microphone);
+    return (int64_t)board_ms * 1000;
+}
 void esp_fill_random(void *buffer, size_t length)
 {
     assert(checking_startup && length == sizeof(breath_boot_nonce));
@@ -179,10 +187,28 @@ int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack, void *arg
     assert(checking_startup && task == run_toy && arg == &ready_storage);
     return pdPASS;
 }
-TickType_t xTaskGetTickCount(void) { assert(board_running); return pdMS_TO_TICKS(board_ms); }
+TickType_t xTaskGetTickCount(void) { assert(board_running || checking_microphone); return pdMS_TO_TICKS(board_ms); }
+
+static void publish_microphone_diagnostics(void)
+{
+    publishing_microphone = true;
+    publish_diagnostics();
+    publishing_microphone = false;
+}
 
 void vTaskDelay(TickType_t delay)
 {
+    if (checking_microphone) {
+        assert(delay == pdMS_TO_TICKS(20));
+        board_ms += 20;
+        assert(board_ms <= 700);
+        if (board_ms % 200 == 0) {
+            assert(microphone_publications < sizeof(microphone_counts) / sizeof(microphone_counts[0]));
+            microphone_diagnostics.mic_samples = microphone_counts[microphone_publications++];
+            publish_microphone_diagnostics();
+        }
+        return;
+    }
     assert(checking_startup && delay == 1 && atomic_load(&toy_restart_state) == TOY_RESTART_REQUESTED);
     ++shutdown_yields;
     board_ms += 10;
@@ -294,7 +320,15 @@ void bsp_write_outputs(const bsp_outputs_t *outputs)
         assert(outputs->motor == (board_ms < 14100 || (board_ms >= 14180 && board_ms < 14280)));
     }
 }
-bsp_diagnostics_t bsp_read_diagnostics(void) { assert(board_running); return (bsp_diagnostics_t){0}; }
+bsp_diagnostics_t bsp_read_diagnostics(void)
+{
+    if (checking_microphone) {
+        assert(publishing_microphone && "Startup checks must use cached diagnostics");
+        return microphone_diagnostics;
+    }
+    assert(board_running);
+    return (bsp_diagnostics_t){0};
+}
 bsp_peripherals_t bsp_read_peripherals(void) { assert(board_running); return (bsp_peripherals_t){0}; }
 bool bsp_mic_in_standby(void) { assert(board_running); return false; }
 void bsp_set_standby(bool standby) { abort(); }
@@ -361,6 +395,18 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (checking_microphone) {
+        assert(publishing_microphone);
+        if (channel == CONNECTIVITY_BLE_DIAGNOSTICS) {
+            assert(length == WIRE_DIAGNOSTICS_LEN && packet[0] == 1);
+            assert((bool)(packet[1] & 1) == microphone_diagnostics.mic_ready);
+            assert(read_u32(packet + 2) == microphone_diagnostics.mic_samples);
+            assert(read_u32(packet + 6) == 0 && read_u16(packet + 10) == 0);
+        } else {
+            assert(channel == CONNECTIVITY_BLE_MIC_FAULTS && length == WIRE_MIC_FAULTS_LEN);
+        }
+        return;
+    }
     if (channel == CONNECTIVITY_BLE_GUIDE) {
         assert(length == sizeof(guide_wire));
         memcpy(guide_wire, packet, length);
@@ -647,6 +693,43 @@ static void check_archive_startup(void)
     checking_startup = false;
 }
 
+static void check_microphone_startup_case(bool simulated, bool initialized, uint32_t baseline, uint32_t first,
+                                         uint32_t second, uint32_t third, esp_err_t expected, uint32_t elapsed)
+{
+    checking_microphone = true;
+    simulation_available = simulated;
+    board_ms = 0;
+    microphone_publications = 0;
+    microphone_diagnostics = (bsp_diagnostics_t){ .mic_ready = initialized, .mic_samples = baseline };
+    microphone_counts[0] = first;
+    microphone_counts[1] = second;
+    microphone_counts[2] = third;
+    publish_microphone_diagnostics();
+    assert(app_check_startup_microphone() == expected);
+    assert(board_ms == elapsed);
+    checking_microphone = false;
+    simulation_available = false;
+}
+
+static void check_microphone_startup(void)
+{
+#ifdef CONFIG_TOY_BSP_USE_MOCK
+    check_microphone_startup_case(true, false, 0, 0, 0, 0, ESP_OK, 0);
+#elif defined(CONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP)
+    check_microphone_startup_case(false, false, 0, 0, 0, 0, ESP_ERR_INVALID_STATE, 0);
+    // Fresh DMA frames count even when the original PCM is entirely silent.
+    check_microphone_startup_case(false, true, 0, 480, 960, 1440, ESP_OK, 400);
+    check_microphone_startup_case(false, true, 480, 480, 960, 1440, ESP_OK, 600);
+    check_microphone_startup_case(false, true, UINT32_MAX - 479, 0, 480, 960, ESP_OK, 400);
+    // An old nonzero count and a one-off batch do not prove a live sampler.
+    check_microphone_startup_case(false, true, 480, 480, 480, 480, ESP_ERR_TIMEOUT, 700);
+    check_microphone_startup_case(false, true, 480, 480, 480, 960, ESP_ERR_TIMEOUT, 700);
+#else
+    check_microphone_startup_case(false, false, 0, 0, 0, 0, ESP_OK, 0);
+    check_microphone_startup_case(false, true, 480, 480, 480, 480, ESP_OK, 0);
+#endif
+}
+
 static void check_restart_finishes_current_breath(void)
 {
     atomic_store(&toy_restart_state, TOY_RUNNING);
@@ -851,6 +934,7 @@ int main(void)
     check_nose_press_after_click_boundary(false, false);
     check_nose_press_after_click_boundary(false, true);
     check_archive_startup();
+    check_microphone_startup();
     check_restart_finishes_current_breath();
     check_audio_metadata_transfer();
     check_audio_fingerprint_transfer();
@@ -864,5 +948,6 @@ int main(void)
     puts("Nose boundary passed: a later independent press follows the new mode even when the deadline poll is late");
     puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");
     puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");
+    puts("Microphone startup passed: bounded cached DMA progress and optional-board bypass");
     return 0;
 }

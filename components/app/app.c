@@ -20,6 +20,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nose.h"
+#include "sdkconfig.h"
 #include "toy.h"
 #include "wire_le.h"
 
@@ -41,6 +42,9 @@ enum {
     AUDIO_FINGERPRINT_HEADER_LEN = 9, AUDIO_FINGERPRINT_LEN = AUDIO_FINGERPRINT_HEADER_LEN + AUDIO_STORE_SHA256_BYTES,
     MODE_IDLE = 0, MODE_GUIDE, MODE_FEED, MODE_RECORD,
     APP_START_TIMEOUT_MS = 2000,
+    MIC_STARTUP_TIMEOUT_MS = 700,
+    MIC_STARTUP_POLL_MS = 20,
+    MIC_STARTUP_PROGRESS_REPORTS = 2,
     TOY_RESTART_QUIESCE_MS = 40,
     ARCHIVE_SHUTDOWN_FLUSH_MS = 250,
     QUEUE_DEPTH = 16,
@@ -82,6 +86,10 @@ static esp_err_t clip_delete_result;
 static uint8_t breath_boot_nonce[BREATH_BOOT_NONCE_LEN];
 static bool breath_archive_writable;
 static atomic_uint toy_restart_state;
+#if defined(CONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP) && !defined(CONFIG_TOY_BSP_USE_MOCK)
+static atomic_bool startup_mic_ready;
+static _Atomic uint32_t startup_mic_samples;
+#endif
 static struct {
     feed_status_t status;
     uint32_t session, token;
@@ -627,6 +635,10 @@ static void report_breath(const toy_breath_t *breath, toy_phase_t next_phase, ui
 static void publish_diagnostics(void)
 {
     const bsp_diagnostics_t diag = bsp_read_diagnostics();
+#if defined(CONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP) && !defined(CONFIG_TOY_BSP_USE_MOCK)
+    atomic_store(&startup_mic_ready, diag.mic_ready);
+    atomic_store(&startup_mic_samples, diag.mic_samples);
+#endif
     const uint8_t flags = (diag.mic_ready ? 1 : 0) | (diag.mic_samples ? 2 : 0) |
                           (diag.button_ready ? 4 : 0) | (diag.airflow_ready ? 8 : 0) |
                           (diag.airflow_raw ? 16 : 0) | (diag.airflow_active ? 32 : 0) |
@@ -908,6 +920,34 @@ esp_err_t app_start(void)
         }
     }
     return ESP_OK;
+}
+
+esp_err_t app_check_startup_microphone(void)
+{
+#if defined(CONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP) && !defined(CONFIG_TOY_BSP_USE_MOCK)
+    // The app task published the initial snapshot before signalling readiness.
+    if (!atomic_load(&startup_mic_ready)) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const uint64_t deadline = uptime_ms() + MIC_STARTUP_TIMEOUT_MS;
+    uint32_t last_samples = atomic_load(&startup_mic_samples);
+    unsigned advances = 0;
+    for (uint64_t now = uptime_ms(); now < deadline; now = uptime_ms()) {
+        const uint32_t samples = atomic_load(&startup_mic_samples);
+        if (samples != last_samples) {
+            last_samples = samples;
+            if (++advances == MIC_STARTUP_PROGRESS_REPORTS) {
+                return ESP_OK;
+            }
+        }
+        const uint64_t remaining = deadline - now;
+        const TickType_t ticks = pdMS_TO_TICKS(remaining < MIC_STARTUP_POLL_MS ? remaining : MIC_STARTUP_POLL_MS);
+        vTaskDelay(ticks ? ticks : 1);
+    }
+    return ESP_ERR_TIMEOUT;
+#else
+    return ESP_OK;
+#endif
 }
 
 bool app_reserve_usb_capture(void)
