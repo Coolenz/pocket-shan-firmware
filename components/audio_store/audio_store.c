@@ -1218,6 +1218,12 @@ static void recorder(void *arg)
     vTaskDelete(NULL);
 }
 
+// The caller holds lock.
+static uint32_t clip_id_high_water(void)
+{
+    return status.latest_id > deleted_id ? status.latest_id : deleted_id;
+}
+
 static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t emotion, const uint8_t rgb[3])
 {
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -1226,7 +1232,7 @@ static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t e
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t result = ESP_OK;
-    const uint32_t high_water = status.latest_id > deleted_id ? status.latest_id : deleted_id;
+    const uint32_t high_water = clip_id_high_water();
     const unsigned available_seconds = status.free_bytes / SPACE_PER_SECOND;
     if (fit_available && seconds > available_seconds) {
         seconds = available_seconds;
@@ -1248,7 +1254,8 @@ static esp_err_t start_recording(unsigned seconds, bool fit_available, uint8_t e
         }
         status.recording = true;
     }
-    if (!status.recording || result == ESP_OK) {
+    if (status.ready && !mounting && !update_reserved && !recovery_pending && (!status.recording || result == ESP_OK)) {
+        // A rejected request must retain the reason storage is unavailable or in recovery.
         status.last_error = result;
     }
     xSemaphoreGive(lock);
@@ -1347,7 +1354,24 @@ void audio_store_release_update(void)
 audio_store_status_t audio_store_status(void)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    const audio_store_status_t current = status;
+    audio_store_status_t current = status;
+    if (update_reserved) {
+        current.mode = AUDIO_STORE_OTA_RESERVED;
+        current.protection_error = !status.ready || recovery_pending ? status.last_error : sequence_error;
+    } else if (publishing_recovery) {
+        current.mode = AUDIO_STORE_RECLAIM_PUBLISHING;
+        current.protection_error = status.last_error;
+    } else if (recovery_pending) {
+        current.mode = space_blocked_capture_id ? AUDIO_STORE_RECLAIM_ONLY : AUDIO_STORE_RECOVERY_READ_ONLY;
+        current.protection_error = status.last_error;
+        current.reclaim_before_id = space_blocked_capture_id;
+    } else if (sequence_error != ESP_OK) {
+        current.mode = AUDIO_STORE_SEQUENCE_PROTECTED;
+        current.protection_error = sequence_error;
+    } else if (clip_id_high_water() == UINT32_MAX) {
+        current.mode = AUDIO_STORE_IDS_EXHAUSTED;
+        current.protection_error = ESP_ERR_INVALID_STATE;
+    }
     xSemaphoreGive(lock);
     return current;
 }

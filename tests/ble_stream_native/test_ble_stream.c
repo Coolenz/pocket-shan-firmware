@@ -320,6 +320,32 @@ static void check_control_sessions(void)
     disconnect(7);
 }
 
+static void check_audio_status_characteristics(void)
+{
+    const struct ble_gatt_chr_def *legacy = &services[0].characteristics[4];
+    const struct ble_gatt_chr_def *extended = &services[0].characteristics[18];
+    assert(BLE_UUID128(legacy->uuid)->value[0] == 0x05);
+    assert(BLE_UUID128(extended->uuid)->value[0] == 0x13);
+    assert(legacy->flags == (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY));
+    assert(extended->flags == (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY));
+    const uint8_t legacy_status[16] = {1, 0x79, 2, 0, 3, 2, 1, 0, 2};
+    const uint8_t extended_status[20] = {1, 0x31, 2, 0, 3, 2, 1, 0, 2, 0, 0, 0, 1, 1, 0, 0, 3};
+    connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS, legacy_status, sizeof(legacy_status));
+    connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED, extended_status, sizeof(extended_status));
+
+    const struct ble_gatt_chr_def *chars[] = {legacy, extended};
+    const uint8_t *expected[] = {legacy_status, extended_status};
+    const size_t sizes[] = {sizeof(legacy_status), sizeof(extended_status)};
+    connect(7);
+    for (size_t i = 0; i < sizeof(chars) / sizeof(chars[0]); ++i) {
+        struct os_mbuf value = {0};
+        struct ble_gatt_access_ctxt read = { .op = BLE_GATT_ACCESS_OP_READ_CHR, .om = &value };
+        assert(chars[i]->access_cb(7, 0, &read, chars[i]->arg) == 0);
+        assert(value.size == sizes[i] && memcmp(value.bytes, expected[i], sizes[i]) == 0);
+    }
+    disconnect(7);
+}
+
 static void check_history_transfer_sessions(void)
 {
     const struct ble_gatt_chr_def *replay = &services[0].characteristics[10];
@@ -408,6 +434,7 @@ int main(void)
     assert(worker_entry && stream_notify_event.callback == notify_stream_on_host);
     on_host = true;
     check_control_sessions();
+    check_audio_status_characteristics();
     check_history_transfer_sessions();
     connect(7);
     subscribe(7, true);

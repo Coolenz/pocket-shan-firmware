@@ -220,15 +220,25 @@ def mic_airflow_text(data):
             f"{low if ready else '—'} / {total if ready else '—'} / {threshold if calibrated else '—'}")
 
 
-def audio_text(data):
-    check_packet(data, "录音状态", 16)
-    _, flags, count, free, latest, error = struct.unpack("<BBHIII", data)
+def audio_text(data, *, extended=False):
+    check_packet(data, "录音状态", 20 if extended else 16)
+    _, flags, count, free, latest, error = struct.unpack_from("<BBHIII", data)
     status = "未就绪"
     if flags & 1:
         status = "正在保存" if flags & 4 else "正在录音" if flags & 2 else "就绪"
     if flags & 128:
         status = "正在录制 USB 原声"
-    return (f"{status}，已保存 {count} 段，估算可用 {free:,} 字节，最新录音 {latest or '无'}"
+    access = "固件未报告录音区写入权限"
+    if extended:
+        mode = ((flags >> 3) & 3) | ((flags >> 4) & 4)
+        reclaim_before = struct.unpack_from("<I", data, 16)[0]
+        if mode == 7 or (bool(reclaim_before) != (mode == 2)):
+            raise CheckError("0013 的录音区模式或回收编号无效")
+        modes = ("允许写入", "只读保护，等待恢复", f"仅可回收编号小于 {reclaim_before} 的已确认录音",
+                 "正在恢复暂存录音", "编号保护，暂停录音与清理", "录音编号已用完，暂停新录音",
+                 "USB 升级占用，暂停写入")
+        access = modes[mode] if flags & 1 else "录音目录未就绪"
+    return (f"{status}，{access}，已保存 {count} 段，估算可用 {free:,} 字节，最新录音 {latest or '无'}"
             + (f"，最近错误 0x{error:x}" if error else ""))
 
 
@@ -328,6 +338,18 @@ async def read_device_state(client, legacy, extended=None, backend_errors=()):
     if legacy is None:
         raise CheckError("设备缺少可用的状态特征 0x0002 或 0x0010")
     return state_text(await read_value(client, legacy, "设备状态"))
+
+
+async def read_audio_state(client, legacy, extended=None, backend_errors=()):
+    if extended is not None:
+        fallback_errors = (CheckError, OSError, ValueError, RuntimeError) + backend_errors
+        try:
+            return audio_text(await read_value(client, extended, "扩展录音状态"), extended=True)
+        except fallback_errors:
+            pass
+    if legacy is None:
+        raise CheckError("设备缺少可用的录音状态特征 0x0005 或 0x0013")
+    return audio_text(await read_value(client, legacy, "录音状态"))
 
 
 async def read_telemetry(client, characteristics):
@@ -507,9 +529,11 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
 
             extended_state = service.get_characteristic(f"{UUID_STEM}0010")
             legacy_state = service.get_characteristic(f"{UUID_STEM}0002")
+            extended_audio = service.get_characteristic(f"{UUID_STEM}0013")
+            legacy_audio = service.get_characteristic(f"{UUID_STEM}0005")
             characteristics = []
             for number, label, decode in ((4, "硬件诊断", diagnostics_text),
-                                          (5, "录音状态", audio_text), (3, "最近呼吸回报", breath_text),
+                                          (3, "最近呼吸回报", breath_text),
                                           (8, "可选外设", peripherals_text), (9, "录音清理", clip_delete_text),
                                           (10, "呼吸观测", breath_observation_text), (12, "麦克风采集故障", mic_faults_text)):
                 characteristic = service.get_characteristic(f"{UUID_STEM}{number:04x}")
@@ -549,6 +573,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
             while True:
                 values = {
                     "设备状态": await read_device_state(client, legacy_state, extended_state, (BleakError,)),
+                    "录音状态": await read_audio_state(client, legacy_audio, extended_audio, (BleakError,)),
                     **await read_telemetry(client, characteristics),
                 }
                 for label, value in values.items():

@@ -8,8 +8,8 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from tools.check_s3 import (CheckError, DEVICE_NAME, SERVICE_UUID, breath_text, check_ble, feed_status_text, main,
-                            read_device_state, retained_breath_history_text, state_text)
+from tools.check_s3 import (CheckError, DEVICE_NAME, SERVICE_UUID, audio_text, breath_text, check_ble, feed_status_text,
+                            main, read_audio_state, read_device_state, retained_breath_history_text, state_text)
 
 
 def state_packet(count, *, extended=False, version=1):
@@ -39,6 +39,20 @@ class Device:
 
 
 class StateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_extended_audio_state_reports_reclamation_and_legacy_fallback(self):
+        legacy = struct.pack("<BBHIII", 1, 0x79, 3, 3600, 70, 0x101)
+        reclaim = struct.pack("<BBHIIII", 1, 0x31, 3, 3600, 70, 0x101, 72)
+        mode_unknown = struct.pack("<BBHIIII", 1, 0x79, 3, 3600, 70, 0x101, 0)
+        device = Device({"legacy": legacy, "extended": reclaim})
+        self.assertIn("仅可回收编号小于 72 的已确认录音",
+                      await read_audio_state(device, "legacy", "extended"))
+        self.assertEqual(device.reads, ["extended"])
+        with self.assertRaises(CheckError):
+            audio_text(mode_unknown, extended=True)
+        device = Device({"legacy": legacy, "extended": mode_unknown})
+        self.assertIn("固件未报告录音区写入权限", await read_audio_state(device, "legacy", "extended"))
+        self.assertEqual(device.reads, ["extended", "legacy"])
+
     async def test_extended_state_uses_unsigned_count_and_the_shifted_fields(self):
         count = 2**31 + 42
         device = Device({"long": state_packet(count, extended=True), "short": state_packet(255)})

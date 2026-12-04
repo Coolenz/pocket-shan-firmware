@@ -29,7 +29,7 @@ _Static_assert((unsigned)TOY_GUIDE_COUNT == BREATH_WIRE_PRESET_COUNT,
 
 enum {
     WIRE_VERSION = 1, WIRE_STATE_LEN = 17, WIRE_STATE_EXTENDED_LEN = 20,
-    WIRE_BREATH_LEN = 9, WIRE_DIAGNOSTICS_LEN = 16, WIRE_AUDIO_STATUS_LEN = 16,
+    WIRE_BREATH_LEN = 9, WIRE_DIAGNOSTICS_LEN = 16, WIRE_AUDIO_STATUS_LEN = 16, WIRE_AUDIO_STATUS_EXTENDED_LEN = 20,
     WIRE_MIC_FAULTS_LEN = 15, WIRE_AIRFLOW_DIAGNOSTICS_LEN = 10,
     WIRE_BREATH_OBSERVATION_LEN = 16, WIRE_EMOTION_PROFILE_LEN = 10, WIRE_EMOTION_COMMAND_LEN = 11,
     CMD_SYNC = 1, CMD_START, CMD_STOP, CMD_REMIND, CMD_FEED, CMD_NOSE, CMD_BLOW, CMD_SQUEEZE, CMD_RECORD_AUDIO,
@@ -684,18 +684,31 @@ static void publish_peripherals(const bsp_inputs_t *input)
 static void publish_audio_status(const audio_store_status_t *status)
 {
     static uint8_t previous[WIRE_AUDIO_STATUS_LEN];
-    uint8_t packet[WIRE_AUDIO_STATUS_LEN] = {
-        WIRE_VERSION, (status->ready ? 1 : 0) | (status->recording ? 2 : 0) | (status->stopping ? 4 : 0) |
-                      8 | 16 | (bsp_sim_available() ? 0 : 32) | 64 | (status->usb_capture ? 128 : 0),
-    };
+    static uint8_t previous_extended[WIRE_AUDIO_STATUS_EXTENDED_LEN];
+    const bool force = record_status_dirty;
+    record_status_dirty = false;
+    const uint8_t activity = (status->ready ? 1 : 0) | (status->recording ? 2 : 0) | (status->stopping ? 4 : 0) |
+                             (bsp_sim_available() ? 0 : 32) | (status->usb_capture ? 128 : 0);
+    uint8_t packet[WIRE_AUDIO_STATUS_EXTENDED_LEN] = {WIRE_VERSION, activity | 8 | 16 | 64};
     write_u16(packet + 2, status->count);
     write_u32(packet + 4, status->free_bytes);
     write_u32(packet + 8, status->latest_id);
     write_u32(packet + 12, record_request_error ? record_request_error : status->last_error);
-    if (record_status_dirty || memcmp(previous, packet, sizeof(packet)) != 0) {
-        record_status_dirty = false;
-        memcpy(previous, packet, sizeof(packet));
-        connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS, packet, sizeof(packet));
+    if (force || memcmp(previous, packet, sizeof(previous)) != 0) {
+        memcpy(previous, packet, sizeof(previous));
+        connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS, packet, sizeof(previous));
+    }
+    // The extended status uses the legacy feature bits for the storage mode.
+    packet[1] = activity | ((status->mode & 3) << 3) | ((status->mode & 4) << 4);
+    if (status->mode != AUDIO_STORE_NORMAL) {
+        write_u32(packet + 12, status->protection_error);
+    }
+    if (status->mode == AUDIO_STORE_RECLAIM_ONLY) {
+        write_u32(packet + 16, status->reclaim_before_id);
+    }
+    if (force || memcmp(previous_extended, packet, sizeof(packet)) != 0) {
+        memcpy(previous_extended, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED, packet, sizeof(packet));
     }
 }
 

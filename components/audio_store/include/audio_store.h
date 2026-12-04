@@ -8,6 +8,16 @@
 
 enum { AUDIO_STORE_MAX_SECONDS = 60, AUDIO_STORE_SHA256_BYTES = 32 };
 
+typedef enum {
+    AUDIO_STORE_NORMAL = 0,
+    AUDIO_STORE_RECOVERY_READ_ONLY = 1,
+    AUDIO_STORE_RECLAIM_ONLY = 2,
+    AUDIO_STORE_RECLAIM_PUBLISHING = 3,
+    AUDIO_STORE_SEQUENCE_PROTECTED = 4,
+    AUDIO_STORE_IDS_EXHAUSTED = 5,
+    AUDIO_STORE_OTA_RESERVED = 6,
+} audio_store_mode_t;
+
 typedef struct {
     bool ready;
     bool recording;  // Reserved from the start request through file commit or error cleanup.
@@ -18,6 +28,9 @@ typedef struct {
     uint32_t free_bytes, latest_id;
     uint32_t capture_sequence;  // Advances once after the first audio packet is accepted, even if capture ends immediately.
     esp_err_t last_error;
+    audio_store_mode_t mode;
+    esp_err_t protection_error;  // Persistent storage cause while mode restricts write access.
+    uint32_t reclaim_before_id;  // In RECLAIM_ONLY, only acknowledged IDs below this value may be removed.
 } audio_store_status_t;
 
 typedef struct { uint32_t id, bytes; } audio_store_clip_t;

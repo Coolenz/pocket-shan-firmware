@@ -87,7 +87,7 @@ static struct {
     int result;
 } stream_notification;
 
-// a0f11ea0-4c10-47b9-93b3-5f44ad010000, then 0001 through 0011.
+// a0f11ea0-4c10-47b9-93b3-5f44ad010000, then 0001 through 0013.
 #define TOY_UUID(number) BLE_UUID128_DECLARE(number, 0x00, 0x01, 0xad, 0x44, 0x5f, 0xb3, 0x93, \
                                             0xb9, 0x47, 0x10, 0x4c, 0xa0, 0x1e, 0xf1, 0xa0)
 
@@ -339,6 +339,9 @@ static const struct ble_gatt_svc_def services[] = {
               .val_handle = &value_handles[CONNECTIVITY_BLE_FEED_STATUS] },
             { .uuid = TOY_UUID(0x12), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
               .access_cb = history_query_access, .arg = &breath_archive_reply },
+            { .uuid = TOY_UUID(0x13), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+              .access_cb = read_packet, .arg = (void *)(uintptr_t)CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED,
+              .val_handle = &value_handles[CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED] },
             {0},
         },
     },

@@ -16,6 +16,9 @@ static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
 static unsigned feed_updates;
 static uint8_t guide_wire[3];
 static unsigned guide_updates;
+static bool collect_audio_status;
+static uint8_t audio_wire[WIRE_AUDIO_STATUS_LEN], extended_audio_wire[WIRE_AUDIO_STATUS_EXTENDED_LEN];
+static unsigned audio_status_updates, extended_audio_status_updates;
 static bool board_running, board_recording;
 static uint32_t board_ms;
 static bool board_record_end_edge;
@@ -424,6 +427,18 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (collect_audio_status) {
+        if (channel == CONNECTIVITY_BLE_AUDIO_STATUS) {
+            assert(length == sizeof(audio_wire));
+            memcpy(audio_wire, packet, length);
+            ++audio_status_updates;
+        } else {
+            assert(channel == CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED && length == sizeof(extended_audio_wire));
+            memcpy(extended_audio_wire, packet, length);
+            ++extended_audio_status_updates;
+        }
+        return;
+    }
     if (checking_microphone) {
         assert(publishing_microphone);
         if (channel == CONNECTIVITY_BLE_DIAGNOSTICS) {
@@ -499,6 +514,57 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         assert(read_u32(packet + 10) == 1);
         ++board_observations;
     }
+}
+
+static void check_audio_status_wire(void)
+{
+    audio_store_status_t status = {
+        .ready = true, .count = 0x0123, .free_bytes = 0x00034567, .latest_id = 0x23456789, .last_error = ESP_FAIL,
+    };
+    const uint8_t legacy_prefix[] = {1, 0x79, 0x23, 0x01, 0x67, 0x45, 0x03, 0x00, 0x89, 0x67, 0x45, 0x23};
+    const struct {
+        audio_store_mode_t mode;
+        uint8_t flag;
+    } cases[] = {
+        {AUDIO_STORE_NORMAL, 0}, {AUDIO_STORE_RECOVERY_READ_ONLY, 8}, {AUDIO_STORE_RECLAIM_ONLY, 16},
+        {AUDIO_STORE_RECLAIM_PUBLISHING, 24}, {AUDIO_STORE_SEQUENCE_PROTECTED, 64},
+        {AUDIO_STORE_IDS_EXHAUSTED, 72}, {AUDIO_STORE_OTA_RESERVED, 80},
+    };
+    collect_audio_status = true;
+    record_request_error = ESP_ERR_INVALID_STATE;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        status.mode = cases[i].mode;
+        status.protection_error = ESP_ERR_NO_MEM;
+        status.reclaim_before_id = 0x89abcdef;
+        publish_audio_status(&status);
+        assert(audio_status_updates == 1 && extended_audio_status_updates == i + 1);
+        assert(memcmp(audio_wire, legacy_prefix, sizeof(legacy_prefix)) == 0);
+        assert(read_u32(audio_wire + 12) == ESP_ERR_INVALID_STATE);
+        assert(extended_audio_wire[0] == 1 && extended_audio_wire[1] == (0x21 | cases[i].flag));
+        assert(memcmp(extended_audio_wire + 2, audio_wire + 2, 10) == 0);
+        assert(read_u32(extended_audio_wire + 12) == (i ? ESP_ERR_NO_MEM : ESP_ERR_INVALID_STATE));
+        assert(read_u32(extended_audio_wire + 16) == (status.mode == AUDIO_STORE_RECLAIM_ONLY ? 0x89abcdefu : 0));
+    }
+
+    const unsigned extended_updates = extended_audio_status_updates;
+    publish_audio_status(&status);
+    assert(audio_status_updates == 1 && extended_audio_status_updates == extended_updates);
+    record_status_dirty = true;
+    publish_audio_status(&status);
+    assert(!record_status_dirty && audio_status_updates == 2 && extended_audio_status_updates == extended_updates + 1);
+
+    status.mode = AUDIO_STORE_NORMAL;
+    status.recording = status.stopping = true;
+    simulation_available = true;
+    publish_audio_status(&status);
+    assert(audio_wire[1] == 0x5f && extended_audio_wire[1] == 7);
+    status.recording = status.stopping = false;
+    status.usb_capture = true;
+    publish_audio_status(&status);
+    assert(audio_wire[1] == 0xd9 && extended_audio_wire[1] == 0x81);
+    simulation_available = false;
+    record_request_error = ESP_OK;
+    collect_audio_status = false;
 }
 
 static bool dispatch(toy_t *toy, uint32_t now, uint8_t *last_mode)
@@ -927,6 +993,7 @@ static void check_audio_fingerprint_transfer(void)
 
 int main(void)
 {
+    check_audio_status_wire();
     commands = &pending;
     toy_t toy;
     toy_init(&toy, 0);

@@ -109,6 +109,12 @@ class AudioStoreNativeTests(unittest.TestCase):
                 run(directory, seed)
                 return directory
 
+            protected = seeded_store("sequence-protected")
+            run(protected, "sequence-protected", fault="sequence-unavailable")
+            exhausted = seeded_store("sequence-exhausted")
+            (exhausted / "deleted-id").write_bytes(b"\xff" * 4)
+            run(exhausted, "sequence-exhausted")
+
             directory = seeded_store("fingerprint")
             audio = directory / "audio"
             clip = audio / "00000001.opus"

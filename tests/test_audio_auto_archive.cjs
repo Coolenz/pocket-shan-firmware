@@ -134,7 +134,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
   beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2,
-  hashRecording, usbCapture = () => false, archive = [], receiptStorage = new Map() } = {}) {
+  hashRecording, usbCapture = () => false, archive = [], receiptStorage = new Map(), storageAccess } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -158,6 +158,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const streamStops = [];
   const reads = [];
   const setupLookups = [];
+  const statusRequests = [];
+  const statusSubscriptions = [];
   let statusReads = 0;
   let forcedDisconnects = 0;
   let deletionStatus;
@@ -262,13 +264,16 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   });
   const panel = runInContext(`${audioScript}\naudioPanel`, context);
 
-  function snapshot(extraFlags = 0) {
-    const data = new DataView(new ArrayBuffer(16));
+  function snapshot(extraFlags = 0, extended = Boolean(storageAccess)) {
+    const data = new DataView(new ArrayBuffer(extended ? 20 : 16));
+    const { mode = 0, reclaimBefore = 0, physicalDelete = true } = storageAccess?.() ?? {};
     data.setUint8(0, 1);
-    data.setUint8(1, 1 | 8 | 16 | 32 | (recordingColors ? 64 : 0) | (usbCapture() ? 128 : 0) | extraFlags);
+    const policy = extended ? ((mode & 3) << 3) | ((mode & 4) << 4) : 8 | 16 | ((recordingColors || storageAccess) ? 64 : 0);
+    data.setUint8(1, 1 | policy | (physicalDelete ? 32 : 0) | (usbCapture() ? 128 : 0) | extraFlags);
     data.setUint16(2, files.size, true);
     data.setUint32(4, getFreeBytes(), true);
     data.setUint32(8, Math.max(0, ...files.keys()), true);
+    if (extended) data.setUint32(16, reclaimBefore, true);
     return data;
   }
 
@@ -288,23 +293,33 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     const gatt = { connected: true, disconnect() { ++forcedDisconnects; disconnect(); } };
     const current = { device: { id: deviceId, gatt }, command: { writeValueWithResponse: writeCommand } };
     context.session = current;
-    status = new Control();
-    status.readValue = async () => {
-      statusReads++;
-      const initial = snapshot();
-      if (raceInitialStatus) {
-        status.value = snapshot();
-        status.emit('characteristicvaluechanged');
-        initial.setUint8(1, initial.getUint8(1) | 2);
-      }
-      const data = await readStatus(initial);
-      if (dispatchReadEvent) {
-        status.value = data;
-        status.emit('characteristicvaluechanged');
-      }
-      return data;
-    };
-    if (failStatusSubscription) status.startNotifications = async () => { throw new Error('Cannot subscribe to status'); };
+    function statusCharacteristic(number) {
+      const control = new Control();
+      const extended = number === 0x13;
+      control.readValue = async () => {
+        statusReads++;
+        statusRequests.push(number);
+        const initial = snapshot(0, extended);
+        if (raceInitialStatus) {
+          control.value = snapshot(0, extended);
+          control.emit('characteristicvaluechanged');
+          initial.setUint8(1, initial.getUint8(1) | 2);
+        }
+        const data = await readStatus(initial, number);
+        if (dispatchReadEvent) {
+          control.value = data;
+          control.emit('characteristicvaluechanged');
+        }
+        return data;
+      };
+      control.startNotifications = async () => {
+        statusSubscriptions.push(number);
+        if (failStatusSubscription) throw new Error('Cannot subscribe to status');
+      };
+      return control;
+    }
+    const legacyStatus = statusCharacteristic(5);
+    status = storageAccess ? statusCharacteristic(0x13) : legacyStatus;
     const transfer = new Control();
     let request;
     transfer.writeValueWithResponse = async (bytes) => {
@@ -342,7 +357,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
       }
       if (code === 3 || code === 6) {
         assert.equal(request.byteLength, 5);
-        assert.equal(code, recordingColors ? 6 : 3);
+        assert.equal(code, recordingColors || storageAccess ? 6 : 3);
         metadataReads.push([id, code]);
         if (interruptMetadata) {
           disconnect();
@@ -399,7 +414,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     const deletion = new Control();
     deletion.readValue = readDeletion;
     deletionStatus = deletion;
-    const characteristics = new Map([[5, status], [6, transfer], [9, deletion]]);
+    const characteristics = new Map([[5, legacyStatus], [6, transfer], [9, deletion]]);
+    if (storageAccess) characteristics.set(0x13, status);
     if (!legacy) characteristics.set(7, stream);
     await panel.connect({ async getCharacteristic(id) {
       setupLookups.push(id);
@@ -416,7 +432,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
     withRemovalLock: context.audioArchive.withRemovalLock,
     isRemovalLocked: (...key) => removalLocks.has(removalKey(...key)),
-    memoSelections, reads, setupLookups, windows, streamStops, writes,
+    memoSelections, reads, setupLookups, statusRequests, statusSubscriptions, windows, streamStops, writes,
     get statusReads() { return statusReads; },
     get forcedDisconnects() { return forcedDisconnects; },
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
@@ -915,14 +931,14 @@ test('reconnect retries both required audio characteristics and archives the rec
     ? new DOMException('Audio characteristic temporarily unavailable', 'NetworkError') : undefined });
   await until(() => timers.pending.size === 1, '0005 retry did not queue');
   assert.equal(panel.el('audio-record').disabled, true);
-  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5]);
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [0x13, 5]);
   timers.fire(500);
   await until(() => timers.pending.size === 1, '0006 retry did not queue');
-  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5, 5, 6]);
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [0x13, 5, 5, 6]);
   timers.fire(500);
   await connecting;
   await until(() => panel.receipts.has(7), 'the restored audio link did not acknowledge the recording');
-  assert.deepEqual(panel.setupLookups.slice(initialLookups), [5, 5, 6, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups.slice(initialLookups), [0x13, 5, 5, 6, 6, 7, 9]);
   assert.deepEqual(panel.writes, [['ARCHIVE START', 7], ['ARCHIVE COMMIT', 7], ['ACK', 7]]);
   assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), original);
   assert.equal(panel.el('audio-record').disabled, false);
@@ -955,7 +971,8 @@ test('optional lookup failures keep block downloads and leave board deletion dis
   await panel.connect({ lookupError: (id) => [7, 9].includes(id)
     ? new DOMException('Optional audio characteristic temporarily unavailable', 'NetworkError') : undefined });
   await until(() => panel.receipts.has(4), 'optional controls prevented a block download');
-  assert.deepEqual(panel.setupLookups, [5, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5, 6, 7, 9]);
+  assert.deepEqual(panel.statusSubscriptions, [5], 'legacy status is the only subscription when 0013 is absent');
   assert.deepEqual(panel.windows, []);
   assert.deepEqual(panel.reads[0], [4, 0]);
   assert.deepEqual(panel.writes, [['ARCHIVE START', 4], ['ARCHIVE COMMIT', 4], ['ACK', 4]]);
@@ -981,7 +998,7 @@ test('explicitly missing audio stays hidden and an old lookup cannot outlive its
   const timers = controlledTimers();
   const panel = makePanel({ timers });
   await panel.connect({ lookupError: () => new DOMException('Audio transfer absent', 'NotFoundError') });
-  assert.deepEqual(panel.setupLookups, [5]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5]);
   assert.equal(panel.el('audio-storage').hidden, true);
   assert.equal(timers.pending.size, 0);
   panel.disconnect();
@@ -990,11 +1007,163 @@ test('explicitly missing audio stays hidden and an old lookup cannot outlive its
   await until(() => timers.pending.size === 1, 'old lookup did not queue recovery');
   panel.disconnect();
   await stale;
-  assert.deepEqual(panel.setupLookups, [5, 5]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5, 0x13]);
   assert.equal(timers.pending.size, 0);
   await panel.connect();
-  assert.deepEqual(panel.setupLookups, [5, 5, 5, 6, 7, 9]);
+  assert.deepEqual(panel.setupLookups, [0x13, 5, 0x13, 0x13, 5, 6, 7, 9]);
   assert.equal(panel.el('audio-record').disabled, false);
+});
+
+test('atomic audio status is the only provider and lets a read-only clip download before a deferred receipt', async () => {
+  let mode = 1;
+  const panel = makePanel({ autoReceive: false, storageAccess: () => ({ mode }) });
+  const content = recording(0x29);
+  panel.files.set(7, content);
+  await panel.connect({ clipDigest: clipDigestResponse });
+  const download = panel.el('audio-download');
+  await until(() => download.disabled === false, 'the read-only directory became available');
+  assert.deepEqual(panel.setupLookups, [0x13, 6, 7, 9]);
+  assert.deepEqual(panel.statusRequests, [0x13]);
+  assert.deepEqual(panel.statusSubscriptions, [0x13]);
+  assert.match(panel.el('audio-status').textContent, /录音区只读，可下载已有录音/);
+  assert.equal(panel.el('audio-seconds').disabled, true);
+  assert.equal(panel.el('audio-record').disabled, true);
+
+  await download.emit('click');
+  assert.equal(download.textContent, '检查录音区写入状态');
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), content);
+  const windows = panel.windows.slice();
+  mode = 0;
+  panel.notify();
+  panel.notify();
+  await until(() => panel.receipts.has(7) && !download.disabled, 'writes resumed and the deferred receipt was sent');
+  assert.equal(panel.el('audio-record').disabled, false);
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.deepEqual(panel.windows, windows, 'receipt recovery does not download the recording again');
+});
+
+test('an unverified 0013 falls back to a readable snapshot without subscribing to or trusting 0005 for writes', async () => {
+  const timers = controlledTimers();
+  let mode = 7;
+  const panel = makePanel({ timers, autoReceive: false, storageAccess: () => ({ mode }) });
+  panel.files.set(7, recording(0x2a));
+  const connecting = panel.connect();
+  for (const delay of [500, 1500]) {
+    await until(() => timers.pending.size === 1, 'invalid 0013 did not schedule an initial retry');
+    timers.fire(delay);
+  }
+  await connecting;
+  const download = panel.el('audio-download');
+  await until(() => download.disabled === false, 'the legacy catalog did not become available');
+  assert.deepEqual(panel.statusRequests, [0x13, 0x13, 0x13, 5]);
+  assert.deepEqual(panel.statusSubscriptions, [0x13]);
+  assert.match(panel.el('audio-status').textContent, /无法核对录音区写入状态/);
+  assert.equal(panel.el('audio-record').disabled, true);
+  await download.emit('click');
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.equal(panel.archive.length, 1);
+
+  mode = 0;
+  panel.notify();
+  await until(() => panel.receipts.has(7) && !download.disabled, 'valid 0013 did not permit the pending receipt');
+  assert.deepEqual(panel.receiptCommands, [7]);
+  assert.equal(panel.el('audio-record').disabled, false);
+});
+
+test('storage recovery only permits approved cleanup below the exclusive reclaim cutoff', async () => {
+  let access = { mode: 2, reclaimBefore: 7 };
+  let busy = false;
+  const panel = makePanel({ autoReceive: false, storageAccess: () => access, usbCapture: () => busy });
+  for (const id of [6, 7, 8]) {
+    panel.files.set(id, recording(id));
+    panel.receipts.add(id);
+  }
+  await panel.connect();
+  const clips = panel.el('audio-clips');
+  const download = panel.el('audio-download');
+  const remove = panel.el('audio-delete');
+  await until(() => !download.disabled, 'the reclaim-only catalog became available');
+  assert.equal(remove.disabled, true, 'a board receipt alone does not establish a local copy');
+  for (const id of [8, 7, 6]) {
+    clips.value = String(id);
+    clips.emit('change');
+    await download.emit('click');
+    assert.equal(remove.disabled, id >= 7);
+  }
+  assert.equal(panel.archive.length, 3);
+  assert.deepEqual(panel.receiptCommands, [], 'prior receipts are not written again');
+
+  busy = true;
+  panel.notify();
+  assert.equal(remove.disabled, true, 'USB capture also blocks the eligible reclamation');
+  busy = false;
+  for (const mode of [1, 3, 4, 6]) {
+    access = { mode };
+    panel.notify();
+    assert.equal(panel.el('audio-record').disabled, true);
+    assert.equal(remove.disabled, true);
+  }
+  access = { mode: 5 };
+  panel.notify();
+  assert.equal(panel.el('audio-record').disabled, true);
+  assert.equal(remove.disabled, false, 'exhausted IDs do not prevent ordinary approved cleanup');
+});
+
+test('sequence protection and exhausted IDs still permit verified delivery receipts', async (t) => {
+  for (const mode of [4, 5]) {
+    await t.test(`mode ${mode}`, async () => {
+      const panel = makePanel({ autoReceive: false, storageAccess: () => ({ mode }) });
+      panel.files.set(7, recording(0x2b));
+      await panel.connect();
+      const download = panel.el('audio-download');
+      await until(() => !download.disabled, 'the directory became available');
+      await download.emit('click');
+      assert.deepEqual(panel.receiptCommands, [7]);
+      assert.equal(panel.el('audio-record').disabled, true);
+      assert.equal(panel.el('audio-delete').disabled, mode === 4);
+    });
+  }
+});
+
+test('a storage mode change stops a queued recording request and a receipt waiting to write', async () => {
+  let mode = 0;
+  const verifyArchive = deferred();
+  let verifying = false;
+  const panel = makePanel({ autoReceive: false, storageAccess: () => ({ mode }), beforeArchiveRead: async (_device, _id, digest) => {
+    if (!digest || verifying) return;
+    verifying = true;
+    await verifyArchive.promise;
+  } });
+  panel.files.set(7, recording(0x2c));
+  await panel.connect();
+  await until(() => panel.el('audio-record').disabled === false, 'the record command became available');
+  panel.el('audio-seconds').valueAsNumber = 10;
+
+  const gatt = deferred();
+  void panel.enqueueGatt(() => gatt.promise);
+  const starting = panel.el('audio-record').emit('click');
+  mode = 1;
+  panel.notify();
+  gatt.resolve();
+  await starting;
+  assert.deepEqual(panel.commands, []);
+
+  mode = 0;
+  panel.notify();
+  const download = panel.el('audio-download');
+  const receiving = download.emit('click');
+  await until(() => verifying, 'the receipt was not waiting on the exact local archive');
+  mode = 3;
+  panel.notify();
+  verifyArchive.resolve();
+  await receiving;
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.equal(download.textContent, '检查录音区写入状态');
+  mode = 0;
+  panel.notify();
+  await until(() => panel.receipts.has(7) && !download.disabled, 'the receipt did not resume after recovery');
+  assert.deepEqual(panel.receiptCommands, [7]);
 });
 
 test('accepts only whole-second recording durations from 1 through 60 before sending BLE', async () => {
