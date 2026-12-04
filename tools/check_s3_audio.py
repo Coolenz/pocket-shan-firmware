@@ -9,17 +9,33 @@ import struct
 import subprocess
 import wave
 
+if __package__:
+    from .check_s3_inputs import InputCheckError, MOCK_PROFILE, NOSE_DOWN, change, parse_hardware, parse_state
+else:
+    from check_s3_inputs import InputCheckError, MOCK_PROFILE, NOSE_DOWN, change, parse_hardware, parse_state
+
 
 SAMPLE_RATE = 48_000
+OPUS_FRAME_SAMPLES = SAMPLE_RATE * 20 // 1000
 MAX_CLIP_BYTES = 6 * 1024 * 1024
 GATT_TIMEOUT = 8
 DECODE_TIMEOUT = 20
 PCM_SAMPLE_BYTES = 2
 WAV_OUTPUT_MARGIN = 64 * 1024
 STATUS_AVAILABLE = 1
-STATUS_BUSY = 2 | 4
+STATUS_RECORDING = 2
+STATUS_STOPPING = 4
+STATUS_BUSY = STATUS_RECORDING | STATUS_STOPPING
+STATUS_USB_CAPTURE = 0x80
+STATE_RECORDING = 0x20
 WINDOW_BYTES = 4096
 WINDOW_HEADER_BYTES = 4
+NOSE_START_TIMEOUT = 20
+NOSE_MIN_RECORDING_TIME = 2
+NOSE_STOP_TIMEOUT = 10
+NOSE_REPORT_DELAY = 1
+NOSE_DURATION_MARGIN = 2
+NOSE_RECORDING_LIMIT = 60
 
 
 class RecordingCheckError(Exception):
@@ -121,6 +137,13 @@ async def gatt(awaitable, label):
         raise RecordingCheckError(f"{label}超时") from error
 
 
+def audio_status(data):
+    if len(data) != 16 or data[0] != 1:
+        raise RecordingCheckError("录音状态包版本或长度无效")
+    _, flags, count, _, latest_id, error = struct.unpack("<BBHIII", data)
+    return flags, count, latest_id, error
+
+
 async def wait_for_clip(read_status, latest_id, previous_error, seconds):
     loop = asyncio.get_running_loop()
     started_at = loop.time()
@@ -153,6 +176,154 @@ async def find_clip_size(exchange, count, clip_id):
                 return size
         skip += len(listing) // 8
     raise RecordingCheckError(f"录音目录找不到刚保存的编号 {clip_id}")
+
+
+class NoseRecorder:
+    def __init__(self, client, state, hardware, status):
+        self.client = client
+        self.characteristics = (state, hardware, status)
+        self.loop = asyncio.get_running_loop()
+        self.events = asyncio.Queue()
+        self.subscriptions = []
+        self.listening = False
+        self.started_at = self.press_at = self.saved_at = None
+
+    def notification(self, field):
+        def callback(_characteristic, data):
+            if self.listening:
+                self.loop.call_soon_threadsafe(self.events.put_nowait, (self.loop.time(), field, bytes(data)))
+        return callback
+
+    async def __aenter__(self):
+        self.listening = True
+        try:
+            for field, characteristic in zip(("state", "hardware", "status"), self.characteristics):
+                self.subscriptions.append(characteristic)
+                await gatt(self.client.start_notify(characteristic, self.notification(field)), "订阅鼻键录音诊断")
+            raw_state, raw_hardware, raw_status = [await gatt(self.client.read_gatt_char(channel, use_cached=False),
+                                                           "读取鼻键录音诊断") for channel in self.characteristics]
+            self.state = parse_state(raw_state)
+            self.hardware = parse_hardware(raw_hardware)
+            self.status = audio_status(raw_status)
+            self.validate()
+            if self.state.flags & STATE_RECORDING or self.hardware.flags & NOSE_DOWN or self.status[0] & STATUS_BUSY:
+                raise RecordingCheckError("开始前请结束录音并松开鼻键")
+            self.base_presses = self.hardware.presses
+            _, self.count, self.clip_id, self.initial_error = self.status
+            self.armed_at = self.loop.time()
+            return self
+        except InputCheckError as error:
+            await self.close()
+            raise RecordingCheckError(str(error)) from error
+        except BaseException:
+            await self.close()
+            raise
+
+    async def __aexit__(self, *_exception):
+        await self.close()
+
+    async def close(self):
+        self.listening = False
+        for characteristic in reversed(self.subscriptions):
+            if not self.client.is_connected:
+                break
+            try:
+                await gatt(self.client.stop_notify(characteristic), "取消订阅鼻键录音诊断")
+            except Exception:
+                # check_ble disconnects the client when the check finishes.
+                continue
+
+    def validate(self):
+        if self.state.flags & MOCK_PROFILE:
+            raise RecordingCheckError("鼻键录音验收需要实物外设")
+        if self.state.phase != 0 or self.state.flags & 0x18:
+            raise RecordingCheckError("鼻键录音验收期间进入了引导、提醒或投喂状态")
+        if self.hardware.flags & 0x05 != 0x05:
+            raise RecordingCheckError("GPIO13 鼻键和 INMP441 必须均已初始化")
+        if not self.status[0] & STATUS_AVAILABLE or self.status[0] & STATUS_USB_CAPTURE:
+            raise RecordingCheckError("录音区未就绪或麦克风已被 USB 原声录音占用")
+
+    @property
+    def presses(self):
+        return change(self.hardware.presses, self.base_presses, 16)
+
+    async def receive(self, deadline):
+        while (remaining := deadline - self.loop.time()) > 0:
+            try:
+                at, field, data = await asyncio.wait_for(self.events.get(), remaining)
+            except (TimeoutError, asyncio.TimeoutError):
+                break
+            if at < self.armed_at:
+                continue
+            try:
+                if field == "hardware":
+                    self.hardware = parse_hardware(data)
+                    if self.presses == 3 and self.press_at is None:
+                        self.press_at = at
+                elif field == "state":
+                    self.state = parse_state(data)
+                else:
+                    self.status = audio_status(data)
+                    flags, _, clip_id, _ = self.status
+                    if flags & STATUS_RECORDING and self.started_at is None:
+                        self.started_at = at
+                    if not flags & STATUS_BUSY and clip_id > self.clip_id and self.saved_at is None:
+                        self.saved_at = at
+            except InputCheckError as error:
+                raise RecordingCheckError(str(error)) from error
+            self.validate()
+            return True
+        if not self.client.is_connected:
+            raise RecordingCheckError("鼻键录音验收期间蓝牙断开")
+        return False
+
+    def require_recording(self):
+        flags, _, latest_id, error = self.status
+        if error or not flags & STATUS_RECORDING or flags & STATUS_STOPPING or latest_id != self.clip_id:
+            raise RecordingCheckError("在提示停录前，板载录音已结束、开始保存或报告错误")
+
+    async def capture(self, report):
+        report("请在 20 秒内快速双击鼻键（两次按下间隔不超过 400 毫秒），然后松开。")
+        deadline = self.armed_at + NOSE_START_TIMEOUT
+        while await self.receive(deadline):
+            _, _, latest_id, error = self.status
+            if self.presses > 2 or latest_id != self.clip_id:
+                raise RecordingCheckError("开始录音应由两次鼻键按下触发")
+            if self.presses and error and error != self.initial_error:
+                raise RecordingCheckError(f"板载录音报告错误 0x{error:x}")
+            if self.started_at is not None:
+                self.require_recording()
+                deadline = min(deadline, self.started_at + NOSE_REPORT_DELAY)
+                if self.presses == 2 and not self.hardware.flags & NOSE_DOWN and self.state.flags & STATE_RECORDING:
+                    break
+        else:
+            raise RecordingCheckError("未观察到双击鼻键并进入板载录音")
+
+        report("已确认开始录音。请对麦克风说话，等待停录提示。")
+        hold_until = self.loop.time() + NOSE_MIN_RECORDING_TIME
+        while await self.receive(hold_until):
+            self.require_recording()
+            if self.presses != 2:
+                raise RecordingCheckError("在停录提示前收到了额外鼻键按压")
+
+        stop_prompt_at = self.loop.time()
+        report("现在请单击鼻键一次并松开，在 10 秒内提前停止录音。")
+        while await self.receive(stop_prompt_at + NOSE_STOP_TIMEOUT):
+            flags, count, clip_id, error = self.status
+            if self.presses > 3 or (self.press_at is not None and self.press_at < stop_prompt_at):
+                raise RecordingCheckError("停止录音应在提示后只按一次鼻键")
+            if error:
+                raise RecordingCheckError(f"板载录音报告错误 0x{error:x}")
+            if self.saved_at is not None and self.press_at is None:
+                if self.loop.time() - self.saved_at > NOSE_REPORT_DELAY:
+                    raise RecordingCheckError("录音已保存，但未观察到停录鼻键按压")
+                continue
+            if (self.press_at is not None and clip_id > self.clip_id and not flags & STATUS_BUSY
+                    and not self.hardware.flags & NOSE_DOWN and not self.state.flags & STATE_RECORDING):
+                if count != self.count + 1 or self.press_at - self.saved_at > NOSE_REPORT_DELAY:
+                    raise RecordingCheckError("未观察到与单击停录对应的新录音")
+                return count, clip_id, flags, self.press_at - self.started_at
+        raise RecordingCheckError("未观察到单击鼻键提前停录并保存新录音")
 
 
 class WindowReader:
@@ -238,10 +409,10 @@ class WindowReader:
 async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, transfer_mode="block", report=print):
     if transfer_mode not in ("block", "window"):
         raise RecordingCheckError("未知的录音验收传输方式")
-    control, state, status, transfer = (
-        service.get_characteristic(f"{uuid_stem}{number:04x}") for number in (1, 2, 5, 6)
-    )
-    if any(characteristic is None for characteristic in (control, state, status, transfer)):
+    state, status, transfer = (service.get_characteristic(f"{uuid_stem}{number:04x}") for number in (2, 5, 6))
+    nose_mode = seconds is None
+    command_or_diagnostics = service.get_characteristic(f"{uuid_stem}{'0004' if nose_mode else '0001'}")
+    if any(characteristic is None for characteristic in (command_or_diagnostics, state, status, transfer)):
         raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
     if output.exists():
         raise RecordingCheckError(f"输出文件已存在：{output}")
@@ -253,36 +424,49 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
         windows = WindowReader(client, stream)
 
     async def read_status():
-        data = await gatt(client.read_gatt_char(status, use_cached=False), "读取录音状态")
-        if len(data) != 16 or data[0] != 1:
-            raise RecordingCheckError("录音状态包版本或长度无效")
-        _, flags, count, _, latest_id, error = struct.unpack("<BBHIII", data)
-        return flags, count, latest_id, error
+        return audio_status(await gatt(client.read_gatt_char(status, use_cached=False), "读取录音状态"))
 
     async def exchange(request):
         await gatt(client.write_gatt_char(transfer, request, response=True), "请求录音数据")
         return await gatt(client.read_gatt_char(transfer, use_cached=False), "读取录音数据")
 
-    current = await gatt(client.read_gatt_char(state, use_cached=False), "读取当前状态")
-    if len(current) != 17 or current[0] != 1 or current[1] != 0 or current[10] & 0x30:
-        raise RecordingCheckError("板载录音验收需要设备处于待机")
-    flags, _, latest_id, error = await read_status()
-    if not flags & STATUS_AVAILABLE or flags & STATUS_BUSY:
-        raise RecordingCheckError("录音区未就绪或仍在录音和保存")
+    if not nose_mode:
+        current = await gatt(client.read_gatt_char(state, use_cached=False), "读取当前状态")
+        if len(current) != 17 or current[0] != 1 or current[1] != 0 or current[10] & 0x30:
+            raise RecordingCheckError("板载录音验收需要设备处于待机")
+        flags, _, latest_id, error = await read_status()
+        if not flags & STATUS_AVAILABLE or flags & STATUS_BUSY:
+            raise RecordingCheckError("录音区未就绪或仍在录音和保存")
 
     try:
         if windows is not None:
             await windows.subscribe()
-        report(f"开始录制 {seconds} 秒板载录音。")
-        await gatt(client.write_gatt_char(control, struct.pack("<BBH", 1, 9, seconds), response=True), "开始录音")
-        count, clip_id, flags = await wait_for_clip(read_status, latest_id, error, seconds)
+        if nose_mode:
+            async with NoseRecorder(client, state, command_or_diagnostics, status) as recorder:
+                try:
+                    count, clip_id, flags, elapsed = await recorder.capture(report)
+                except (RecordingCheckError, asyncio.CancelledError):
+                    if recorder.started_at is not None and recorder.status[0] & STATUS_RECORDING:
+                        report("如果设备仍在录音，请单击鼻键结束。")
+                    raise
+        else:
+            report(f"开始录制 {seconds} 秒板载录音。")
+            await gatt(client.write_gatt_char(command_or_diagnostics, struct.pack("<BBH", 1, 9, seconds), response=True),
+                       "开始录音")
+            count, clip_id, flags = await wait_for_clip(read_status, latest_id, error, seconds)
         size = await find_clip_size(exchange, count, clip_id)
         metadata = await exchange(struct.pack("<BI", 6 if flags & 0x40 else 3, clip_id))
         if len(metadata) not in (9, 12):
             raise RecordingCheckError("缺少有效录音时长信息")
         samples, rate = struct.unpack_from("<II", metadata)
-        if rate != SAMPLE_RATE or samples != seconds * SAMPLE_RATE:
+        if rate != SAMPLE_RATE or (not nose_mode and samples != seconds * SAMPLE_RATE):
             raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
+        if nose_mode:
+            duration = samples / SAMPLE_RATE
+            if (samples % OPUS_FRAME_SAMPLES or not 1 <= duration < NOSE_RECORDING_LIMIT
+                    or abs(duration - elapsed) > NOSE_DURATION_MARGIN):
+                raise RecordingCheckError(f"录音时长 {duration:.2f} 秒与单击提前停录的观测不符")
+            report(f"观察到双击开始、单击提前停录，板载录音时长 {duration:.2f} 秒。")
 
         if windows is not None:
             report(f"通过 BLE 0007 窗口通知下载录音 {clip_id}，共 {size:,} 字节。")

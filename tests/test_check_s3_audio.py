@@ -13,6 +13,7 @@ import wave
 
 from tools.check_s3 import CheckError, DEVICE_NAME, UUID_STEM, check_ble, main
 from tools.check_s3_audio import RecordingCheckError, find_ffmpeg, verify_decoded_audio, verify_ogg, verify_recording
+from tools.check_s3_inputs import NOSE_DOWN
 
 
 def page(sequence, flags, payload, samples=0, lacing=None):
@@ -138,6 +139,86 @@ class WindowToy(Toy):
         window = self.content[offset:offset + 4096]
         for position in range(0, len(window), 157):
             self.callback(7, struct.pack("<HH", token, position) + window[position:position + 157])
+
+
+class NoseToy(WindowToy):
+    def __init__(self, content, fault=None):
+        super().__init__(content)
+        self.nose_fault = fault
+        self.telemetry = {}
+        self.unsubscribed = []
+        self.messages = []
+
+    def get_characteristic(self, uuid):
+        characteristic = super().get_characteristic(uuid)
+        return None if characteristic == 1 else characteristic
+
+    async def start_notify(self, characteristic, callback):
+        if characteristic == 7:
+            await super().start_notify(characteristic, callback)
+        else:
+            self.telemetry[characteristic] = callback
+
+    async def stop_notify(self, characteristic):
+        self.unsubscribed.append(characteristic)
+        if characteristic == 7:
+            await super().stop_notify(characteristic)
+        else:
+            del self.telemetry[characteristic]
+
+    async def write_gatt_char(self, characteristic, packet, *, response):
+        assert characteristic in (6, 7) and packet[0] in (1, 2, 3, 6), "no control, receipt, or delete writes"
+        await super().write_gatt_char(characteristic, packet, response=response)
+
+    async def read_gatt_char(self, characteristic, *, use_cached):
+        assert not use_cached
+        if characteristic == 2:
+            return self.state_packet(flags=4 if self.nose_fault == "mock" else 0)
+        if characteristic == 4:
+            return self.hardware_packet(0, ready=self.nose_fault != "no nose")
+        if characteristic == 5:
+            return self.status_packet(flags=0xF1 if self.nose_fault == "USB busy" else 0x71)
+        return await super().read_gatt_char(characteristic, use_cached=use_cached)
+
+    @staticmethod
+    def state_packet(*, phase=0, flags=0):
+        return bytes((1, phase)) + bytes(8) + bytes((flags,)) + bytes(6)
+
+    @staticmethod
+    def hardware_packet(presses, *, down=False, ready=True):
+        flags = (0x05 if ready else 0x01) | (NOSE_DOWN if down else 0)
+        return struct.pack("<BBIIHHH", 1, flags, 48_000, 48_000, 42, (0xFFFF + presses) & 0xFFFF, 0)
+
+    @staticmethod
+    def status_packet(*, flags=0x71, clip_id=41, count=1, error=0):
+        return struct.pack("<BBHIII", 1, flags, count, 50_000, clip_id, error)
+
+    def emit(self, channel, data):
+        self.telemetry[channel](channel, data)
+
+    def saved(self, error=0):
+        # The 0005 terminal notification can arrive before the GPIO13 release diagnostic.
+        self.emit(5, self.status_packet(clip_id=42, count=2, error=error))
+        self.emit(2, self.state_packet())
+
+    def report(self, message):
+        self.messages.append(message)
+        if message.startswith("请在 20 秒内快速双击"):
+            if self.nose_fault == "guide":
+                self.emit(4, self.hardware_packet(1))
+                self.emit(2, self.state_packet(phase=1))
+            elif self.nose_fault != "missing presses":
+                self.emit(5, self.status_packet(flags=0x73))
+                self.emit(2, self.state_packet(flags=0x20))
+                if self.nose_fault != "web start":
+                    self.emit(4, self.hardware_packet(2, down=True))
+                    self.emit(4, self.hardware_packet(2))
+        elif message.startswith("已确认开始录音") and self.nose_fault == "premature":
+            self.saved()
+        elif message.startswith("现在请单击鼻键一次"):
+            self.saved(error=0x107 if self.nose_fault == "capture fault" else 0)
+            if self.nose_fault != "web stop":
+                self.emit(4, self.hardware_packet(4 if self.nose_fault == "extra stop press" else 3))
 
 
 class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
@@ -336,7 +417,87 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("经 FFmpeg 解码确认 48,000 个实际样本" in message for message in messages))
 
 
+class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.output = Path(self.enterContext(TemporaryDirectory())) / "capture.opus"
+
+    async def verify(self, toy, *, mode="block", ffmpeg=None):
+        with patch.multiple("tools.check_s3_audio", NOSE_START_TIMEOUT=0.25, NOSE_REPORT_DELAY=0.2,
+                            NOSE_MIN_RECORDING_TIME=0.06, NOSE_STOP_TIMEOUT=0.25):
+            await verify_recording(toy, toy, UUID_STEM, None, self.output, ffmpeg=ffmpeg,
+                                   transfer_mode=mode, report=toy.report)
+
+    async def test_physical_early_stop_downloads_in_either_mode_without_control_writes(self):
+        for mode in ("block", "window"):
+            with self.subTest(mode=mode):
+                toy = NoseToy(windowed_recording())
+                await self.verify(toy, mode=mode)
+                self.assertIn("双击开始、单击提前停录", "\n".join(toy.messages))
+                self.assertEqual(toy.unsubscribed, [5, 4, 2] + ([7] if mode == "window" else []))
+                self.assertEqual(self.output.read_bytes(), toy.content)
+                self.output.unlink()
+
+    async def test_nose_recording_rejects_missing_physical_or_recording_evidence(self):
+        for fault, message in (("mock", "需要实物外设"), ("no nose", "必须均已初始化"),
+                               ("USB busy", "原声录音占用"), ("guide", "进入了引导"),
+                               ("missing presses", "未观察到双击"), ("web start", "未观察到双击"),
+                               ("premature", "在提示停录前"), ("extra stop press", "只按一次"),
+                               ("web stop", "未观察到.*停录"), ("capture fault", "报告错误")):
+            with self.subTest(fault=fault):
+                toy = NoseToy(recording(), fault)
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.verify(toy, mode="window")
+                self.assertEqual(toy.writes, [])
+                self.assertFalse(toy.telemetry)
+                self.assertEqual(toy.unsubscribed, [5, 4, 2, 7])
+                self.assertFalse(self.output.exists())
+
+    async def test_nose_recording_rejects_mismatched_duration_and_corruption_before_publish(self):
+        wrong_duration = NoseToy(recording())
+        wrong_duration.sample_count = 60 * 48_000
+        with self.assertRaisesRegex(RecordingCheckError, "与单击提前停录的观测不符"):
+            await self.verify(wrong_duration)
+        self.assertFalse(self.output.exists())
+
+        damaged = recording()
+        damaged[-1] ^= 1
+        with self.assertRaisesRegex(RecordingCheckError, "CRC"):
+            await self.verify(NoseToy(damaged))
+        self.assertFalse(self.output.exists())
+
+    async def test_nose_window_recording_uses_ffmpeg_before_publish(self):
+        ffmpeg = await asyncio.to_thread(find_ffmpeg)
+        if ffmpeg is None:
+            self.skipTest("FFmpeg needs to be on PATH for an actual decode")
+        with self.assertRaisesRegex(RecordingCheckError, "实际解码样本数不符"):
+            await self.verify(NoseToy(recording()), mode="window", ffmpeg=ffmpeg)
+        self.assertFalse(self.output.exists())
+        toy = NoseToy(windowed_recording())
+        await self.verify(toy, mode="window", ffmpeg=ffmpeg)
+        self.assertIn("经 FFmpeg 解码确认 48,000 个实际样本", "\n".join(toy.messages))
+        self.assertEqual(self.output.read_bytes(), toy.content)
+
+
 class DecoderUnitTests(unittest.TestCase):
+    def test_cli_exposes_nose_mode_and_its_recording_options(self):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "recording.opus"
+            args = ["--nose-record-test", "--output", str(output), "--transfer", "window", "--ffmpeg", "ffmpeg.exe"]
+            with patch("tools.check_s3.find_ffmpeg", return_value=Path("ffmpeg.exe")) as decoder, \
+                 patch("tools.check_s3.check_ble") as ble:
+                self.assertEqual(main(args), 0)
+                decoder.assert_called_once_with(Path("ffmpeg.exe"))
+                ble.assert_awaited_once()
+                self.assertTrue(ble.await_args.kwargs["nose_record_test"])
+                self.assertIsNone(ble.await_args.kwargs["record_test"])
+                self.assertEqual(ble.await_args.kwargs["transfer_mode"], "window")
+            with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
+                for invalid in (["--nose-record-test"], args + ["--record-test", "1"], args + ["--monitor", "1"]):
+                    with self.subTest(invalid=invalid), self.assertRaises(SystemExit) as error:
+                        main(invalid)
+                    self.assertEqual(error.exception.code, 2)
+                ble.assert_not_called()
+
     def test_cli_passes_explicit_or_default_transfer_mode(self):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"

@@ -85,6 +85,8 @@ python .\tools\usb_ota.py --port COM9
 
 默认录音验收走 `0006` 分块读取。要单独验收网页使用的 `0007` 窗口通知，可运行 `python .\tools\check_s3.py --record-test 5 --transfer window --output .\recordings\ble-window-5s.opus`。窗口验收要求每个窗口都按连续偏移收齐。超时、断线或响应数据有误都会使本次验收失败。
 
+要验收鼻键录音手势，断开网页蓝牙，在设备待机时运行 `python .\tools\check_s3.py --nose-record-test --transfer window --output .\recordings\nose-record.opus`。按提示双击鼻键开始，再单击提前停止。命令根据设备的按键和录音状态回报核对本次操作，收齐并校验音频后才写入文件。也可省略 `--transfer window`，使用默认分块下载。
+
 验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
 
 可以用 `python -m unittest discover -s tests -p 'test_usb_ota*.py' -v` 运行模拟串口回归测试。

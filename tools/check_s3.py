@@ -309,7 +309,7 @@ async def read_telemetry(client, characteristics):
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, record_test=None, output=None,
-                    input_test=False, standby_test=False, ffmpeg=None, transfer_mode="block"):
+                    input_test=False, standby_test=False, nose_record_test=False, ffmpeg=None, transfer_mode="block"):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -321,7 +321,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
             return ((advert.local_name or device.name) == DEVICE_NAME
                     and (not address or device.address.casefold() == address.casefold()))
 
-        if (guide_test or record_test or input_test or standby_test) and not address:
+        if (guide_test or record_test or nose_record_test or input_test or standby_test) and not address:
             discovered = await asyncio.wait_for(BleakScanner.discover(timeout=BLE_TIMEOUT, return_adv=True), BLE_TIMEOUT + 2)
             candidates = [device for device, advert in discovered.values() if is_board(device, advert)]
             if len(candidates) > 1:
@@ -347,7 +347,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
                 except GuideCheckError as error:
                     raise CheckError(str(error)) from error
                 return
-            if record_test:
+            if record_test or nose_record_test:
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
                                            transfer_mode=transfer_mode,
@@ -444,6 +444,8 @@ def main(argv=None):
                       help="从待机启动引导，通过 BLE 通知验收阶段时序和震动指令")
     mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
                       help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
+    mode.add_argument("--nose-record-test", action="store_true",
+                      help="按提示双击鼻键开始、单击提前停录，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--input-test", action="store_true",
                       help="按提示操作实物，验收 GPIO13 鼻键、GPIO9 气流和 INMP441 采样")
     mode.add_argument("--standby-test", action="store_true",
@@ -463,22 +465,23 @@ def main(argv=None):
         parser.error("--guide-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.guide_cycles is not None and not args.guide_test:
         parser.error("--guide-cycles 需要 --guide-test")
-    if args.record_test and (args.usb_only or args.monitor):
-        parser.error("--record-test 不能和 --usb-only 或 --monitor 同时使用")
+    audio_check = args.record_test is not None or args.nose_record_test
+    if audio_check and (args.usb_only or args.monitor):
+        parser.error("录音验收不能和 --usb-only 或 --monitor 同时使用")
     if args.input_test and (args.usb_only or args.monitor):
         parser.error("--input-test 不能和 --usb-only 或 --monitor 同时使用")
     if args.standby_test and (args.usb_only or args.monitor):
         parser.error("--standby-test 不能和 --usb-only 或 --monitor 同时使用")
-    if bool(args.record_test) != bool(args.output):
-        parser.error("--record-test 和 --output 必须同时提供")
-    if args.ffmpeg is not None and not args.record_test:
-        parser.error("--ffmpeg 需要 --record-test")
-    if args.transfer is not None and not args.record_test:
-        parser.error("--transfer 需要 --record-test")
+    if audio_check != (args.output is not None):
+        parser.error("--output 需要与 --record-test 或 --nose-record-test 同时提供")
+    if args.ffmpeg is not None and not audio_check:
+        parser.error("--ffmpeg 需要 --record-test 或 --nose-record-test")
+    if args.transfer is not None and not audio_check:
+        parser.error("--transfer 需要 --record-test 或 --nose-record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
     try:
-        ffmpeg = find_ffmpeg(args.ffmpeg) if args.record_test else None
+        ffmpeg = find_ffmpeg(args.ffmpeg) if audio_check else None
     except RecordingCheckError as error:
         parser.error(str(error))
 
@@ -493,7 +496,8 @@ def main(argv=None):
         try:
             asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=args.guide_cycles or 1,
                                   address=args.address, record_test=args.record_test, output=args.output,
-                                  input_test=args.input_test, standby_test=args.standby_test, ffmpeg=ffmpeg,
+                                  input_test=args.input_test, standby_test=args.standby_test,
+                                  nose_record_test=args.nose_record_test, ffmpeg=ffmpeg,
                                   transfer_mode=args.transfer or "block"))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
