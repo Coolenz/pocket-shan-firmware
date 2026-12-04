@@ -437,8 +437,9 @@ static uint32_t check_recording(uint32_t id, uint8_t emotion, unsigned expected_
     assert(length > 0);
 
     audio_store_metadata_t metadata;
-    assert(audio_store_metadata(id, &metadata) == ESP_OK);
+    assert(audio_store_metadata(id, false, &metadata) == ESP_OK);
     assert(metadata.emotion == emotion && metadata.sample_count == expected_frames * FRAME_SAMPLES);
+    assert(!metadata.has_color);
 
     uint8_t *bytes = malloc(length);
     assert(bytes);
@@ -487,11 +488,23 @@ static void check_receipt(uint32_t id, bool expected)
 static void check_color(uint32_t id, const uint8_t expected[3])
 {
     audio_store_metadata_t metadata;
-    assert(audio_store_metadata(id, &metadata) == ESP_OK);
+    assert(audio_store_metadata(id, true, &metadata) == ESP_OK);
     assert(metadata.has_color == (expected != NULL));
     if (expected) {
         assert(memcmp(metadata.rgb, expected, sizeof(metadata.rgb)) == 0);
     }
+}
+
+static void check_metadata_io_retry(void)
+{
+    audio_store_metadata_t metadata;
+    if (!host_fail_at("footer-seek-io")) {
+        assert(audio_store_metadata(2, false, &metadata) == ESP_OK);
+        assert(metadata.sample_count == SHORT_FRAMES * FRAME_SAMPLES && !metadata.has_color);
+    }
+    assert(audio_store_metadata(2, true, &metadata) == ESP_FAIL);
+    check_color(2, recording_color);
+    check_receipt(2, false);
 }
 
 static void check_legacy_sidecar(const char *path, uint8_t emotion)
@@ -718,7 +731,7 @@ static void check_next_recording(uint32_t id)
     finish_task();
     check_idle(id, id, ESP_OK);
     audio_store_metadata_t metadata;
-    assert(audio_store_metadata(id, &metadata) == ESP_OK && metadata.emotion == 0 && !metadata.has_color);
+    assert(audio_store_metadata(id, true, &metadata) == ESP_OK && metadata.emotion == 0 && !metadata.has_color);
     check_no_staging_files();
 }
 
@@ -954,6 +967,12 @@ int main(int argc, char **argv)
         check_capture_prefix();
     } else if (strcmp(argv[1], "capture-fault-at-stop") == 0) {
         check_capture_fault_at_stop();
+    } else if (strcmp(argv[1], "metadata-io") == 0) {
+        check_metadata_io_retry();
+    } else if (strcmp(argv[1], "metadata-truncated") == 0) {
+        audio_store_metadata_t metadata;
+        assert(audio_store_metadata(2, false, &metadata) == ESP_ERR_NOT_FOUND);
+        assert(audio_store_metadata(2, true, &metadata) == ESP_ERR_NOT_FOUND);
     } else if (strcmp(argv[1], "reopen-prefix") == 0) {
         check_idle(2, 2, ESP_OK);
         check_recording(1, 3, NEARLY_FULL_FRAMES);

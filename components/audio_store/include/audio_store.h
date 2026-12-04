@@ -41,8 +41,9 @@ bool audio_store_reserve_update(void);
 void audio_store_release_update(void);
 audio_store_status_t audio_store_status(void);
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count);
-// Returns ESP_ERR_NOT_FOUND for older clips that have no associated metadata.
-esp_err_t audio_store_metadata(uint32_t id, audio_store_metadata_t *metadata);
+// Returns ESP_ERR_NOT_FOUND for clips without matching metadata; storage I/O failures return ESP_FAIL.
+// With include_color, missing or invalid RGB still yields valid base metadata with has_color clear.
+esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata);
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count);
 // Confirms receipt of the complete file. The clip and its recording metadata stay on the board.
 esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes);

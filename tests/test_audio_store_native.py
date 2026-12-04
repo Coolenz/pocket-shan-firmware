@@ -90,6 +90,15 @@ class AudioStoreNativeTests(unittest.TestCase):
                 run(directory, scenario, fault=fault)
                 self.assertEqual((capture.read_bytes(), intent.read_bytes()), before)
 
+            directory = seeded_store("metadata-io")
+            run(directory, "retry")
+            for fault in ("rgb-open-io", "rgb-read-io", "rgb-close-io", "footer-seek-io"):
+                with self.subTest(metadata_fault=fault):
+                    run(directory, "metadata-io", fault=fault)
+            clip = directory / "audio" / "00000002.opus"
+            clip.write_bytes(clip.read_bytes()[:10])
+            run(directory, "metadata-truncated")
+
             for phase in ("before-intent", "after-intent", "after-metadata", "after-color", "after-audio"):
                 with self.subTest(phase=phase):
                     directory = stage(phase, phase)

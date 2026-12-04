@@ -9,6 +9,8 @@ static uint32_t current_session;
 static command_t pending;
 static bool queued;
 static unsigned record_starts, record_stops;
+static unsigned metadata_color_reads;
+static esp_err_t metadata_color_result;
 static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
 static unsigned feed_updates;
 static bool board_running, board_recording;
@@ -286,7 +288,19 @@ audio_store_status_t audio_store_status(void)
 }
 esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max, size_t *count) { abort(); }
 esp_err_t audio_store_read(uint32_t id, uint32_t offset, uint8_t *data, size_t capacity, size_t *count) { abort(); }
-esp_err_t audio_store_metadata(uint32_t id, audio_store_metadata_t *metadata) { abort(); }
+esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata)
+{
+    assert(id == 42);
+    if (include_color) {
+        ++metadata_color_reads;
+        if (metadata_color_result != ESP_OK) {
+            return metadata_color_result;
+        }
+    }
+    *metadata = (audio_store_metadata_t){ .sample_count = BSP_MIC_SAMPLE_RATE, .emotion = TOY_HAPPY,
+                                          .has_color = include_color, .rgb = {0, 255, 117} };
+    return ESP_OK;
+}
 esp_err_t audio_store_acknowledge(uint32_t id, uint32_t bytes) { abort(); }
 esp_err_t audio_store_delete(uint32_t id) { abort(); }
 bool audio_store_reserve_update(void) { abort(); }
@@ -596,6 +610,26 @@ static void check_capture_between_polls(bool captured)
     board_running = false;
 }
 
+static void check_audio_metadata_transfer(void)
+{
+    const uint8_t legacy[] = {TRANSFER_METADATA, 42, 0, 0, 0};
+    const uint8_t color[] = {TRANSFER_METADATA_COLOR, 42, 0, 0, 0};
+    const uint8_t expected[] = {0x80, 0xbb, 0, 0, 0x80, 0xbb, 0, 0, TOY_HAPPY, 0, 255, 117};
+    uint8_t reply[AUDIO_METADATA_COLOR_LEN];
+    size_t count;
+
+    metadata_color_result = ESP_FAIL;
+    assert(transfer_audio(legacy, sizeof(legacy), reply, sizeof(reply), &count) == ESP_OK);
+    assert(count == AUDIO_METADATA_LEN && memcmp(reply, expected, count) == 0 && !metadata_color_reads);
+    count = SIZE_MAX;
+    assert(transfer_audio(color, sizeof(color), reply, sizeof(reply), &count) == ESP_FAIL);
+    assert(count == SIZE_MAX && metadata_color_reads == 1);
+
+    metadata_color_result = ESP_OK;
+    assert(transfer_audio(color, sizeof(color), reply, sizeof(reply), &count) == ESP_OK);
+    assert(count == sizeof(expected) && memcmp(reply, expected, count) == 0 && metadata_color_reads == 2);
+}
+
 int main(void)
 {
     commands = &pending;
@@ -677,6 +711,7 @@ int main(void)
     check_capture_between_polls(false);
     check_archive_startup();
     check_restart_finishes_current_breath();
+    check_audio_metadata_transfer();
     puts("App control passed: stale text and binary commands do not affect ongoing activities or start a new one");
     puts("Feed control passed: tagged results, busy and expired waits, and nose recording priority");
     puts("Guide stop passed: BLE and nose retain the deadline sample once, with stop haptics and history replay");

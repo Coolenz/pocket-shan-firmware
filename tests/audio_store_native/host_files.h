@@ -40,9 +40,27 @@ static inline void host_crash_at(const char *point)
 }
 
 static FILE *host_final_marker_file;
+static FILE *host_color_file;
+static FILE *host_footer_file;
+static FILE *host_failed_read;
+static bool host_metadata_failed;
+
+static inline bool host_metadata_fault(const char *point)
+{
+    if (host_metadata_failed || !host_fail_at(point)) {
+        return false;
+    }
+    host_metadata_failed = true;
+    errno = EIO;
+    return true;
+}
 
 static inline FILE *host_fopen(const char *path, const char *mode)
 {
+    const bool reading_color = strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.rgb") == 0;
+    if (reading_color && host_metadata_fault("rgb-open-io")) {
+        return NULL;
+    }
     const bool writing_marker = *mode == 'w' && strcmp(path, "/audio/commit.tmp") == 0;
     if (writing_marker) {
         host_crash_at("before-intent");
@@ -71,21 +89,62 @@ static inline FILE *host_fopen(const char *path, const char *mode)
     if (writing_marker) {
         host_final_marker_file = file;
     }
+    if (reading_color) {
+        host_color_file = file;
+    }
+    if (strcmp(mode, "rb") == 0 && strcmp(path, "/audio/00000002.opus") == 0) {
+        host_footer_file = file;
+    }
     return file;
 }
 
 static inline int host_fclose(FILE *file)
 {
     const bool final_marker = file == host_final_marker_file;
+    const bool color_file = file == host_color_file;
     if (final_marker) {
         host_final_marker_file = NULL;
+    }
+    if (color_file) {
+        host_color_file = NULL;
+    }
+    if (file == host_footer_file) {
+        host_footer_file = NULL;
+    }
+    if (file == host_failed_read) {
+        host_failed_read = NULL;
     }
     const int result = fclose(file);
     if (result == 0 && final_marker && host_fail_at("marker-close-error-after-write")) {
         errno = EIO;
         return EOF;
     }
+    if (result == 0 && color_file && host_metadata_fault("rgb-close-io")) {
+        return EOF;
+    }
     return result;
+}
+
+static inline size_t host_fread(void *bytes, size_t size, size_t count, FILE *file)
+{
+    if (file == host_color_file && host_metadata_fault("rgb-read-io")) {
+        host_failed_read = file;
+        return 0;
+    }
+    return fread(bytes, size, count, file);
+}
+
+static inline int host_ferror(FILE *file)
+{
+    return file == host_failed_read ? 1 : ferror(file);
+}
+
+static inline int host_fseek(FILE *file, long offset, int origin)
+{
+    if (file == host_footer_file && origin == SEEK_END && offset < 0 && host_metadata_fault("footer-seek-io")) {
+        return -1;
+    }
+    return fseek(file, offset, origin);
 }
 
 static inline size_t host_fwrite(const void *bytes, size_t size, size_t count, FILE *file)
@@ -175,6 +234,10 @@ static inline int host_unlink(const char *path)
 
 #define fopen(path, mode) host_fopen(path, mode)
 #define fclose(file) host_fclose(file)
+#define fread(bytes, size, count, file) host_fread(bytes, size, count, file)
+#undef ferror
+#define ferror(file) host_ferror(file)
+#define fseek(file, offset, origin) host_fseek(file, offset, origin)
 #define fwrite(bytes, size, count, file) host_fwrite(bytes, size, count, file)
 #define opendir(path) opendir(host_path(path))
 #define stat(path, info) stat(host_path(path), info)

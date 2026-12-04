@@ -186,8 +186,9 @@ static esp_err_t transfer_audio(const uint8_t *packet, size_t length, uint8_t *d
     }
     if (length == 5 && (packet[0] == TRANSFER_METADATA || packet[0] == TRANSFER_METADATA_COLOR) &&
         capacity >= AUDIO_METADATA_LEN) {
+        const bool include_color = packet[0] == TRANSFER_METADATA_COLOR;
         audio_store_metadata_t metadata;
-        const esp_err_t result = audio_store_metadata(read_u32(packet + 1), &metadata);
+        const esp_err_t result = audio_store_metadata(read_u32(packet + 1), include_color, &metadata);
         if (result == ESP_ERR_NOT_FOUND) {
             *count = 0;
             return ESP_OK;
@@ -199,7 +200,7 @@ static esp_err_t transfer_audio(const uint8_t *packet, size_t length, uint8_t *d
         write_u32(data + 4, BSP_MIC_SAMPLE_RATE);
         data[8] = metadata.emotion;
         *count = AUDIO_METADATA_LEN;
-        if (packet[0] == TRANSFER_METADATA_COLOR && metadata.has_color) {
+        if (include_color && metadata.has_color) {
             if (capacity < AUDIO_METADATA_COLOR_LEN) {
                 return ESP_ERR_INVALID_SIZE;
             }

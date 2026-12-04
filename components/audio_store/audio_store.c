@@ -1177,27 +1177,30 @@ esp_err_t audio_store_list(unsigned skip, audio_store_clip_t *clips, size_t max,
     return result;
 }
 
-static bool read_clip_color(uint32_t id, const uint8_t base[METADATA_BYTES], uint8_t rgb[3])
+static esp_err_t read_clip_color(uint32_t id, const uint8_t base[METADATA_BYTES], audio_store_metadata_t *metadata)
 {
     char path[32];
     color_path(path, id);
     FILE *file = fopen(path, "rb");
     if (!file) {
-        return false;
+        return errno == ENOENT ? ESP_OK : ESP_FAIL;
     }
     uint8_t bytes[COLOR_BYTES];
-    const bool read_ok = fread(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && fgetc(file) == EOF && !ferror(file);
-    fclose(file);
-    // The primary metadata has already been verified against the file's final page.
-    if (!read_ok || bytes[0] != COLOR_VERSION || memcmp(bytes + 1, base + 1, METADATA_BYTES - 1) != 0 ||
-        read_le_u32(bytes + COLOR_CRC_OFFSET) != ogg_crc32(bytes, COLOR_CRC_OFFSET)) {
-        return false;
+    const bool complete = fread(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && fgetc(file) == EOF;
+    const bool read_error = ferror(file);
+    if (fclose(file) != 0 || read_error) {
+        return ESP_FAIL;
     }
-    memcpy(rgb, bytes + METADATA_BYTES, COLOR_CRC_OFFSET - METADATA_BYTES);
-    return true;
+    // The primary metadata has already been verified against the file's final page.
+    if (complete && bytes[0] == COLOR_VERSION && memcmp(bytes + 1, base + 1, METADATA_BYTES - 1) == 0 &&
+        read_le_u32(bytes + COLOR_CRC_OFFSET) == ogg_crc32(bytes, COLOR_CRC_OFFSET)) {
+        memcpy(metadata->rgb, bytes + METADATA_BYTES, sizeof(metadata->rgb));
+        metadata->has_color = true;
+    }
+    return ESP_OK;
 }
 
-static esp_err_t read_clip_metadata(uint32_t id, audio_store_metadata_t *metadata)
+static esp_err_t read_clip_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata)
 {
     if (!metadata || id == 0) {
         return ESP_ERR_INVALID_ARG;
@@ -1217,9 +1220,12 @@ static esp_err_t read_clip_metadata(uint32_t id, audio_store_metadata_t *metadat
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
     uint8_t bytes[METADATA_BYTES];
-    const bool read_ok = fread(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && fgetc(file) == EOF && !ferror(file);
-    fclose(file);
-    if (!read_ok || bytes[0] != METADATA_VERSION) {
+    const bool complete = fread(bytes, 1, sizeof(bytes), file) == sizeof(bytes) && fgetc(file) == EOF;
+    const bool metadata_read_error = ferror(file);
+    if (fclose(file) != 0 || metadata_read_error) {
+        return ESP_FAIL;
+    }
+    if (!complete || bytes[0] != METADATA_VERSION) {
         return ESP_ERR_INVALID_RESPONSE;
     }
     const uint16_t tail_size = bytes[2] | (uint16_t)bytes[3] << 8;
@@ -1228,17 +1234,26 @@ static esp_err_t read_clip_metadata(uint32_t id, audio_store_metadata_t *metadat
     }
 
     clip_path(path, id);
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+    }
+    if (info.st_size < tail_size) {
+        return ESP_ERR_NOT_FOUND;
+    }
     file = fopen(path, "rb");
     if (!file) {
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
     uint8_t header[OGG_HEADER_BYTES];
-    const bool matched = fseek(file, -(long)tail_size, SEEK_END) == 0 &&
-                         fread(header, 1, sizeof(header), file) == sizeof(header) &&
-                         memcmp(header, "OggS", 4) == 0 && (header[5] & OGG_END_OF_STREAM) != 0 &&
-                         read_le_u32(header + OGG_CRC_OFFSET) == read_le_u32(bytes + 4);
-    fclose(file);
-    if (!matched) {
+    const bool read_footer = fseek(file, -(long)tail_size, SEEK_END) == 0 &&
+                             fread(header, 1, sizeof(header), file) == sizeof(header);
+    const bool footer_read_error = ferror(file);
+    if (fclose(file) != 0 || !read_footer || footer_read_error) {
+        return ESP_FAIL;
+    }
+    if (memcmp(header, "OggS", 4) != 0 || !(header[5] & OGG_END_OF_STREAM) ||
+        read_le_u32(header + OGG_CRC_OFFSET) != read_le_u32(bytes + 4)) {
         return ESP_ERR_NOT_FOUND;
     }
     const uint32_t samples = read_le_u32(header + OGG_GRANULE_OFFSET);
@@ -1247,14 +1262,13 @@ static esp_err_t read_clip_metadata(uint32_t id, audio_store_metadata_t *metadat
         return ESP_ERR_INVALID_RESPONSE;
     }
     *metadata = (audio_store_metadata_t){ .sample_count = samples, .emotion = bytes[1] };
-    metadata->has_color = read_clip_color(id, bytes, metadata->rgb);
-    return ESP_OK;
+    return include_color ? read_clip_color(id, bytes, metadata) : ESP_OK;
 }
 
-esp_err_t audio_store_metadata(uint32_t id, audio_store_metadata_t *metadata)
+esp_err_t audio_store_metadata(uint32_t id, bool include_color, audio_store_metadata_t *metadata)
 {
     xSemaphoreTake(clip_files_lock, portMAX_DELAY);
-    const esp_err_t result = read_clip_metadata(id, metadata);
+    const esp_err_t result = read_clip_metadata(id, include_color, metadata);
     xSemaphoreGive(clip_files_lock);
     return result;
 }
