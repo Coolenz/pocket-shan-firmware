@@ -11,6 +11,9 @@ const missingPressure = -32768;
 const airflowSources = ['无', 'SDP31 压差', 'GPIO DO', '麦克风'];
 const guideStateSilenceMs = 1500;
 const guideStateRetryDelays = [500, 1000];
+const gattRequestTimeoutMs = 8000;
+const gattHandshakeTimeoutMs = 12000;
+const gattRequestMethods = new Set(['readValue', 'writeValueWithResponse', 'startNotifications', 'stopNotifications']);
 const observationHistory = globalThis.zhihuDeviceHistory;
 const observations = observationHistory?.store;
 const observationDate = new Intl.DateTimeFormat(undefined, {dateStyle: 'short', timeStyle: 'short'});
@@ -503,16 +506,17 @@ function linkActive(link) {
   return Boolean(link && session?.link === link);
 }
 
-function endLink(current, resumeDownload) {
+function endLink(current, resumeDownload, reason = new Error('蓝牙连接已断开')) {
   const link = current.link;
   if (!link) return;
   current.link = undefined;
   current.command = undefined;
+  clearTimeout(link.handshakeTimer);
   clearTimeout(link.guideStateTimer);
   link.retained?.stop();
   link.breathTail?.stop();
   showRetainedHistory('idle');
-  link.controller.abort();
+  link.controller.abort(reason);
   for (const [source, listener] of link.listeners) {
     source.removeEventListener('characteristicvaluechanged', listener);
   }
@@ -690,17 +694,65 @@ function retryLink(current, error) {
   }
 }
 
+function interruptLink(current, link, error) {
+  if (session !== current || current.link !== link) return;
+  endLink(current, current.connectedOnce, error);
+  current.device.gatt.disconnect();
+  renderPeripherals();
+  el('recording-indicator').hidden = true;
+  retryLink(current, error);
+  if (session === current && error) feedback(error.message);
+}
+
+function runGattRequest(link, operation) {
+  if (!linkActive(link) || !link.current.device.gatt.connected) {
+    return Promise.reject(new Error('蓝牙连接已断开'));
+  }
+  const timer = link.current.command ? setTimeout(() => {
+    interruptLink(link.current, link, new Error('蓝牙请求超时，正在重连。'));
+  }, gattRequestTimeoutMs) : undefined;
+  const work = Promise.resolve().then(() => {
+    if (!linkActive(link)) throw link.controller.signal.reason;
+    return operation();
+  });
+  return untilLinkEnds(link, work).finally(() => clearTimeout(timer));
+}
+
+function monitoredService(link, service) {
+  const characteristics = new WeakMap();
+  return {
+    async getCharacteristic(uuid) {
+      const source = await runGattRequest(link, () => service.getCharacteristic(uuid));
+      if (!source) return source;
+      if (!characteristics.has(source)) {
+        characteristics.set(source, new Proxy(source, {
+          get(target, key) {
+            const value = Reflect.get(target, key, target);
+            if (typeof value !== 'function') return value;
+            if (gattRequestMethods.has(key)) return (...args) => runGattRequest(link, () => value.apply(target, args));
+            return value.bind(target);
+          },
+        }));
+      }
+      return characteristics.get(source);
+    },
+  };
+}
+
 async function attach(current) {
   if (session !== current || current.link) return;
-  const link = { controller: new AbortController(), listeners: [], queue: Promise.resolve(), pendingWrites: 0 };
+  const link = { current, controller: new AbortController(), listeners: [], queue: Promise.resolve(), pendingWrites: 0 };
   current.link = link;
+  link.handshakeTimer = setTimeout(() => interruptLink(current, link, new Error('蓝牙连接超时，正在重试。')),
+    gattHandshakeTimeoutMs);
   try {
     const gatt = await current.device.gatt.connect();
     if (!linkActive(link)) {
-      if (session?.device !== current.device) gatt.disconnect();
+      if (session?.device !== current.device || !session.link) gatt.disconnect();
       return;
     }
-    const primary = await gatt.getPrimaryService(service);
+    link.transportConnected = true;
+    const primary = monitoredService(link, await runGattRequest(link, () => gatt.getPrimaryService(service)));
     if (!linkActive(link)) return;
     const command = await primary.getCharacteristic(characteristic(1));
     if (!linkActive(link)) return;
@@ -728,6 +780,7 @@ async function attach(current) {
     await observeOptionalDiagnostic(primary, link, 'f', (data) => renderEmotionProfile(link, data));
     if (!linkActive(link)) return;
     if (!gatt.connected) throw new Error('蓝牙链路已断开');
+    clearTimeout(link.handshakeTimer);
     current.command = command;
     current.connectedOnce = true;
     feedback();
@@ -752,10 +805,7 @@ async function attach(current) {
       });
     }
   } catch (error) {
-    if (!linkActive(link)) return;
-    endLink(current, current.connectedOnce);
-    current.device.gatt.disconnect();
-    retryLink(current, error);
+    interruptLink(current, link, error);
   }
 }
 
@@ -767,11 +817,9 @@ el('connect').addEventListener('click', async () => {
     const device = await navigator.bluetooth.requestDevice({ filters: [{ name: 'Zhihu-S3' }], optionalServices: [service] });
     const current = { device, attempts: 0 };
     current.onDisconnect = () => {
-      if (session !== current || !current.link || current.device.gatt.connected) return;
-      endLink(current, current.connectedOnce);
-      renderPeripherals();
-      el('recording-indicator').hidden = true;
-      retryLink(current);
+      const link = current.link;
+      if (!link?.transportConnected || current.device.gatt.connected) return;
+      interruptLink(current, link);
     };
     device.addEventListener('gattserverdisconnected', current.onDisconnect);
     session = current;
@@ -796,11 +844,16 @@ function enqueueGatt(operation, link = session?.link) {
     return operation();
   });
   link.queue = result.catch(() => {});
+  return untilLinkEnds(link, result);
+}
+
+function untilLinkEnds(link, work) {
   return new Promise((resolve, reject) => {
     const signal = link.controller.signal;
-    const disconnected = () => reject(new Error('蓝牙连接已断开'));
-    signal.addEventListener('abort', disconnected, { once: true });
-    result.then(
+    const disconnected = () => reject(signal.reason);
+    if (signal.aborted) disconnected();
+    else signal.addEventListener('abort', disconnected, { once: true });
+    work.then(
       (value) => {
         signal.removeEventListener('abort', disconnected);
         if (linkActive(link)) resolve(value);
