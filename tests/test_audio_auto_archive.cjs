@@ -121,7 +121,7 @@ function checkpointFixture({ failAppend = false } = {}) {
 
 function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiveUnavailable = false,
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
-  onCommand = async () => {} } = {}) {
+  onCommand = async () => {}, readDeletion = async () => undefined } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -330,7 +330,9 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
         }
       }
     };
-    const characteristics = new Map([[5, status], [6, transfer], [9, new Control()]]);
+    const deletion = new Control();
+    deletion.readValue = readDeletion;
+    const characteristics = new Map([[5, status], [6, transfer], [9, deletion]]);
     if (!legacy) characteristics.set(7, stream);
     await panel.connect({ async getCharacteristic(id) {
       setupLookups.push(id);
@@ -1309,4 +1311,69 @@ test('an older link receipt and cached copy never authorize deletion on reconnec
   assert.deepEqual(panel.windows.slice(3), [[7, 0], [7, 4096], [7, 8192]]);
   assert.equal(panel.el('audio-delete').disabled, false);
   assert.equal(panel.archive.length, 1);
+});
+
+function deletionReport(state, id = 0, token = 0) {
+  const result = new DataView(new ArrayBuffer(14));
+  result.setUint8(0, 1);
+  result.setUint8(1, state);
+  result.setUint32(2, id, true);
+  result.setUint32(6, token, true);
+  return result;
+}
+
+test('cleanup readback opens physical confirmation after its waiting notification is lost', async () => {
+  const timers = controlledTimers();
+  let report = deletionReport(0);
+  let reads = 0;
+  const panel = makePanel({ timers, async readDeletion() { reads++; return report; } });
+  panel.files.set(7, recording(0xde));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  const cancel = panel.el('audio-delete-cancel');
+  await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+  await remove.emit('click');
+  await until(() => [...timers.pending.values()].includes(500), 'waiting readback should be retried');
+  assert.equal(cancel.hidden, true);
+  const token = view(Uint8Array.from(panel.commands[0])).getUint32(6, true);
+  report = deletionReport(1, 7, token ^ 1);
+  timers.fire(500);
+  await until(() => [...timers.pending.values()].includes(1500), 'unrelated report should not end the readback');
+  assert.equal(cancel.hidden, true);
+  report = deletionReport(1, 7, token);
+  timers.fire(1500);
+  await until(() => !cancel.disabled, 'matched waiting state should open instructions and cancellation');
+  assert.equal(reads, 3);
+  assert.match(panel.el('audio-delete-status').textContent, /15 秒内完成确认/);
+  assert.deepEqual(panel.commands.map((packet) => packet[1]), [14]);
+
+  report = deletionReport(3, 7, token);
+  await cancel.emit('click');
+  await until(() => panel.el('audio-delete-status').textContent === '已取消删除。', 'cancellation should finish');
+  assert.deepEqual(panel.commands.map((packet) => packet[1]), [14, 15]);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(panel.archive[0].id, 7);
+});
+
+test('cleanup polling stops on disconnect and cannot prompt confirmation on the new link', async () => {
+  const timers = controlledTimers();
+  let report = deletionReport(0);
+  let reads = 0;
+  const panel = makePanel({ timers, async readDeletion() { reads++; return report; } });
+  panel.files.set(7, recording(0xdf));
+  await panel.connect();
+  const remove = panel.el('audio-delete');
+  await until(() => !remove.disabled, 'local copy and device receipt must permit cleanup');
+  await remove.emit('click');
+  await until(() => [...timers.pending.values()].includes(500), 'waiting readback should be retried');
+  panel.disconnect();
+  assert.equal([...timers.pending.values()].includes(500), false);
+  const token = view(Uint8Array.from(panel.commands[0])).getUint32(6, true);
+  report = deletionReport(1, 7, token);
+  await panel.connect();
+  await until(() => reads === 2, 'one read on the new link can still retrieve a terminal result');
+  assert.equal(panel.el('audio-delete-cancel').hidden, true);
+  assert.match(panel.el('audio-delete-status').textContent, /重连后查看删除结果/);
+  assert.equal([...timers.pending.values()].includes(500), false);
+  assert.deepEqual(panel.commands.map((packet) => packet[1]), [14]);
 });
