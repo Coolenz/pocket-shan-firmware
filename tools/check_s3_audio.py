@@ -3,6 +3,7 @@
 import asyncio
 import io
 from pathlib import Path
+from secrets import randbits
 import shutil
 import struct
 import subprocess
@@ -17,6 +18,8 @@ PCM_SAMPLE_BYTES = 2
 WAV_OUTPUT_MARGIN = 64 * 1024
 STATUS_AVAILABLE = 1
 STATUS_BUSY = 2 | 4
+WINDOW_BYTES = 4096
+WINDOW_HEADER_BYTES = 4
 
 
 class RecordingCheckError(Exception):
@@ -114,7 +117,7 @@ def verify_decoded_audio(ffmpeg, content, samples):
 async def gatt(awaitable, label):
     try:
         return await asyncio.wait_for(awaitable, GATT_TIMEOUT)
-    except TimeoutError as error:
+    except (TimeoutError, asyncio.TimeoutError) as error:
         raise RecordingCheckError(f"{label}超时") from error
 
 
@@ -152,7 +155,89 @@ async def find_clip_size(exchange, count, clip_id):
     raise RecordingCheckError(f"录音目录找不到刚保存的编号 {clip_id}")
 
 
-async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, report=print):
+class WindowReader:
+    def __init__(self, client, characteristic):
+        self.client = client
+        self.characteristic = characteristic
+        self.loop = asyncio.get_running_loop()
+        self.token = randbits(16)
+        self.active = True
+        self.pending = None
+
+    async def subscribe(self):
+        await gatt(self.client.start_notify(self.characteristic, self.notify), "订阅 0007 录音窗口")
+
+    def notify(self, _characteristic, data):
+        if self.active:
+            self.loop.call_soon_threadsafe(self.receive, bytes(data))
+
+    def receive(self, data):
+        pending = self.pending
+        if not self.active or not self.client.is_connected or pending is None or pending.done() or len(data) < 2:
+            return
+        token, = struct.unpack_from("<H", data)
+        if token != self.token:
+            return
+        if len(data) < WINDOW_HEADER_BYTES:
+            pending.set_result("0007 窗口通知头不完整")
+            return
+        offset, = struct.unpack_from("<H", data, 2)
+        chunk = data[WINDOW_HEADER_BYTES:]
+        if offset == 0xFFFF:
+            pending.set_result("设备报告 0007 窗口读取失败")
+        elif offset != len(self.window) or not 0 < len(chunk) <= self.length - len(self.window):
+            pending.set_result("0007 窗口通知的偏移或数据长度不符")
+        else:
+            self.window.extend(chunk)
+            if len(self.window) == self.length:
+                pending.set_result(None)
+
+    async def write_and_wait(self, request, pending):
+        await self.client.write_gatt_char(self.characteristic, request, response=True)
+        return await pending
+
+    async def read(self, clip_id, size):
+        content = bytearray()
+        while len(content) < size:
+            if not self.client.is_connected:
+                raise RecordingCheckError("蓝牙在 0007 录音传输期间断开")
+            offset = len(content)
+            self.token = (self.token + 1) & 0xFFFF
+            self.length = min(WINDOW_BYTES, size - offset)
+            self.window = bytearray()
+            # A notification can reach the client before the GATT write response.
+            pending = self.pending = self.loop.create_future()
+            request = struct.pack("<BIIH", 2, clip_id, offset, self.token)
+            try:
+                error = await asyncio.wait_for(self.write_and_wait(request, pending), GATT_TIMEOUT)
+                if error is not None:
+                    raise RecordingCheckError(f"{error}（文件偏移 {offset}）")
+                if not self.client.is_connected:
+                    raise RecordingCheckError("蓝牙在 0007 录音传输期间断开")
+                content.extend(self.window)
+            except (TimeoutError, asyncio.TimeoutError) as error:
+                if not self.client.is_connected:
+                    raise RecordingCheckError("蓝牙在 0007 录音传输期间断开") from error
+                raise RecordingCheckError(f"等待 0007 窗口超时（文件偏移 {offset}）") from error
+            finally:
+                self.pending = None
+                if not pending.done():
+                    pending.cancel()
+        return content
+
+    async def close(self):
+        self.active = False
+        if self.client.is_connected:
+            try:
+                await gatt(self.client.stop_notify(self.characteristic), "取消订阅 0007 录音窗口")
+            except Exception:
+                # The caller closes the BLE connection after the acceptance run.
+                pass
+
+
+async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpeg=None, transfer_mode="block", report=print):
+    if transfer_mode not in ("block", "window"):
+        raise RecordingCheckError("未知的录音验收传输方式")
     control, state, status, transfer = (
         service.get_characteristic(f"{uuid_stem}{number:04x}") for number in (1, 2, 5, 6)
     )
@@ -160,6 +245,12 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
         raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
     if output.exists():
         raise RecordingCheckError(f"输出文件已存在：{output}")
+    windows = None
+    if transfer_mode == "window":
+        stream = service.get_characteristic(f"{uuid_stem}0007")
+        if stream is None:
+            raise RecordingCheckError("固件未提供 0007 录音窗口特征")
+        windows = WindowReader(client, stream)
 
     async def read_status():
         data = await gatt(client.read_gatt_char(status, use_cached=False), "读取录音状态")
@@ -179,24 +270,34 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
     if not flags & STATUS_AVAILABLE or flags & STATUS_BUSY:
         raise RecordingCheckError("录音区未就绪或仍在录音和保存")
 
-    report(f"开始录制 {seconds} 秒板载录音。")
-    await gatt(client.write_gatt_char(control, struct.pack("<BBH", 1, 9, seconds), response=True), "开始录音")
-    count, clip_id, flags = await wait_for_clip(read_status, latest_id, error, seconds)
-    size = await find_clip_size(exchange, count, clip_id)
-    metadata = await exchange(struct.pack("<BI", 6 if flags & 0x40 else 3, clip_id))
-    if len(metadata) not in (9, 12):
-        raise RecordingCheckError("缺少有效录音时长信息")
-    samples, rate = struct.unpack_from("<II", metadata)
-    if rate != SAMPLE_RATE or samples != seconds * SAMPLE_RATE:
-        raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
+    try:
+        if windows is not None:
+            await windows.subscribe()
+        report(f"开始录制 {seconds} 秒板载录音。")
+        await gatt(client.write_gatt_char(control, struct.pack("<BBH", 1, 9, seconds), response=True), "开始录音")
+        count, clip_id, flags = await wait_for_clip(read_status, latest_id, error, seconds)
+        size = await find_clip_size(exchange, count, clip_id)
+        metadata = await exchange(struct.pack("<BI", 6 if flags & 0x40 else 3, clip_id))
+        if len(metadata) not in (9, 12):
+            raise RecordingCheckError("缺少有效录音时长信息")
+        samples, rate = struct.unpack_from("<II", metadata)
+        if rate != SAMPLE_RATE or samples != seconds * SAMPLE_RATE:
+            raise RecordingCheckError(f"录音样本数或采样率异常（{samples} 样本，{rate} Hz）")
 
-    report(f"通过 BLE 下载录音 {clip_id}，共 {size:,} 字节。")
-    content = bytearray()
-    while len(content) < size:
-        block = await exchange(struct.pack("<BII", 2, clip_id, len(content)))
-        if not 0 < len(block) <= min(512, size - len(content)):
-            raise RecordingCheckError("录音数据块长度异常")
-        content.extend(block)
+        if windows is not None:
+            report(f"通过 BLE 0007 窗口通知下载录音 {clip_id}，共 {size:,} 字节。")
+            content = await windows.read(clip_id, size)
+        else:
+            report(f"通过 BLE 0006 分块读取下载录音 {clip_id}，共 {size:,} 字节。")
+            content = bytearray()
+            while len(content) < size:
+                block = await exchange(struct.pack("<BII", 2, clip_id, len(content)))
+                if not 0 < len(block) <= min(512, size - len(content)):
+                    raise RecordingCheckError("录音数据块长度异常")
+                content.extend(block)
+    finally:
+        if windows is not None:
+            await windows.close()
     verify_ogg(content, samples)
     if ffmpeg is not None:
         await asyncio.to_thread(verify_decoded_audio, ffmpeg, content, samples)

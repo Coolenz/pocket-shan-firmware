@@ -4,12 +4,14 @@ import io
 from pathlib import Path
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 import wave
 
-from tools.check_s3 import UUID_STEM, main
+from tools.check_s3 import CheckError, DEVICE_NAME, UUID_STEM, check_ble, main
 from tools.check_s3_audio import RecordingCheckError, find_ffmpeg, verify_decoded_audio, verify_ogg, verify_recording
 
 
@@ -33,6 +35,14 @@ def opus_head(pre_skip=0):
 def recording(*, end_flags=4, end_samples=48_000, pre_skip=0):
     return (opus_head(pre_skip) +
             page(1, 0, b"OpusTags" + bytes(8)) + page(2, end_flags, b"\xf8\xff\xfe", end_samples))
+
+
+def windowed_recording():
+    vendor = b"x" * 8500
+    tags = b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + bytes(4)
+    segments, last = divmod(len(tags), 255)
+    return (opus_head() + page(1, 0, tags, lacing=[255] * segments + [last]) +
+            page(2, 4, b"\xf8\xff\xfe" * 50, 48_000, [3] * 50))
 
 
 class Toy:
@@ -71,20 +81,84 @@ class Toy:
         return self.content[offset:offset + 73]
 
 
+class WindowToy(Toy):
+    def __init__(self, content, *, fault=None, fault_offset=0):
+        super().__init__(content)
+        self.fault = fault
+        self.fault_offset = fault_offset
+        self.tokens = []
+        self.actions = []
+        self.is_connected = True
+        self.statuses = iter(((0x71, 1, 41, 0), (0x71, 2, 42, 0)))
+
+    def get_characteristic(self, uuid):
+        characteristic = super().get_characteristic(uuid)
+        if characteristic == 7 and self.fault == "missing characteristic":
+            return None
+        return characteristic
+
+    async def start_notify(self, characteristic, callback):
+        assert characteristic == 7 and not self.writes
+        self.actions.append("subscribe")
+        self.callback = callback
+        if self.fault == "subscribe":
+            raise TimeoutError
+
+    async def stop_notify(self, characteristic):
+        assert characteristic == 7
+        self.actions.append("unsubscribe")
+        if self.fault == "cleanup":
+            raise OSError("backend already invalidated the subscription")
+
+    async def write_gatt_char(self, characteristic, packet, *, response):
+        await super().write_gatt_char(characteristic, packet, response=response)
+        if characteristic != 7:
+            return
+        op, clip_id, offset, token = struct.unpack("<BIIH", packet)
+        assert op == 2 and clip_id == 42
+        stale_token = self.tokens[-1] if self.tokens else (token - 1) & 0xFFFF
+        self.tokens.append(token)
+        self.callback(7, struct.pack("<HH", stale_token, 0xFFFF))
+        if self.fault and offset == self.fault_offset:
+            if self.fault == "disconnect":
+                self.is_connected = False
+            if self.fault in ("timeout", "disconnect"):
+                self.callback(7, struct.pack("<HH", token, 0) + self.content[offset:offset + 157])
+                return
+            if self.fault == "write timeout":
+                await asyncio.Future()
+            if self.fault != "cleanup":
+                malformed = {"offset": struct.pack("<HHB", token, 1, 1),
+                             "header": struct.pack("<H", token),
+                             "empty": struct.pack("<HH", token, 0),
+                             "overflow": struct.pack("<HH", token, 0) + self.content[offset:] + b"\x00",
+                             "error offset": struct.pack("<HH", token, 0xFFFF)}
+                self.callback(7, malformed[self.fault])
+                return
+        window = self.content[offset:offset + 4096]
+        for position in range(0, len(window), 157):
+            self.callback(7, struct.pack("<HH", token, position) + window[position:position + 157])
+
+
 class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "new" / "capture.opus"
 
-    async def capture(self, toy, ffmpeg=None):
+    async def capture(self, toy, ffmpeg=None, *, transfer_mode="block"):
         messages = []
-        await verify_recording(toy, toy, UUID_STEM, 1, self.output, ffmpeg=ffmpeg, report=messages.append)
+        await verify_recording(toy, toy, UUID_STEM, 1, self.output, ffmpeg=ffmpeg,
+                               transfer_mode=transfer_mode, report=messages.append)
         return messages
+
+    def assert_only_window_data(self, toy):
+        self.assertFalse(any(characteristic == 6 and packet[0] == 2 for characteristic, packet in toy.writes))
 
     async def test_records_the_new_clip_and_downloads_over_multiple_reads(self):
         toy = Toy(recording())
         messages = await self.capture(toy)
         self.assertEqual(self.output.read_bytes(), toy.content)
         self.assertTrue(any("仅验收传输与容器" in message for message in messages))
+        self.assertTrue(any("0006 分块读取" in message for message in messages))
         self.assertEqual(toy.writes, [
             (1, b"\x01\x09\x01\x00"),
             (6, struct.pack("<BH", 1, 0)), (6, struct.pack("<BH", 1, 1)),
@@ -148,8 +222,138 @@ class RecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.output.read_bytes(), content)
         self.assertTrue(any("经 FFmpeg 解码确认 48,000 个实际样本" in message for message in messages))
 
+    async def test_window_transfer_validates_three_windows_and_ignores_old_tokens(self):
+        toy = WindowToy(windowed_recording())
+        with patch("tools.check_s3_audio.randbits", return_value=0xFFFE):
+            messages = await self.capture(toy, transfer_mode="window")
+        expected = [struct.pack("<BIIH", 2, 42, offset, token)
+                    for offset, token in zip((0, 4096, 8192), (0xFFFF, 0, 1))]
+        self.assertEqual([packet for characteristic, packet in toy.writes if characteristic == 7], expected)
+        self.assert_only_window_data(toy)
+        self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+        self.assertTrue(any("0007 窗口通知" in message for message in messages))
+        self.assertEqual(self.output.read_bytes(), toy.content)
+
+    async def test_window_transfer_without_asyncio_timeout_context_manager(self):
+        if hasattr(asyncio, "timeout"):
+            self.addCleanup(setattr, asyncio, "timeout", asyncio.timeout)
+            del asyncio.timeout
+        toy = WindowToy(recording())
+        await self.capture(toy, transfer_mode="window")
+        self.assertEqual(self.output.read_bytes(), toy.content)
+
+    async def test_window_reports_python_310_asyncio_timeout(self):
+        class LegacyAsyncioTimeout(Exception):
+            pass
+
+        toy = WindowToy(recording())
+        original_write = toy.write_gatt_char
+
+        async def write(characteristic, packet, *, response):
+            if characteristic == 7:
+                raise LegacyAsyncioTimeout
+            await original_write(characteristic, packet, response=response)
+
+        toy.write_gatt_char = write
+        with patch.object(asyncio, "TimeoutError", LegacyAsyncioTimeout):
+            with self.assertRaisesRegex(RecordingCheckError, "等待 0007 窗口超时.*文件偏移 0"):
+                await self.capture(toy, transfer_mode="window")
+        self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+        self.assertFalse(self.output.exists())
+
+    async def test_window_mode_missing_or_unsubscribable_characteristic_blocks_capture(self):
+        for fault, message, actions in (("missing characteristic", "未提供 0007", []),
+                                        ("subscribe", "订阅 0007.*超时", ["subscribe", "unsubscribe"])):
+            with self.subTest(fault=fault):
+                toy = WindowToy(recording(), fault=fault)
+                with self.assertRaisesRegex(RecordingCheckError, message):
+                    await self.capture(toy, transfer_mode="window")
+                self.assertEqual(toy.actions, actions)
+                self.assertEqual(toy.writes, [])
+                self.assertFalse(self.output.exists())
+
+    async def test_window_faults_on_second_request_never_downgrade_or_export(self):
+        first = 4096
+        for fault, message in (("header", "通知头不完整"), ("offset", "偏移或数据长度不符"),
+                               ("empty", "偏移或数据长度不符"), ("overflow", "偏移或数据长度不符"),
+                               ("error offset", "设备报告.*读取失败"), ("timeout", "等待 0007 窗口超时"),
+                               ("write timeout", "等待 0007 窗口超时")):
+            with self.subTest(fault=fault):
+                toy = WindowToy(windowed_recording(), fault=fault, fault_offset=first)
+                with patch("tools.check_s3_audio.GATT_TIMEOUT", 0.3):
+                    with self.assertRaisesRegex(RecordingCheckError, f"{message}.*文件偏移 {first}"):
+                        await self.capture(toy, transfer_mode="window")
+                self.assertEqual(len(toy.tokens), 2)
+                self.assert_only_window_data(toy)
+                self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+                self.assertFalse(self.output.exists())
+
+    async def test_window_disconnection_and_late_notifications_cannot_export(self):
+        toy = WindowToy(windowed_recording(), fault="disconnect", fault_offset=4096)
+        with patch("tools.check_s3_audio.GATT_TIMEOUT", 0.3):
+            with self.assertRaisesRegex(RecordingCheckError, "蓝牙在 0007.*断开"):
+                await self.capture(toy, transfer_mode="window")
+        toy.is_connected = True
+        toy.callback(7, struct.pack("<HH", toy.tokens[-1], 0) + toy.content[4096:8192])
+        await asyncio.sleep(0)
+        self.assertEqual(len(toy.tokens), 2)
+        self.assert_only_window_data(toy)
+        self.assertEqual(toy.actions, ["subscribe"])
+        self.assertFalse(self.output.exists())
+
+    async def test_window_crc_failure_keeps_recording_unpublished_and_disconnects(self):
+        content = windowed_recording()
+        content[-1] ^= 1
+        toy = WindowToy(content, fault="cleanup")
+        toy.connect = AsyncMock()
+        toy.disconnect = AsyncMock()
+        toy.services = SimpleNamespace(get_service=lambda uuid: toy)
+        board = SimpleNamespace(name=DEVICE_NAME, address="test-board")
+        advert = SimpleNamespace(local_name=DEVICE_NAME)
+        bleak = ModuleType("bleak")
+        bleak.BleakClient = Mock(return_value=toy)
+        bleak.BleakScanner = SimpleNamespace(discover=AsyncMock(return_value={board.address: (board, advert)}))
+        bleak_errors = ModuleType("bleak.exc")
+        bleak_errors.BleakError = type("BleakError", (Exception,), {})
+        with patch.dict(sys.modules, {"bleak": bleak, "bleak.exc": bleak_errors}), patch("sys.stdout", io.StringIO()):
+            with self.assertRaisesRegex(CheckError, "CRC"):
+                await check_ble(0, record_test=1, output=self.output, transfer_mode="window")
+        toy.connect.assert_awaited_once()
+        toy.disconnect.assert_awaited_once()
+        self.assertEqual(toy.actions, ["subscribe", "unsubscribe"])
+        self.assertFalse(self.output.exists())
+
+    async def test_window_transfer_decodes_audio_before_export_with_ffmpeg(self):
+        ffmpeg = await asyncio.to_thread(find_ffmpeg)
+        if ffmpeg is None:
+            self.skipTest("FFmpeg needs to be on PATH for an actual decode")
+        with self.assertRaisesRegex(RecordingCheckError, "实际解码样本数不符"):
+            await self.capture(WindowToy(recording()), ffmpeg, transfer_mode="window")
+        self.assertFalse(self.output.exists())
+        toy = WindowToy(windowed_recording())
+        messages = await self.capture(toy, ffmpeg, transfer_mode="window")
+        self.assertEqual(self.output.read_bytes(), toy.content)
+        self.assertTrue(any("经 FFmpeg 解码确认 48,000 个实际样本" in message for message in messages))
+
 
 class DecoderUnitTests(unittest.TestCase):
+    def test_cli_passes_explicit_or_default_transfer_mode(self):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "recording.opus"
+            arguments = ["--record-test", "1", "--output", str(output)]
+            for flags, mode in (([], "block"), (["--transfer", "block"], "block"),
+                                (["--transfer", "window"], "window")):
+                with self.subTest(mode=mode), patch("tools.check_s3.find_ffmpeg", return_value=None), \
+                     patch("tools.check_s3.check_ble") as ble:
+                    self.assertEqual(main(arguments + flags), 0)
+                    ble.assert_awaited_once()
+                    self.assertEqual(ble.await_args.kwargs["transfer_mode"], mode)
+        with redirect_stderr(io.StringIO()), patch("tools.check_s3.check_ble") as ble:
+            with self.assertRaises(SystemExit) as failure:
+                main(["--transfer", "window"])
+            self.assertEqual(failure.exception.code, 2)
+            ble.assert_not_called()
+
     def test_ffmpeg_override_is_validated_before_bluetooth(self):
         with TemporaryDirectory() as temporary:
             output = Path(temporary) / "recording.opus"

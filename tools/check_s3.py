@@ -309,7 +309,7 @@ async def read_telemetry(client, characteristics):
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, record_test=None, output=None,
-                    input_test=False, standby_test=False, ffmpeg=None):
+                    input_test=False, standby_test=False, ffmpeg=None, transfer_mode="block"):
     try:
         from bleak import BleakClient, BleakScanner
         from bleak.exc import BleakError
@@ -350,6 +350,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
             if record_test:
                 try:
                     await verify_recording(client, service, UUID_STEM, record_test, output, ffmpeg=ffmpeg,
+                                           transfer_mode=transfer_mode,
                                            report=lambda message: print(message, flush=True))
                 except RecordingCheckError as error:
                     raise CheckError(str(error)) from error
@@ -426,7 +427,7 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, address=None, r
                 await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
     except ImportError as error:
         raise CheckError(f"BLE 后端缺少依赖，请在当前 Python 环境重新安装 bleak（{error}）") from error
-    except TimeoutError as error:
+    except (TimeoutError, asyncio.TimeoutError) as error:
         raise CheckError("扫描、连接或断开 BLE 超时") from error
     except (BleakError, OSError, ValueError, RuntimeError) as error:
         raise CheckError(str(error) or type(error).__name__) from error
@@ -449,6 +450,8 @@ def main(argv=None):
                       help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
     parser.add_argument("--output", type=Path, metavar="文件.opus", help="板载录音验收的输出文件")
     parser.add_argument("--ffmpeg", type=Path, metavar="路径", help="指定录音解码验收的 FFmpeg，默认从 PATH 查找")
+    parser.add_argument("--transfer", choices=("block", "window"),
+                        help="录音验收传输方式。block 使用 0006 分块读取（默认），window 使用 0007 窗口通知")
     parser.add_argument("--guide-cycles", type=int, choices=range(1, 11), metavar="1–10",
                         help="每种节拍验收的完整呼吸轮数，默认 1")
     args = parser.parse_args(argv)
@@ -470,6 +473,8 @@ def main(argv=None):
         parser.error("--record-test 和 --output 必须同时提供")
     if args.ffmpeg is not None and not args.record_test:
         parser.error("--ffmpeg 需要 --record-test")
+    if args.transfer is not None and not args.record_test:
+        parser.error("--transfer 需要 --record-test")
     if args.output is not None and args.output.exists():
         parser.error(f"输出文件已存在：{args.output}")
     try:
@@ -488,7 +493,8 @@ def main(argv=None):
         try:
             asyncio.run(check_ble(args.monitor, guide_test=args.guide_test, guide_cycles=args.guide_cycles or 1,
                                   address=args.address, record_test=args.record_test, output=args.output,
-                                  input_test=args.input_test, standby_test=args.standby_test, ffmpeg=ffmpeg))
+                                  input_test=args.input_test, standby_test=args.standby_test, ffmpeg=ffmpeg,
+                                  transfer_mode=args.transfer or "block"))
         except CheckError as error:
             print(f"BLE 检查失败。{error}", file=sys.stderr, flush=True)
             failed = True
