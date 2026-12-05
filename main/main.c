@@ -29,11 +29,12 @@ void app_main(void)
         status = USB_OTA_BOOT_BSP_FAILED;
     } else {
         result = app_start();
+        // The recording store can still be mounting after a later application startup failure.
+        usb_ota_set_update_guard(&update_guard);
         if (result != ESP_OK) {
             ESP_LOGE("startup", "Application startup failed: %s", esp_err_to_name(result));
             status = USB_OTA_BOOT_APP_FAILED;
         } else {
-            usb_ota_set_update_guard(&update_guard);
             result = app_check_startup_microphone();
             if (result != ESP_OK) {
                 ESP_LOGE("startup", "Microphone startup check failed: %s", esp_err_to_name(result));

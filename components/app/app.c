@@ -928,14 +928,15 @@ esp_err_t app_start(void)
     if (xTaskCreate(run_toy, "toy", 4096, ready, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    if (xSemaphoreTake(ready, pdMS_TO_TICKS(APP_START_TIMEOUT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
+    // A timeout waiting for ready does not stop the producer; protect its records on a recovery reboot too.
     if (breath_archive_writable) {
         const esp_err_t shutdown_result = esp_register_shutdown_handler(flush_breath_archive);
         if (shutdown_result != ESP_OK) {
             ESP_LOGW("app", "Breath archive flush hook unavailable: %s", esp_err_to_name(shutdown_result));
         }
+    }
+    if (xSemaphoreTake(ready, pdMS_TO_TICKS(APP_START_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;
 }

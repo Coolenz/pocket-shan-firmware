@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,8 @@ static struct {
     char calls[8];
     size_t call_count;
     unsigned logged_errors;
+    bool storage_busy;
+    bool update_reserved;
 } boot;
 
 static void note_call(char name)
@@ -39,6 +42,7 @@ esp_err_t bsp_init(void)
 esp_err_t app_start(void)
 {
     note_call('A');
+    boot.storage_busy = true;
     return boot.app_result;
 }
 
@@ -50,8 +54,12 @@ esp_err_t app_check_startup_microphone(void)
 
 bool app_reserve_firmware_update(void)
 {
-    assert(0 && "The boot path must only register update callbacks");
-    return false;
+    assert(strchr(boot.calls, 'A') && strchr(boot.calls, 'U'));
+    if (boot.storage_busy || boot.update_reserved) {
+        return false;
+    }
+    boot.update_reserved = true;
+    return true;
 }
 
 bool app_reserve_usb_capture(void)
@@ -67,7 +75,8 @@ void app_release_usb_capture(void)
 
 void app_release_firmware_update(void)
 {
-    assert(0 && "The boot path must only register update callbacks");
+    assert(boot.update_reserved);
+    boot.update_reserved = false;
 }
 
 esp_err_t bsp_mic_record_begin(size_t count)
@@ -161,11 +170,21 @@ static void test_bsp_failure(void)
     assert(boot.logged_errors == 1 && boot.source == NULL && boot.guard == NULL);
 }
 
-static void test_app_failure(void)
+static void test_app_failure_protects_storage_already_starting(void)
 {
-    simulate_boot(ESP_OK, ESP_FAIL, ESP_OK, ESP_OK);
-    assert(strcmp(boot.calls, "BAU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
-    assert(boot.logged_errors == 1 && boot.source == NULL && boot.guard == NULL);
+    const esp_err_t failures[] = { ESP_FAIL, ESP_ERR_NO_MEM, ESP_ERR_TIMEOUT };
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        simulate_boot(ESP_OK, failures[i], ESP_OK, ESP_OK);
+        assert(strcmp(boot.calls, "BAGU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
+        assert(boot.logged_errors == 1 && boot.source == NULL);
+        assert(boot.guard && boot.guard->reserve == app_reserve_firmware_update &&
+               boot.guard->release == app_release_firmware_update);
+        assert(!boot.guard->reserve() && !boot.update_reserved);
+        boot.storage_busy = false;
+        assert(boot.guard->reserve() && boot.update_reserved);
+        boot.guard->release();
+        assert(!boot.update_reserved);
+    }
 }
 
 static void test_failed_microphone_keeps_device_available_for_usb_recovery(void)
@@ -192,15 +211,15 @@ static void test_usb_failure_returns(void)
     assert(boot.logged_errors == 2 && boot.source == NULL);
 
     simulate_boot(ESP_OK, ESP_FAIL, ESP_OK, ESP_ERR_NO_MEM);
-    assert(strcmp(boot.calls, "BAU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
-    assert(boot.logged_errors == 2 && boot.source == NULL);
+    assert(strcmp(boot.calls, "BAGU") == 0 && boot.status == USB_OTA_BOOT_APP_FAILED);
+    assert(boot.logged_errors == 2 && boot.source == NULL && boot.guard != NULL);
 }
 
 int main(void)
 {
     test_healthy_boot();
     test_bsp_failure();
-    test_app_failure();
+    test_app_failure_protects_storage_already_starting();
     test_failed_microphone_keeps_device_available_for_usb_recovery();
     test_usb_failure_returns();
     puts("Firmware startup order, PCM contract, USB recovery and nonfatal USB errors passed");

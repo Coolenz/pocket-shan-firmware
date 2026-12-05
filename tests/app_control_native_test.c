@@ -48,6 +48,7 @@ static unsigned audio_capture_attempts;
 static uint32_t expected_flush_budget;
 static unsigned shutdown_yields, shutdown_ack_at;
 static bool checking_startup, simulation_available, archive_can_read;
+static bool fail_toy_task_creation, timeout_waiting_for_toy, shutdown_registered_when_waiting;
 static bool checking_microphone, publishing_microphone;
 static bsp_diagnostics_t microphone_diagnostics;
 static uint32_t microphone_counts[3];
@@ -133,7 +134,7 @@ void test_ble_log(const char *tag, const char *message, ...)
 }
 esp_err_t esp_register_shutdown_handler(shutdown_handler_t handler)
 {
-    assert(checking_startup && !registered_shutdown);
+    assert(checking_startup && !fail_toy_task_creation && !registered_shutdown);
     registered_shutdown = handler;
     return ESP_OK;
 }
@@ -218,14 +219,16 @@ SemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *storage)
 }
 int xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t wait)
 {
-    assert(checking_startup && semaphore == &ready_storage && wait == pdMS_TO_TICKS(APP_START_TIMEOUT_MS));
-    return pdTRUE;
+    assert(checking_startup && !fail_toy_task_creation && semaphore == &ready_storage &&
+           wait == pdMS_TO_TICKS(APP_START_TIMEOUT_MS));
+    shutdown_registered_when_waiting = registered_shutdown != NULL;
+    return timeout_waiting_for_toy ? pdFALSE : pdTRUE;
 }
 void xSemaphoreGive(SemaphoreHandle_t semaphore) { assert(board_running && semaphore == &ready_storage); }
 int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack, void *arg, unsigned priority, TaskHandle_t *handle)
 {
     assert(checking_startup && task == run_toy && arg == &ready_storage);
-    return pdPASS;
+    return fail_toy_task_creation ? pdFALSE : pdPASS;
 }
 TickType_t xTaskGetTickCount(void) { assert(board_running || checking_microphone); return pdMS_TO_TICKS(board_ms); }
 
@@ -914,6 +917,17 @@ static void check_archive_startup(void)
     archive_init_result = ESP_OK;
     assert(app_start() == ESP_OK && breath_archive_writable && registered_shutdown != NULL);
     assert(archive_starts == 3);
+
+    registered_shutdown = NULL;
+    fail_toy_task_creation = true;
+    assert(app_start() == ESP_ERR_NO_MEM && !registered_shutdown);
+    fail_toy_task_creation = false;
+
+    timeout_waiting_for_toy = true;
+    shutdown_registered_when_waiting = false;
+    assert(app_start() == ESP_ERR_TIMEOUT && breath_archive_writable && shutdown_registered_when_waiting);
+    assert(registered_shutdown != NULL);
+    timeout_waiting_for_toy = false;
 
     archive_flush_result = ESP_OK;
     shutdown_ack_at = 2;
