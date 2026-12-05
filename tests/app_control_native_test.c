@@ -798,6 +798,93 @@ static void check_feed_transactions(void)
     assert(toy.emotion == TOY_HAPPY);
 }
 
+static void check_reminder_waits_for_feed(uint8_t resolution)
+{
+    const uint8_t reminder[] = {WIRE_VERSION, CMD_REMIND};
+    const uint32_t token = 100;
+    const uint32_t resolved_at = resolution ? 2000 : 15100;
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    uint8_t mode = MODE_IDLE;
+    toy_init(&toy, 100);
+    ++current_session;
+    assert(enqueue_feed(CMD_FEED_START, token, 0) == ESP_OK && dispatch(&toy, 100, &mode));
+    expect_feed(FEED_WAITING, token);
+
+    for (uint32_t now = 500; now <= 520; now += 20) {
+        const uint8_t waiting_brightness = toy_outputs(&toy, now).brightness;
+        assert(queue_command(reminder, sizeof(reminder), current_session) == ESP_OK && dispatch(&toy, now, &mode));
+        assert(!toy_step(&toy, &quiet, now, NULL));
+        assert(toy.feed_waiting && toy.remind_pending && !toy.reminder);
+        const bsp_outputs_t output = toy_outputs(&toy, now);
+        assert(output.brightness == waiting_brightness && !output.motor);
+        expect_feed(FEED_WAITING, token);
+    }
+    assert(!toy_step(&toy, &quiet, resolved_at - 1, NULL));
+    assert(toy.feed_waiting && toy.remind_pending && !toy.reminder);
+
+    if (resolution) {
+        assert(enqueue_feed(resolution, token, TOY_HAPPY) == ESP_OK && dispatch(&toy, resolved_at, &mode));
+    }
+    assert(!toy_step(&toy, &quiet, resolved_at, NULL));
+    refresh_feed_transaction(&toy, resolved_at, current_session);
+    const bool applied = resolution == CMD_FEED_APPLY;
+    expect_feed(applied ? FEED_APPLIED : FEED_ENDED, token);
+    assert(!toy.feed_waiting && toy.emotion == (applied ? TOY_HAPPY : TOY_CALM));
+
+    // Applying the result retains its own pulse and gap before the queued reminder begins.
+    const uint32_t reminder_at = resolved_at + (applied ? 280 : 0);
+    if (applied) {
+        assert(toy.remind_pending && !toy.reminder && toy_outputs(&toy, resolved_at).motor);
+        assert(!toy_step(&toy, &quiet, reminder_at - 1, NULL));
+        assert(toy.remind_pending && !toy.reminder && !toy_outputs(&toy, reminder_at - 1).motor);
+        assert(!toy_step(&toy, &quiet, reminder_at, NULL));
+    }
+    assert(toy.reminder && !toy.remind_pending && toy.reminder_at == reminder_at);
+    assert(toy_outputs(&toy, reminder_at).brightness == 100 && toy_outputs(&toy, reminder_at).motor);
+    assert(!toy_step(&toy, &quiet, reminder_at + 4000, NULL));
+    assert(!toy.reminder && !toy.remind_pending && !toy_outputs(&toy, reminder_at + 4000).motor);
+}
+
+static void check_feed_waits_for_reminder(void)
+{
+    const uint8_t reminder[] = {WIRE_VERSION, CMD_REMIND};
+    const uint8_t legacy_wait[] = "WAIT";
+    const uint32_t started_at = UINT32_MAX - 300;
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    uint8_t mode = MODE_IDLE;
+    toy_init(&toy, started_at);
+    ++current_session;
+    assert(queue_command(reminder, sizeof(reminder), current_session) == ESP_OK && dispatch(&toy, started_at, &mode));
+    assert(!toy_step(&toy, &quiet, started_at, NULL));
+    assert(toy.reminder && toy_outputs(&toy, started_at).motor);
+
+    assert(enqueue_feed(CMD_FEED_START, 101, 0) == ESP_OK && !dispatch(&toy, started_at + 100, &mode));
+    expect_feed(FEED_REJECTED_BUSY, 101);
+    assert(!toy_step(&toy, &quiet, started_at + 199, NULL));
+    assert(toy_outputs(&toy, started_at + 199).motor && !toy.feed_waiting);
+    assert(!toy_step(&toy, &quiet, started_at + 200, NULL));
+    assert(!toy_outputs(&toy, started_at + 200).motor);
+
+    assert(!toy_step(&toy, &quiet, started_at + 1999, NULL));
+    assert(toy_outputs(&toy, started_at + 1999).brightness == 100);
+    assert(queue_canteen_command(legacy_wait, sizeof(legacy_wait) - 1, current_session) == ESP_OK);
+    assert(!dispatch(&toy, started_at + 2000, &mode));
+    assert(!toy_step(&toy, &quiet, started_at + 2000, NULL));
+    assert(toy.reminder && !toy.feed_waiting && toy_outputs(&toy, started_at + 2000).brightness == 0);
+    assert(!toy_step(&toy, &quiet, started_at + 3999, NULL));
+    assert(toy.reminder && toy_outputs(&toy, started_at + 3999).brightness == 0);
+
+    // A command arriving at the boundary runs before the next toy_step.
+    assert(enqueue_feed(CMD_FEED_START, 102, 0) == ESP_OK && dispatch(&toy, started_at + 4000, &mode));
+    expect_feed(FEED_WAITING, 102);
+    assert(!toy_step(&toy, &quiet, started_at + 4000, NULL));
+    assert(!toy.reminder && !toy.remind_pending && toy.feed_waiting);
+    const bsp_outputs_t output = toy_outputs(&toy, started_at + 4000);
+    assert(output.brightness == 20 && !output.motor);
+}
+
 static void check_nose_recording_precedes_queued_feed(void)
 {
     current_session = 10;
@@ -1198,6 +1285,10 @@ int main(void)
     check_emotion_during_disconnected_guide();
     ++current_session;
     check_feed_transactions();
+    check_reminder_waits_for_feed(CMD_FEED_APPLY);
+    check_reminder_waits_for_feed(CMD_FEED_CANCEL);
+    check_reminder_waits_for_feed(0);
+    check_feed_waits_for_reminder();
     check_nose_recording_precedes_queued_feed();
     check_stale_stop_leaves_input_unread();
     check_guide_stop_reports_breath(BOARD_BLE_STOP);

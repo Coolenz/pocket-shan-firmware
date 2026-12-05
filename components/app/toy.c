@@ -250,9 +250,14 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
     return true;
 }
 
+static bool reminder_active(const toy_t *toy, uint32_t now)
+{
+    return toy->reminder && now - toy->reminder_at < REMINDER_DURATION_MS;
+}
+
 bool toy_feed_wait(toy_t *toy, bool waiting, uint32_t now)
 {
-    if (waiting && (toy->phase != TOY_IDLE || toy->recording)) {
+    if (waiting && (toy->phase != TOY_IDLE || toy->recording || reminder_active(toy, now))) {
         return false;
     }
     toy->feed_waiting = waiting;
@@ -555,10 +560,8 @@ bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     toy->squeeze = input->squeeze;
 
     const bool report = step_phase(toy, now, input, new_mic_window, breath);
-    if (toy->reminder && now - toy->reminder_at >= REMINDER_DURATION_MS) {
-        toy->reminder = false;
-    }
-    if (toy->remind_pending && toy->phase == TOY_IDLE && !toy->recording && !toy->haptic_count) {
+    toy->reminder = reminder_active(toy, now);
+    if (toy->remind_pending && toy->phase == TOY_IDLE && !toy->recording && !toy->feed_waiting && !toy->haptic_count) {
         // Start the light and its pulse together after earlier feedback has finished.
         toy->remind_pending = false;
         toy->reminder = true;
