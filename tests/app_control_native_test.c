@@ -25,6 +25,7 @@ static esp_err_t delete_check_result;
 static unsigned delete_checks;
 static bool board_running, board_recording;
 static uint32_t board_ms;
+static uint32_t board_shutdown_after_output_at;
 static bool board_record_end_edge;
 static bool board_short_capture_succeeded;
 static uint32_t board_capture_sequence;
@@ -148,9 +149,17 @@ static int16_t expected_peak(void)
     return board_scenario == BOARD_BLE_STOP_AND_NOSE ? 35 : BSP_PRESSURE_UNAVAILABLE;
 }
 
+static uint32_t expected_breath_publication_time(void)
+{
+    if (board_scenario == BOARD_SHUTDOWN && board_shutdown_after_output_at) {
+        return board_shutdown_after_output_at;
+    }
+    return 14000;
+}
+
 esp_err_t breath_archive_submit(uint32_t sequence, uint64_t completed_at_ms, uint8_t flags, int16_t peak_pa)
 {
-    assert(board_running && board_ms == 14000 && sequence == 1 && completed_at_ms == 14000);
+    assert(board_running && board_ms == expected_breath_publication_time() && sequence == 1 && completed_at_ms == 14000);
     assert(flags == breath_observation_flags(true, TOY_GUIDE_426) && peak_pa == expected_peak());
     ++archive_submissions;
     return archive_submit_result;
@@ -250,9 +259,11 @@ void vTaskDelay(TickType_t delay)
 
 void vTaskSuspend(TaskHandle_t task)
 {
-    assert(board_running && board_scenario == BOARD_SHUTDOWN && task == NULL && board_ms == 14000);
+    assert(board_running && board_scenario == BOARD_SHUTDOWN && task == NULL);
+    assert(board_ms == expected_breath_publication_time());
     assert(atomic_load(&toy_restart_state) == TOY_RESTART_QUIESCED);
-    assert(board_breath_reports == 1 && board_observations == 1 && archive_submissions == 1);
+    const unsigned completed = board_ms >= 14000;
+    assert(board_breath_reports == completed && board_observations == completed && archive_submissions == completed);
     longjmp(board_done, 1);
 }
 
@@ -349,7 +360,8 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
     const bool mixed_press = board_scenario == BOARD_MIXED_STOP &&
                              (now == 13780 || now == 14160 || now == 14180 || now == 14200);
     return (bsp_inputs_t){ .nose_pressed = nose_stop || mixed_press,
-                            .airflow_active = now >= 13500 && now <= 14000, .battery = 82 };
+                            .airflow_active = now >= (board_scenario == BOARD_SHUTDOWN ? 13400 : 13500) &&
+                                              now <= 14000, .battery = 82 };
 }
 void bsp_write_outputs(const bsp_outputs_t *outputs)
 {
@@ -368,6 +380,11 @@ void bsp_write_outputs(const bsp_outputs_t *outputs)
     }
     if (board_scenario != BOARD_FEED && board_ms >= 14000) {
         assert(outputs->motor == (board_ms < 14100 || (board_ms >= 14180 && board_ms < 14280)));
+    }
+    if (board_scenario == BOARD_SHUTDOWN && board_shutdown_after_output_at && board_ms == 13980) {
+        // The restart can arrive after this tick used its sample, when the exhale ends between polls.
+        board_ms = board_shutdown_after_output_at;
+        atomic_store(&toy_restart_state, TOY_RESTART_REQUESTED);
     }
 }
 bsp_diagnostics_t bsp_read_diagnostics(void)
@@ -550,15 +567,17 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         }
     }
     if (channel == CONNECTIVITY_BLE_BREATH) {
-        assert(board_scenario != BOARD_FEED && board_ms == 14000 && length == WIRE_BREATH_LEN);
+        assert(board_scenario != BOARD_FEED && board_ms == expected_breath_publication_time() && length == WIRE_BREATH_LEN);
         assert(packet[0] == WIRE_VERSION && packet[1] == 1 && packet[2] == 1);
         assert((int16_t)read_u16(packet + 3) == expected_peak() && packet[5] == 82);
-        const bool continues_guide = board_scenario == BOARD_SHUTDOWN || board_scenario == BOARD_BLE_STOP_DISCONNECT;
+        const bool continues_guide = (board_scenario == BOARD_SHUTDOWN && !board_shutdown_after_output_at) ||
+                                     board_scenario == BOARD_BLE_STOP_DISCONNECT;
         assert(packet[6] == (continues_guide ? TOY_INHALE : TOY_IDLE) && read_u16(packet + 7) == 1);
         ++board_breath_reports;
     }
     if (channel == CONNECTIVITY_BLE_BREATH_OBSERVATION) {
-        assert(board_scenario != BOARD_FEED && board_ms == 14000 && length == WIRE_BREATH_OBSERVATION_LEN);
+        assert(board_scenario != BOARD_FEED && board_ms == expected_breath_publication_time() &&
+               length == WIRE_BREATH_OBSERVATION_LEN);
         assert(packet[0] == WIRE_VERSION && packet[1] == breath_observation_flags(true, TOY_GUIDE_426));
         assert(read_u32(packet + 10) == 1);
         ++board_observations;
@@ -948,11 +967,12 @@ static void check_microphone_startup(void)
 #endif
 }
 
-static void check_restart_finishes_current_breath(void)
+static void check_restart_finishes_current_breath(uint32_t shutdown_after_output_at)
 {
     atomic_store(&toy_restart_state, TOY_RUNNING);
     board_scenario = BOARD_SHUTDOWN;
     board_ms = 0;
+    board_shutdown_after_output_at = shutdown_after_output_at;
     ++current_session;
     board_breath_reports = board_observations = archive_submissions = 0;
     board_recording = false;
@@ -1187,7 +1207,9 @@ int main(void)
     check_usb_capture_guards();
     check_archive_startup();
     check_microphone_startup();
-    check_restart_finishes_current_breath();
+    check_restart_finishes_current_breath(0);
+    check_restart_finishes_current_breath(13999);
+    check_restart_finishes_current_breath(14001);
     check_audio_metadata_transfer();
     check_audio_catalog_transfer();
     check_audio_fingerprint_transfer();

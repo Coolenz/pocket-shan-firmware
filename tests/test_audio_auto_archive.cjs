@@ -1823,6 +1823,103 @@ test('USB notifications supersede an in-flight check and disconnect cancels any 
   assert.deepEqual(panel.commands, []);
 });
 
+test('an abandoned USB upgrade with no final notification releases an empty recording panel', async () => {
+  const timers = controlledTimers();
+  let mode = 0;
+  const panel = makePanel({ autoReceive: false, timers, storageAccess: () => ({ mode }) });
+  await panel.connect({ dispatchReadEvent: true });
+  const record = panel.el('audio-record');
+  const retry = panel.el('audio-directory-retry');
+  assert.equal(record.disabled, false);
+
+  mode = 6;
+  panel.notify();
+  assert.equal(record.disabled, true);
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent, '检查录音区写入状态');
+  assert.match(panel.el('audio-status').textContent, /正在准备 USB 固件升级/);
+
+  mode = 0;
+  timers.fire(12000);
+  await until(() => !record.disabled, 'the same-link 0013 readback should release the recording controls');
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(panel.statusRequests, [0x13, 0x13]);
+  assert.deepEqual(panel.commands, []);
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.equal(timers.pending.size, 0);
+});
+
+test('unverified OTA release keeps the manual check until a valid storage restriction arrives', async () => {
+  const timers = controlledTimers();
+  let mode = 6;
+  let failed = false;
+  const panel = makePanel({ autoReceive: false, timers, storageAccess: () => ({ mode }) });
+  await panel.connect({ readStatus(value) {
+    if (failed) throw new Error('Radio busy');
+    return value;
+  } });
+  const retry = panel.el('audio-directory-retry');
+  const record = panel.el('audio-record');
+  mode = 7;
+  timers.fire(12000);
+  await until(() => !retry.disabled, 'the malformed status must leave the manual check active');
+  assert.equal(retry.hidden, false);
+  assert.equal(record.disabled, true);
+
+  failed = true;
+  for (const delay of [5000, 10000]) {
+    await until(() => [...timers.pending.values()].includes(delay), 'status recovery did not schedule the bounded retry');
+    timers.fire(delay);
+    await until(() => !retry.disabled, 'the failed status check should finish');
+  }
+  assert.equal(timers.pending.size, 0);
+  assert.match(panel.el('audio-status').textContent, /暂时无法核对 USB 固件升级占用/);
+  assert.equal(record.disabled, true);
+
+  failed = false;
+  mode = 1;
+  await retry.emit('click');
+  assert.equal(retry.hidden, true);
+  assert.equal(record.disabled, true, 'ending OTA does not override a new read-only mode');
+  assert.match(panel.el('audio-status').textContent, /录音区只读/);
+  assert.deepEqual(panel.statusRequests, Array(5).fill(0x13));
+  assert.deepEqual(panel.commands, []);
+  assert.deepEqual(panel.receiptCommands, []);
+  assert.equal(timers.pending.size, 0, 'persistent read-only mode must not restart OTA polling');
+});
+
+test('a late OTA readback and its old timer cannot release a replacement link', async () => {
+  const timers = controlledTimers();
+  let mode = 6;
+  let held = false;
+  const release = deferred();
+  const panel = makePanel({ autoReceive: false, timers, storageAccess: () => ({ mode }) });
+  await panel.connect({ dispatchReadEvent: true, async readStatus(value) {
+    if (held) await release.promise;
+    return value;
+  } });
+  const [oldTimer] = timers.pending.keys();
+  const retry = panel.el('audio-directory-retry');
+  mode = 0;
+  held = true;
+  const pending = retry.emit('click');
+  await until(() => panel.statusReads === 2, 'the old link should have started reading the writable status');
+  panel.disconnect();
+  assert.equal(timers.pending.size, 0);
+
+  mode = 1;
+  const connected = panel.connect();
+  release.resolve();
+  await Promise.all([pending, connected]);
+  await oldTimer();
+  assert.equal(panel.el('audio-record').disabled, true);
+  assert.match(panel.el('audio-status').textContent, /录音区只读/);
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(panel.statusRequests, [0x13, 0x13, 0x13]);
+  assert.deepEqual(panel.commands, []);
+  assert.equal(timers.pending.size, 0);
+});
+
 test('failed setup removes its event listeners before a later connection', async () => {
   const timers = controlledTimers();
   const panel = makePanel({ timers });

@@ -875,6 +875,12 @@ static void run_toy(void *arg)
         }
         // Finish this tick's observations before the restart handler queues its flush barrier.
         if (atomic_load(&toy_restart_state) == TOY_RESTART_REQUESTED) {
+            const uint32_t shutdown_now = (uint32_t)uptime_ms();
+            // An exhale can end after the last poll. Settle it using only the samples already processed.
+            if (toy.phase == TOY_EXHALE && toy_remaining(&toy, shutdown_now) == 0 &&
+                toy_stop(&toy, NULL, shutdown_now, &breath)) {
+                report_breath(&breath, TOY_IDLE, input.battery, &breath_sequence);
+            }
             atomic_store(&toy_restart_state, TOY_RESTART_QUIESCED);
             for (;;) {
                 vTaskSuspend(NULL);

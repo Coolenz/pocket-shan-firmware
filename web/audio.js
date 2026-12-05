@@ -38,7 +38,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   const recordingConfirmationTimeout = 2500;
   const recordingStatusReadDelays = [150, ...audioRetryDelays];
   const recordingHintReadDelays = [250, ...audioRetryDelays];
-  const usbCaptureReadDelays = [12000, 5000, 10000]; // Wait for the normal 10-second capture before checking.
+  const usbStatusReadDelays = [12000, 5000, 10000]; // Allow the normal 10-second PCM capture to finish first.
   const deletionResultWindow = 18000; // The board allows the final nose release before 15 seconds.
   const storageModes = { writable: 0, recoveryReadOnly: 1, reclaimOnly: 2, publishingRecovery: 3,
     sequenceProtected: 4, idExhausted: 5, updateReserved: 6 };
@@ -173,11 +173,12 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
 
   function showDirectoryState(current, canManageFiles, receiptCheckAvailable) {
     const exhausted = directoryRetriesExhausted(current);
-    const checkUsb = !exhausted && current?.initialized && current.usbCapture && !receiptCheckAvailable;
-    const action = checkUsb ? '检查 USB 录音状态' : '重试读取录音列表';
+    const usbCheck = !exhausted && current?.initialized && !receiptCheckAvailable && current.usbStatusCheck;
+    const action = !usbCheck ? '重试读取录音列表' : usbCheck.kind === 'capture' ?
+      '检查 USB 录音状态' : '检查录音区写入状态';
     if (retryDirectoryButton.textContent !== action) retryDirectoryButton.textContent = action;
-    retryDirectoryButton.hidden = !exhausted && !checkUsb;
-    retryDirectoryButton.disabled = checkUsb ? Boolean(current.usbCaptureStatus?.pending)
+    retryDirectoryButton.hidden = !exhausted && !usbCheck;
+    retryDirectoryButton.disabled = usbCheck ? Boolean(usbCheck.pending)
       : !exhausted || !canManageFiles || current.listing;
     let label = '';
     if (current?.directoryError) {
@@ -832,7 +833,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     const { count, free, recordingError: error } = current;
     const writesRestricted = current.extendedStatus && current.storageMode !== storageModes.writable;
     if (current.usbCapture) {
-      message.textContent = current.usbCaptureStatus?.unavailable ? '暂时无法核对 USB 原声录音状态。可再次检查。' :
+      message.textContent = current.usbStatusCheck?.unavailable ? '暂时无法核对 USB 原声录音状态。可再次检查。' :
         writesRestricted ? '正在通过 USB 录制原声。板载录音区暂不可写。' : '正在通过 USB 录制原声。录完后可开始板载录音。';
     } else if (!current.ready) {
       message.textContent = error ? `录音区不可用 · 错误 0x${error.toString(16)}` : '正在初始化录音区…';
@@ -845,7 +846,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       if (writesRestricted) {
         const mode = current.storageMode === storageModes.reclaimOnly && !current.supportsDeletion
           ? storageModes.recoveryReadOnly : current.storageMode;
-        message.textContent = [capacity, storageModeLabels[mode] ?? '暂时无法核对录音区写入状态。',
+        const modeLabel = current.usbStatusCheck?.kind === 'update' && current.usbStatusCheck.unavailable
+          ? '暂时无法核对 USB 固件升级占用。可再次检查。'
+          : storageModeLabels[mode] ?? '暂时无法核对录音区写入状态。';
+        message.textContent = [capacity, modeLabel,
           error && `录音区错误 0x${error.toString(16)}`].filter(Boolean).join(' · ');
         return;
       }
@@ -896,7 +900,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     current.supportsDeletion = Boolean(flags & 32);
     current.supportsEmotionColor = extended || Boolean(flags & 64);
     current.usbCapture = Boolean(flags & 128);
-    watchUsbCaptureStatus(current);
+    watchUsbStatus(current, extended);
     const count = data.getUint16(2, true);
     const latestId = data.getUint32(8, true);
     const error = data.getUint32(12, true);
@@ -965,16 +969,16 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return received;
   }
 
-  function clearUsbCaptureStatus(current) {
-    clearTimeout(current.usbCaptureStatus?.timer);
-    current.usbCaptureStatus = undefined;
+  function clearUsbStatusCheck(current) {
+    clearTimeout(current.usbStatusCheck?.timer);
+    current.usbStatusCheck = undefined;
   }
 
-  function readUsbCaptureStatus(current) {
-    const watch = current.usbCaptureStatus;
+  function readUsbStatus(current) {
+    const watch = current.usbStatusCheck;
     if (!watch || !isConnection(current)) return;
     if (watch.pending) return watch.pending;
-    const isExpected = () => isConnection(current) && current.usbCaptureStatus === watch;
+    const isExpected = () => isConnection(current) && current.usbStatusCheck === watch;
     const read = async () => enqueueGatt(() => {
       if (isExpected()) return readStatus(current, isExpected);
     }, current.link);
@@ -989,19 +993,21 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     return watch.pending;
   }
 
-  function watchUsbCaptureStatus(current) {
-    if (!current.usbCapture) {
-      clearUsbCaptureStatus(current);
-      return;
-    }
-    if (current.usbCaptureStatus) return;
-    const watch = current.usbCaptureStatus = {};
+  function watchUsbStatus(current, extended) {
+    // A legacy fallback can refresh the catalog, but only valid 0013 may clear an OTA reservation.
+    const reserved = current.storageMode === storageModes.updateReserved ||
+      (!extended && current.usbStatusCheck?.kind === 'update');
+    const kind = reserved ? 'update' : current.usbCapture ? 'capture' : undefined;
+    if (current.usbStatusCheck?.kind === kind) return;
+    clearUsbStatusCheck(current);
+    if (!kind) return;
+    const watch = current.usbStatusCheck = { kind };
     function schedule(attempt) {
-      const delay = usbCaptureReadDelays[attempt];
-      if (delay === undefined || !isConnection(current) || current.usbCaptureStatus !== watch) return;
+      const delay = usbStatusReadDelays[attempt];
+      if (delay === undefined || !isConnection(current) || current.usbStatusCheck !== watch) return;
       watch.timer = setTimeout(async () => {
-        if (!isConnection(current) || current.usbCaptureStatus !== watch) return;
-        await readUsbCaptureStatus(current);
+        if (!isConnection(current) || current.usbStatusCheck !== watch) return;
+        await readUsbStatus(current);
         schedule(attempt + 1);
       }, delay);
     }
@@ -1953,7 +1959,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   retryDirectoryButton.addEventListener('click', () => {
     const current = connection;
     if (retryDirectoryButton.disabled || !current) return;
-    if (!directoryRetriesExhausted(current)) return readUsbCaptureStatus(current);
+    if (!directoryRetriesExhausted(current)) return readUsbStatus(current);
     current.reloadDirectory = true;
     current.readDirectoryStatus = true;
     refreshDirectory(current);
@@ -1979,7 +1985,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   function removeListeners(current) {
     current.transportLockController?.abort(new Error('蓝牙连接已断开'));
     clearDirectoryTimer(current);
-    clearUsbCaptureStatus(current);
+    clearUsbStatusCheck(current);
     clearRecordingStatusRecovery(current);
     clearRecordingRequest(current, 'startRequest');
     clearRecordingRequest(current, 'stopRequest');
