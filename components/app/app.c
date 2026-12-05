@@ -50,6 +50,7 @@ enum {
     QUEUE_DEPTH = 16,
     WIRE_DELETE_LEN = 14,
     WIRE_FEED_STATUS_LEN = 6,
+    WIRE_MIC_BOARD_CAPTURE_SUPPORTED = 1u << 1, WIRE_MIC_BOARD_CAPTURING = 1u << 2,
     WIRE_GUIDE_FINITE_RUNNING = 1u << 6, WIRE_GUIDE_FINITE_SUPPORTED = 1u << 7,
 };
 
@@ -631,7 +632,7 @@ static void report_breath(const toy_breath_t *breath, toy_phase_t next_phase, ui
     publish_breath_observation(breath, *sequence);
 }
 
-static void publish_diagnostics(void)
+static void publish_diagnostics(bool board_capturing)
 {
     const bsp_diagnostics_t diag = bsp_read_diagnostics();
 #if defined(CONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP) && !defined(CONFIG_TOY_BSP_USE_MOCK)
@@ -651,7 +652,9 @@ static void publish_diagnostics(void)
     connectivity_ble_publish(CONNECTIVITY_BLE_DIAGNOSTICS, packet, sizeof(packet));
 
     static uint8_t previous[WIRE_MIC_FAULTS_LEN];
-    uint8_t faults[sizeof(previous)] = { WIRE_VERSION, diag.mic_ready ? 1 : 0, diag.mic_capture_fault };
+    const uint8_t mic_flags = (diag.mic_ready ? 1 : 0) | WIRE_MIC_BOARD_CAPTURE_SUPPORTED |
+                              (board_capturing ? WIRE_MIC_BOARD_CAPTURING : 0);
+    uint8_t faults[sizeof(previous)] = { WIRE_VERSION, mic_flags, diag.mic_capture_fault };
     write_u32(faults + 3, diag.mic_dma_overruns);
     write_u32(faults + 7, diag.mic_fifo_overruns);
     write_u32(faults + 11, diag.mic_read_errors);
@@ -751,7 +754,7 @@ static void run_toy(void *arg)
     bool standby = false;
     bool last_mic_standby = bsp_mic_in_standby();
     publish_state(&toy, &initial_input, &last_output, now, last_mic_standby);
-    publish_diagnostics();
+    publish_diagnostics(false);
     publish_peripherals(&initial_input);
     audio_store_status_t audio = audio_store_status();
     uint32_t last_capture_sequence = audio.capture_sequence;
@@ -851,11 +854,12 @@ static void run_toy(void *arg)
         last_mic_standby = mic_standby;
         const bsp_outputs_t output = toy_outputs(&toy, now);
         const bool motor_changed = output.motor != last_output.motor;
+        const bool capture_changed = toy.capturing != was_capturing;
         bsp_write_outputs(&output);
         last_output = output;
         publish_emotion_profile(&toy);
         if (mic_changed || now - last_publish >= telemetry_ms || toy.phase != previous_phase || toy.recording != was_recording ||
-            toy.capturing != was_capturing || toy.feed_waiting != was_waiting || motor_changed) {
+            capture_changed || toy.feed_waiting != was_waiting || motor_changed) {
             publish_state(&toy, &input, &output, now, mic_standby);
             last_publish = now;
         }
@@ -866,8 +870,8 @@ static void run_toy(void *arg)
             last_audio_publish = now;
         }
         const bool diagnostics_due = mic_changed || now - last_diagnostics >= telemetry_ms;
-        if (diagnostics_due) {
-            publish_diagnostics();
+        if (diagnostics_due || capture_changed) {
+            publish_diagnostics(toy.capturing);
             last_diagnostics = now;
         }
         if (diagnostics_due || motor_changed) {

@@ -33,7 +33,7 @@ static uint32_t board_saved_clip;
 static uint32_t board_next_guide_at;
 static bool board_starts_guiding, board_skips_click_deadline;
 static uint32_t board_guide_started_at, board_guide_stopped_at;
-static uint8_t board_flags, board_mode, board_mood;
+static uint8_t board_flags, board_mode, board_mood, board_mic_flags;
 typedef enum {
     BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
     BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY, BOARD_RECORD_OFFLINE,
@@ -235,7 +235,7 @@ TickType_t xTaskGetTickCount(void) { assert(board_running || checking_microphone
 static void publish_microphone_diagnostics(void)
 {
     publishing_microphone = true;
-    publish_diagnostics();
+    publish_diagnostics(false);
     publishing_microphone = false;
 }
 
@@ -298,8 +298,14 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
         }
         if (board_ms == 700) longjmp(board_done, 1);
     } else if (board_scenario == BOARD_RECORD_OFFLINE) {
+        if (board_ms == 220) {
+            assert(board_recording && (extended_audio_wire[1] & 2));
+            assert(board_mic_flags == WIRE_MIC_BOARD_CAPTURE_SUPPORTED);
+            ++board_capture_sequence;
+        }
         if (board_ms == 240) {
             assert(board_recording && (board_flags & 32) && (extended_audio_wire[1] & 2));
+            assert(board_mic_flags == (WIRE_MIC_BOARD_CAPTURE_SUPPORTED | WIRE_MIC_BOARD_CAPTURING));
             const uint8_t stop[] = {WIRE_VERSION, CMD_STOP_RECORDING};
             assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
             current_session = 0;
@@ -312,6 +318,7 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
         if (board_ms == 1100) {
             assert(current_session == 0 && !(extended_audio_wire[1] & 6));
             assert(read_u16(extended_audio_wire + 2) == 1 && read_u32(extended_audio_wire + 8) == 42);
+            assert(board_mic_flags == WIRE_MIC_BOARD_CAPTURE_SUPPORTED);
             current_session = 92;
         }
         if (board_ms == 1220) longjmp(board_done, 1);
@@ -408,8 +415,8 @@ audio_store_status_t audio_store_status(void)
 {
     assert(board_running);
     return (audio_store_status_t){ .ready = true, .recording = board_recording,
-                                  .capturing = (board_scenario == BOARD_RECORD_END || board_scenario == BOARD_RECORD_OFFLINE)
-                                               && board_recording,
+                                  .capturing = board_recording && (board_scenario == BOARD_RECORD_END ||
+                                      (board_scenario == BOARD_RECORD_OFFLINE && board_ms >= 220)),
                                   .capture_sequence = board_capture_sequence,
                                   .count = board_scenario == BOARD_RECORD_OFFLINE && board_saved_clip != 0,
                                   .latest_id = board_scenario == BOARD_RECORD_OFFLINE ? board_saved_clip : 0 };
@@ -489,6 +496,10 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (channel == CONNECTIVITY_BLE_MIC_FAULTS) {
+        assert(length == WIRE_MIC_FAULTS_LEN && packet[0] == WIRE_VERSION);
+        board_mic_flags = packet[1];
+    }
     if (collect_delete_status) {
         assert(channel == CONNECTIVITY_BLE_AUDIO_DELETE && length == sizeof(delete_wire));
         memcpy(delete_wire, packet, length);
@@ -517,6 +528,7 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
             assert(read_u32(packet + 6) == 0 && read_u16(packet + 10) == 0);
         } else {
             assert(channel == CONNECTIVITY_BLE_MIC_FAULTS && length == WIRE_MIC_FAULTS_LEN);
+            assert(packet[1] == (WIRE_MIC_BOARD_CAPTURE_SUPPORTED | (microphone_diagnostics.mic_ready ? 1 : 0)));
         }
         return;
     }
@@ -1124,6 +1136,7 @@ static void check_recording_completes_offline(void)
     current_session = 91;
     board_recording = false;
     board_saved_clip = 0;
+    board_capture_sequence = 0;
     board_running = true;
     const unsigned previous_starts = record_starts, previous_stops = record_stops;
     const uint8_t record[] = {WIRE_VERSION, CMD_RECORD_AUDIO, 10, 0};

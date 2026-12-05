@@ -58,12 +58,15 @@ class Toy:
         self.fingerprint_reply = struct.pack("<BII", 1, 42, len(content)) + sha256(content).digest()
         self.directory_marker = None
         self.directory_reads = 0
+        self.has_mic_faults = False
         self.cursor_reply = struct.pack("<II", 42, len(content))
         self.statuses = iter(((0x71, 1, 41, 0), (0x73, 1, 41, 0), (0x71, 2, 42, 0)))
 
     def get_characteristic(self, uuid):
         assert uuid.startswith(UUID_STEM)
         characteristic = int(uuid[-4:], 16)
+        if characteristic == 0x0C and not self.has_mic_faults:
+            return None
         return None if characteristic == 0x14 and self.directory_marker is None else characteristic
 
     async def write_gatt_char(self, characteristic, packet, *, response):
@@ -855,11 +858,12 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
 
 
 class OfflineRecordingTests(unittest.IsolatedAsyncioTestCase):
-    async def verify_offline(self, output, *, fault=None, transfer_mode="block"):
+    async def verify_offline(self, output, *, fault=None, transfer_mode="block", diagnostics="missing"):
         seconds = MIN_OFFLINE_RECORDING_SECONDS
         content = windowed_recording(frames=seconds * 50)
         original, reconnected = (WindowToy(content) for _ in range(2))
         original.address = "00:11:22:33:44:55"
+        original.has_mic_faults = diagnostics != "missing"
         reconnected.address = original.address if fault != "address" else "55:44:33:22:11:00"
         reconnected.directory_marker = b"\x01"
         reconnected.sample_count = seconds * 48_000
@@ -879,12 +883,28 @@ class OfflineRecordingTests(unittest.IsolatedAsyncioTestCase):
             if characteristic == 0xA:
                 events.append("original boot")
                 return b"\x01\x00" + boot + bytes(6)
+            if characteristic == 0x0C:
+                if fault == "invalid capture packet" and original.writes:
+                    return b"\x01\x04" + bytes(13)
+                if fault == "capture capability lost" and original.writes:
+                    return b"\x01\x01" + bytes(13)
+                flags = 1
+                if diagnostics == "capture flag":
+                    flags |= 2
+                    if original.writes and fault != "awaiting first packet":
+                        flags |= 4
+                return bytes((1, flags)) + bytes(13)
+            if characteristic == 5 and original.writes and fault == "awaiting first packet":
+                return struct.pack("<BBHIII", 1, 0x73, 1, 50_000, 41, 0)
             if characteristic == 2 and original.writes:
                 events.append("capturing")
                 clock += 0.25
                 state = bytearray(17)
                 state[0] = 1
-                state[6:10] = bytes((100, 255, 255, 255))
+                if diagnostics == "capture flag" and fault is None:
+                    state[6:10] = bytes((100, 169, 203, 176))
+                else:
+                    state[6:10] = bytes((100, 255, 255, 255))
                 state[10] = 0x20
                 return state
             return await original_read(characteristic, use_cached=use_cached)
@@ -963,6 +983,26 @@ class OfflineRecordingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(output.exists())
                         self.assertTrue(all(characteristic != 1 for characteristic, _ in self.clients[1].writes))
             self.assertEqual(self.events[-1], "reconnect closed")
+
+    async def test_capture_status_accepts_colored_light_and_valid_legacy_diagnostics(self):
+        with TemporaryDirectory() as temporary:
+            for diagnostics in ("capture flag", "legacy"):
+                with self.subTest(diagnostics=diagnostics):
+                    output = Path(temporary) / f"{diagnostics}.opus"
+                    await self.verify_offline(output, diagnostics=diagnostics)
+                    self.assertIn("disconnect", self.events)
+                    self.assertEqual(output.read_bytes(), self.clients[1].content)
+
+    async def test_capture_status_prevents_legacy_light_fallback_when_present(self):
+        with TemporaryDirectory() as temporary:
+            output = Path(temporary) / "unverified.opus"
+            for fault, error in (("awaiting first packet", "时限内观察到采集"),
+                                 ("invalid capture packet", "000C 采集状态缺少对应能力位"),
+                                 ("capture capability lost", "000C 采集能力在同一连接中发生变化")):
+                with self.subTest(fault=fault), self.assertRaisesRegex(RecordingCheckError, error):
+                    await self.verify_offline(output, diagnostics="capture flag", fault=fault)
+                self.assertNotIn("disconnect", self.events)
+                self.assertFalse(output.exists())
 
 
 class DecoderUnitTests(unittest.TestCase):

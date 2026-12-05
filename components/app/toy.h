@@ -64,6 +64,7 @@ typedef struct {
     bool feed_waiting;
     uint32_t feed_wait_at;
     bool recording, capturing;
+    toy_rgb_t recording_color;
     uint32_t recording_at;
     toy_mood_haptic_t pending_mood_haptic;
     uint16_t haptics[24];

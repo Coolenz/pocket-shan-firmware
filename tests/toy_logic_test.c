@@ -892,7 +892,7 @@ static void test_recording_feedback(void)
     toy_feed_wait(&toy, true, 0);
     toy_set_recording(&toy, true, false, 10);
     assert(toy.recording && !toy.capturing && !toy.feed_waiting);
-    assert(toy_outputs(&toy, 10).green != 255 && !toy_outputs(&toy, 10).motor);
+    assert(toy_outputs(&toy, 10).halo == 30 && !toy_outputs(&toy, 10).motor);
     toy_start(&toy, 12);
     assert(toy.phase == TOY_IDLE);
     toy_set_recording(&toy, false, false, 15);
@@ -904,13 +904,14 @@ static void test_recording_feedback(void)
     toy_start(&toy, 40);
     assert(toy.phase == TOY_IDLE);
     bsp_outputs_t output = toy_outputs(&toy, 20);
-    assert(output.red == 255 && output.green == 255 && output.blue == 255 && output.motor);
-    assert(output.brightness == 20 && toy_outputs(&toy, 1020).brightness == 100);
+    assert(output.red == 169 && output.green == 203 && output.blue == 176 && output.motor);
+    assert(output.halo == 100 && output.brightness == 20);
+    assert(toy_outputs(&toy, 1020).brightness == 100 && toy_outputs(&toy, 1520).brightness == 60);
     toy_remind(&toy);
     assert(!toy_step(&toy, &quiet, 1040, &report) && !toy.reminder);
     toy_set_recording(&toy, true, false, 1060);
     output = toy_outputs(&toy, 1060);
-    assert(output.green != 255 && output.motor);
+    assert(output.halo == 30 && output.motor);
     toy_start(&toy, 1070);
     assert(toy.phase == TOY_IDLE);
     assert(!toy_step(&toy, &quiet, 1075, &report) && !toy.reminder);
@@ -931,7 +932,7 @@ static void test_recording_feedback_for_short_capture(void)
     assert(toy_outputs(&toy, start).motor);
 
     toy_set_recording(&toy, true, false, start + 20);
-    assert(toy_outputs(&toy, start + 20).green != 255);
+    assert(toy_outputs(&toy, start + 20).halo == 30);
     for (uint32_t elapsed = 20; elapsed <= 580; elapsed += 20) {
         const uint32_t now = start + elapsed;
         toy_set_recording(&toy, elapsed < 40, false, now);
@@ -1080,7 +1081,7 @@ static void test_emotion_profile_during_guide_and_recording(void)
     assert(toy_set_emotion_profile(&toy, TOY_ANXIOUS, -1000, 1000, second, 2550));
     assert(toy.phase == TOY_IDLE && toy.recording && toy.recording_at == 2500);
     assert(toy.haptic_count == 2 && toy.haptic_at == 2500);
-    assert_emotion_color(&toy, 2550, 255, 255, 255);
+    assert_emotion_color(&toy, 2550, 210, 10, 20);
     toy_step(&toy, &grip, 2680, &breath);
     assert(toy.haptic_count == 0 && !toy_outputs(&toy, 2680).motor);
     toy_set_recording(&toy, false, false, 3550);
@@ -1131,7 +1132,31 @@ static void test_mood_feedback_deferred_from_recording(void)
         const bool expected = (now >= 100 && now < 200) || (now >= 1000 && now < 1100) ||
                               (now >= 1180 && now < 1280) || (now >= 1400 && now < 1600);
         assert(toy_outputs(&toy, now).motor == expected);
-        if (now >= 100 && now < 1000) assert_emotion_color(&toy, now, 255, 255, 255);
+        if (now >= 100 && now < 1000) assert_emotion_color(&toy, now, 169, 203, 176);
+    }
+}
+
+static void test_recording_light_uses_the_mood_palette(void)
+{
+    static const toy_ws2812_pixel_t palette[TOY_EMOTION_COUNT] = {
+        [TOY_ANXIOUS] = {90, 123, 166},
+        [TOY_HAPPY] = {232, 160, 176},
+        [TOY_CALM] = {169, 203, 176},
+        [TOY_TIRED] = {155, 138, 196},
+    };
+    for (unsigned mood = 0; mood < TOY_EMOTION_COUNT; ++mood) {
+        toy_t toy;
+        toy_ws2812_pixel_t pixels[12];
+        toy_init(&toy, 0);
+        toy_emotion(&toy, (toy_emotion_t)mood, 10);
+        toy_set_recording(&toy, true, false, 20);
+        toy_set_recording(&toy, true, true, 40);
+        const bsp_outputs_t frame = toy_outputs(&toy, 1040);
+        bsp_light_render(&frame, BSP_LIGHT_RING, 0, 12, pixels);
+        for (unsigned pixel = 0; pixel < 12; ++pixel) {
+            assert(pixels[pixel].red == palette[mood].red && pixels[pixel].green == palette[mood].green &&
+                   pixels[pixel].blue == palette[mood].blue);
+        }
     }
 }
 
@@ -1343,6 +1368,7 @@ int main(void)
     test_guide_haptic_priority();
     test_recording_feedback();
     test_recording_feedback_for_short_capture();
+    test_recording_light_uses_the_mood_palette();
     test_reminder_after_queued_haptics();
     test_standby();
     puts("Nose timing, breathing, belly light, pressure and microphone fallback, emotion, haptics, recording and standby passed");

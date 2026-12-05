@@ -18,6 +18,7 @@ class StandbyRecordingToy(Toy):
     def __init__(self, fault=None):
         super().__init__(recording(end_samples=SECONDS * SAMPLE_RATE))
         self.sample_count = SECONDS * SAMPLE_RATE
+        self.has_mic_faults = True
         self.fault = fault
         self.clock = 100.0
         self.capture_starts = None
@@ -58,7 +59,7 @@ class StandbyRecordingToy(Toy):
             if capturing:
                 if self.first_capturing_report is None:
                     self.first_capturing_report = self.clock
-                data[6:10] = bytes((100, 255, 255, 255))
+                data[6:10] = bytes((100, 169, 203, 176))
             return data
         if characteristic == 0x04:
             # The monitor freezes just before 10 seconds, without changing the recording or standby flags.
@@ -84,6 +85,10 @@ class StandbyRecordingToy(Toy):
         if characteristic == 0x0A:
             nonce = b"new-boot" if self.fault == "reboot" and saved else b"old-boot"
             return bytes((1, 0)) + nonce + bytes(6)
+        if characteristic == 0x0C:
+            if self.fault == "invalid capture packet":
+                return b"\x01"
+            return bytes((1, 7 if capturing else 3)) + bytes(13)
         return await super().read_gatt_char(characteristic, use_cached=use_cached)
 
 
@@ -182,7 +187,7 @@ class RecordingStandbyTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_mock_or_a_too_short_capture_without_starting(self):
         with TemporaryDirectory() as directory:
             output = Path(directory) / "rejected.opus"
-            for fault, seconds in (("mock", SECONDS), (None, 14)):
+            for fault, seconds in (("mock", SECONDS), ("invalid capture packet", SECONDS), (None, 14)):
                 with self.subTest(fault=fault, seconds=seconds):
                     toy = StandbyRecordingToy(fault)
                     with self.assertRaises(RecordingCheckError):

@@ -35,6 +35,8 @@ STATUS_STOPPING = 4
 STATUS_BUSY = STATUS_RECORDING | STATUS_STOPPING
 STATUS_USB_CAPTURE = 0x80
 STATE_RECORDING = 0x20
+MIC_BOARD_CAPTURE_SUPPORTED = 0x02
+MIC_BOARD_CAPTURING = 0x04
 WINDOW_BYTES = 4096
 WINDOW_HEADER_BYTES = 4
 DIRECTORY_ENTRY = struct.Struct("<II")
@@ -476,6 +478,8 @@ class RecordingTransfer:
         self.status = service.get_characteristic(f"{uuid_stem}0005")
         self.transfer = service.get_characteristic(f"{uuid_stem}0006")
         self.directory_version = service.get_characteristic(f"{uuid_stem}0014")
+        self.mic_faults = service.get_characteristic(f"{uuid_stem}000c")
+        self.mic_capture_supported = None
         if self.status is None or self.transfer is None:
             raise RecordingCheckError("固件未提供板载录音验收所需的 GATT 特征")
         self.windows = None
@@ -490,6 +494,22 @@ class RecordingTransfer:
     async def read_status(self):
         data = await gatt(self.client.read_gatt_char(self.status, use_cached=False), "读取录音状态")
         return audio_status(data)
+
+    async def read_capturing(self, state):
+        if self.mic_faults is not None:
+            data = await gatt(self.client.read_gatt_char(self.mic_faults, use_cached=False), "读取 000C 采集状态")
+            if len(data) != 15 or data[0] != 1 or data[1] & ~0x07:
+                raise RecordingCheckError("000C 采集状态格式无效")
+            supported = bool(data[1] & MIC_BOARD_CAPTURE_SUPPORTED)
+            capturing = bool(data[1] & MIC_BOARD_CAPTURING)
+            if capturing and not supported:
+                raise RecordingCheckError("000C 采集状态缺少对应能力位")
+            if self.mic_capture_supported is not None and supported != self.mic_capture_supported:
+                raise RecordingCheckError("000C 采集能力在同一连接中发生变化")
+            self.mic_capture_supported = supported
+            if supported:
+                return capturing
+        return legacy_capturing_output(state)
 
     async def exchange(self, request):
         await gatt(self.client.write_gatt_char(self.transfer, request, response=True), "请求录音数据")
@@ -596,8 +616,8 @@ async def resume_recording(reconnect, uuid_stem, transfer_mode, clip_id, size, m
                 await source.windows.close()
 
 
-def capturing_output(state):
-    # The app emits white at full halo after observing the first captured packet.
+def legacy_capturing_output(state):
+    # Older apps signal the first captured packet by switching to full white halo.
     return state[6:10] == bytes((100, 255, 255, 255))
 
 
@@ -627,7 +647,7 @@ class RecordingStandbyCheck:
             raise RecordingCheckError(str(error)) from error
         if state.flags & MOCK_PROFILE:
             raise RecordingCheckError("录音待机验收需要真实设备")
-        return state, capturing_output(raw)
+        return state, raw
 
     async def read_samples(self):
         packet = await gatt(self.source.client.read_gatt_char(self.diagnostic, use_cached=False), "读取 0004 采样计数")
@@ -690,13 +710,13 @@ class RecordingStandbyCheck:
         return asleep_at - latest
 
     async def capture_is_active(self, initial_count, latest_id, initial_error):
-        state, white_halo = await self.read_state()
+        state, raw = await self.read_state()
         flags, count, clip_id, error = await self.source.read_status()
         if (not flags & STATUS_AVAILABLE or flags & (STATUS_STOPPING | STATUS_USB_CAPTURE) or
                 (count, clip_id) != (initial_count, latest_id) or (error and error != initial_error) or
                 state.phase != 0 or state.flags & (IDLE_ACTIVITY_FLAGS & ~STATE_RECORDING)):
             raise RecordingCheckError("未能持续确认本次板载录音")
-        active = bool(flags & STATUS_RECORDING and state.flags & STATE_RECORDING and white_halo)
+        active = bool(flags & STATUS_RECORDING and state.flags & STATE_RECORDING) and await self.source.read_capturing(raw)
         if active and state.flags & MIC_STANDBY_FLAG:
             raise RecordingCheckError("录音仍在采集时，麦克风提前进入待机")
         return active
@@ -748,10 +768,11 @@ async def record_offline(source, state, control, seconds, latest_id, initial_err
         if (not flags & STATUS_AVAILABLE or flags & (STATUS_STOPPING | STATUS_USB_CAPTURE) or observed_id != latest_id
                 or (error and error != initial_error)):
             raise RecordingCheckError("断开前未能确认本次录音正在采集")
-        captured_at = monotonic()
-        if (flags & STATUS_RECORDING and live[1] == 0 and live[10] & STATE_RECORDING and capturing_output(live)
-                and captured_at < disconnect_deadline):
-            break
+        if (flags & STATUS_RECORDING and live[1] == 0 and live[10] & STATE_RECORDING and
+                await source.read_capturing(live)):
+            captured_at = monotonic()
+            if captured_at < disconnect_deadline:
+                break
         await asyncio.sleep(0.1)
     else:
         raise RecordingCheckError("断开前未能在录音时限内观察到采集状态")
@@ -797,7 +818,7 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
 
     async with AsyncExitStack() as links:
         if offline_reconnect is not None:
-            if current[10] & MOCK_PROFILE or capturing_output(current):
+            if current[10] & MOCK_PROFILE or await source.read_capturing(current):
                 raise RecordingCheckError("离线录音验收需要空闲的真实设备，请松开玩具")
             address = client.address.casefold()
             boot = await recording_boot(client, service, uuid_stem)
@@ -830,6 +851,8 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
             elif offline_reconnect is None:
                 standby = RecordingStandbyCheck(source, state, service, uuid_stem) if record_standby_test else None
                 if standby is not None:
+                    if await source.read_capturing(current):
+                        raise RecordingCheckError("录音待机验收开始前，设备仍在采集")
                     boot = await recording_boot(client, service, uuid_stem)
                     report("保持设备空闲，等麦克风进入待机并核对采样计数。")
                     await standby.stable_standby()

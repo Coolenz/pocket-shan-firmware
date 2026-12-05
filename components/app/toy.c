@@ -280,6 +280,7 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
 {
     if (busy && !toy->recording) {
         toy->feed_waiting = false;
+        toy->recording_color = toy->color_target;
     }
     toy->recording = busy;
     if (toy->capturing == capturing) {
@@ -631,7 +632,9 @@ bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)
     const bool motor = motor_on(toy);
     if (toy->capturing) {
         const uint32_t pulse = (now - toy->recording_at) % 2000;
-        return (bsp_outputs_t){255, 255, 255, blend(20, 100, pulse <= 1000 ? pulse : 2000 - pulse, 1000), 100, motor};
+        const toy_rgb_t color = toy->recording_color;
+        return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2],
+                               blend(20, 100, pulse <= 1000 ? pulse : 2000 - pulse, 1000), 100, motor};
     }
     const toy_rgb_t color = mood_color(toy, now);
     const uint32_t release_age = min_u32(now - toy->release_at, 2000);
