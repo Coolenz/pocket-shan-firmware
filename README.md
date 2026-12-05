@@ -103,6 +103,8 @@ python .\tools\usb_ota.py --port COM9
 
 从待机验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具经 BLE 完整下载录音，核对 Ogg 页 CRC、结束页和容器样本数。有可用 FFmpeg 时，还会解码并核对 48 kHz 单声道的实际样本数。FFmpeg 默认从 `PATH` 查找，也可用 `--ffmpeg` 指定可执行文件路径。系统找不到 FFmpeg 时，输出会标明只完成传输和容器校验。通过本次检查后才保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
 
+用 `python .\tools\check_s3.py --record-test 15 --record-standby-test --output .\recordings\ble-standby.opus` 验收录音跨过 10 秒后仍在采样。工具先确认麦克风处于待机，从实际开始采集计时，第 10 秒后读取两次采样计数。自动保存后，再核对约 10 秒进入待机且采样计数稳定。检查通过后才下载和导出。录制至少 15 秒，保持玩具空闲并断开网页的 BLE 连接。
+
 默认录音验收走 `0006` 分块读取。要单独验收网页使用的 `0007` 窗口通知，可运行 `python .\tools\check_s3.py --record-test 5 --transfer window --output .\recordings\ble-window-5s.opus`。窗口验收要求每个窗口都按连续偏移收齐。在单连接验收中，超时、断线或响应数据有误都会使本次验收失败。
 
 要验收断线续传，可运行 `python .\tools\check_s3.py --record-test 10 --transfer window --reconnect-test --output .\recordings\ble-resumed.opus`。工具收完第一个窗口后主动断开，重连同一 BLE 地址，核对录音的编号、大小、元数据。默认会复读已接收的字节，再从原偏移下载剩余部分。该选项也适用于分块模式和 `--nose-record-test`。使用窗口模式时录音需要超过一个 4 KiB 窗口，太短时可延长录制并对麦克风说话。验收只在校验成功后导出文件，板上的录音可继续由网页接收。
