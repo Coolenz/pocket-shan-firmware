@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 
+#include "bsp_light.h"
 #include "nose.h"
 #include "toy.h"
 
@@ -339,6 +340,49 @@ static void test_box_guide(void)
     toy_set_recording(&toy, false, false, 30440);
     toy_start(&toy, 30460);
     assert(toy.phase == TOY_CALIBRATE && toy.guide_preset == TOY_GUIDE_426 && toy.count == 0);
+}
+
+static void test_belly_light_follows_offline_guide(void)
+{
+    enum { PIXELS = 12 };
+    const bsp_inputs_t quiet = {0};
+    const struct {
+        uint32_t at;
+        toy_phase_t phase;
+        toy_ws2812_pixel_t center;
+    } frames[] = {
+        {    0, TOY_CALIBRATE, { 38,  43,  39}},
+        { 2000, TOY_INHALE,    { 38,  43,  39}},
+        { 4000, TOY_INHALE,    {114, 130, 117}},
+        { 6000, TOY_HOLD,      {190, 216, 195}},
+        { 7000, TOY_HOLD,      {190, 216, 195}},
+        { 8000, TOY_EXHALE,    {190, 216, 195}},
+        {11000, TOY_EXHALE,    {114, 130, 117}},
+        {14000, TOY_INHALE,    { 38,  43,  39}},
+    };
+
+    toy_t toy;
+    toy_breath_t breath;
+    toy_ws2812_pixel_t pixels[PIXELS];
+    toy_init(&toy, 0);
+    toy_start(&toy, 0);
+    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
+        uint32_t now = frames[i].at;
+        bool reported = toy_step(&toy, &quiet, now, &breath);
+        assert(reported == (now == 14000));
+        assert(toy.phase == frames[i].phase);
+
+        const bsp_outputs_t output = toy_outputs(&toy, now);
+        bsp_light_render(&output, BSP_LIGHT_RING, 0, PIXELS, pixels);
+        const toy_ws2812_pixel_t center = frames[i].center;
+        for (unsigned pixel = 0; pixel < PIXELS; pixel += PIXELS / 2) {
+            assert(pixels[pixel].red == center.red);
+            assert(pixels[pixel].green == center.green);
+            assert(pixels[pixel].blue == center.blue);
+        }
+        assert(pixels[3].red == 0 && pixels[3].green == 0 && pixels[3].blue == 0);
+    }
+    assert(breath.count == 1 && !breath.valid);
 }
 
 static void test_calibrated_pressure(void)
@@ -1274,6 +1318,7 @@ int main(void)
     test_breath_count_beyond_legacy_limit();
     test_long_exhale_guide();
     test_box_guide();
+    test_belly_light_follows_offline_guide();
     test_three_round_guides();
     test_stopping_three_round_guide();
     test_calibrated_pressure();
@@ -1300,6 +1345,6 @@ int main(void)
     test_recording_feedback_for_short_capture();
     test_reminder_after_queued_haptics();
     test_standby();
-    puts("Nose timing, breathing, pressure and microphone fallback, emotion, haptics, recording and standby passed");
+    puts("Nose timing, breathing, belly light, pressure and microphone fallback, emotion, haptics, recording and standby passed");
     return 0;
 }

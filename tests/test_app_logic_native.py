@@ -31,10 +31,12 @@ class AppLogicNativeTests(unittest.TestCase):
             subprocess.run([str(executable)], check=True, timeout=10)
 
     def test_toy_and_nose_logic(self):
+        bsp = self.components / "bsp"
         self.run_fixture(
             "toy_logic_test.c",
-            ("toy.c", "nose.c"),
-            includes=(self.components / "bsp" / "include", self.tests / "mock_mic_native" / "stubs"),
+            ("toy.c", "nose.c", bsp / "bsp_light.c"),
+            includes=(bsp, bsp / "include", self.components / "drivers" / "toy_ws2812" / "include",
+                      self.tests / "mock_mic_native" / "stubs", self.tests / "light_native" / "stubs"),
         )
 
     def test_recording_delete_confirmation(self):

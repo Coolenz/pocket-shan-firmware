@@ -68,7 +68,11 @@ menu "Zhihu board"
         config TOY_BSP_LED_GPIO
             int "WS2812B data GPIO (-1 disables the ring)"
             range -1 48
-            default -1
+            default 0
+            help
+                GPIO0 drives the belly LED DIN once the application starts.
+                Keep the DIN circuit from pulling GPIO0 low during reset so the
+                ESP32-S3 can boot from flash.
 
         choice TOY_BSP_LED_LAYOUT
             prompt "WS2812B pixel layout"
