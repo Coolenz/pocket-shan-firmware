@@ -1519,6 +1519,109 @@ test('USB microphone use blocks only new board recordings until the reservation 
   assert.match(status.textContent, /1 段录音/);
 });
 
+test('an empty board recovers from a missing USB completion notification on the same link', async (t) => {
+  for (const provider of [5, 0x13]) {
+    await t.test(provider === 5 ? '0005 legacy status' : '0013 atomic status', async () => {
+      const timers = controlledTimers();
+      let busy = provider !== 5;
+      const panel = makePanel({ autoReceive: false, timers, usbCapture: () => busy,
+        storageAccess: provider === 5 ? undefined : () => ({ mode: 0 }) });
+      await panel.connect({ dispatchReadEvent: true });
+      if (!busy) {
+        busy = true;
+        panel.notify();
+      }
+      panel.hint(false);
+      const record = panel.el('audio-record');
+      const download = panel.el('audio-download');
+      const retry = panel.el('audio-directory-retry');
+      assert.equal(record.disabled, true);
+      assert.equal(download.disabled, true);
+      assert.equal(retry.hidden, false);
+      assert.equal(retry.textContent, '检查 USB 录音状态');
+      assert.deepEqual(panel.statusRequests, [provider]);
+
+      busy = false;
+      panel.hint(false);
+      timers.fire(12000);
+      await until(() => !record.disabled, 'readback should release the board recording controls');
+      assert.equal(download.disabled, true);
+      assert.equal(retry.hidden, true);
+      assert.deepEqual(panel.statusRequests, [provider, provider]);
+      assert.deepEqual(panel.commands, []);
+      assert.deepEqual(panel.receiptCommands, []);
+      assert.equal(timers.pending.size, 0);
+    });
+  }
+});
+
+test('USB readback is bounded and manual status checking remains usable with no clips', async () => {
+  const timers = controlledTimers();
+  let busy = true;
+  let failRead = false;
+  const panel = makePanel({ autoReceive: false, timers, usbCapture: () => busy });
+  await panel.connect({ readStatus(value) {
+    if (failRead) throw new Error('Radio busy');
+    return value;
+  } });
+  failRead = true;
+  const retry = panel.el('audio-directory-retry');
+  const record = panel.el('audio-record');
+  for (const delay of [12000, 5000, 10000]) {
+    await until(() => [...timers.pending.values()].includes(delay), 'the expected readback was not scheduled');
+    timers.fire(delay);
+    await until(() => !retry.disabled, 'the previous check did not settle');
+    assert.equal(record.disabled, true, 'a failed read must keep recording gated');
+  }
+  assert.equal(timers.pending.size, 0, 'status failures must not create a polling loop');
+  assert.match(panel.el('audio-status').textContent, /暂时无法核对 USB 原声录音状态/);
+  assert.equal(retry.textContent, '检查 USB 录音状态');
+  assert.deepEqual(panel.statusRequests, [5, 5, 5, 5]);
+  failRead = false;
+  await retry.emit('click');
+  assert.equal(record.disabled, true, 'a valid busy read also keeps recording gated');
+  assert.equal(timers.pending.size, 0, 'manual checks do not restart automatic polling');
+  busy = false;
+  await retry.emit('click');
+  assert.equal(record.disabled, false);
+  assert.equal(retry.hidden, true);
+  assert.deepEqual(panel.statusRequests, [5, 5, 5, 5, 5, 5]);
+  assert.deepEqual(panel.commands, []);
+});
+
+test('USB notifications supersede an in-flight check and disconnect cancels any later check', async () => {
+  const timers = controlledTimers();
+  let busy = true;
+  let hold = false;
+  const finishCheck = deferred();
+  const panel = makePanel({ autoReceive: false, timers, usbCapture: () => busy });
+  await panel.connect({ async readStatus(value) {
+    if (hold) await finishCheck.promise;
+    return value;
+  } });
+  hold = true;
+  timers.fire(12000);
+  await until(() => panel.statusReads === 2, 'the USB readback did not start');
+  busy = false;
+  panel.notify();
+  finishCheck.resolve();
+  const record = panel.el('audio-record');
+  await until(() => !record.disabled, 'newer notification did not clear the busy flag');
+  assert.equal(timers.pending.size, 0);
+
+  busy = true;
+  panel.notify();
+  const [oldTimer] = timers.pending.keys();
+  panel.disconnect();
+  assert.equal(timers.pending.size, 0);
+  busy = false;
+  await panel.connect();
+  await oldTimer();
+  assert.equal(record.disabled, false);
+  assert.equal(panel.statusReads, 3);
+  assert.deepEqual(panel.commands, []);
+});
+
 test('failed setup removes its event listeners before a later connection', async () => {
   const timers = controlledTimers();
   const panel = makePanel({ timers });
@@ -2569,9 +2672,10 @@ test('one failed acknowledgement does not block new or older clips and remains r
   assert.equal(panel.el('audio-delete').disabled, false);
 });
 
-test('USB capture defers every pending receipt and confirms them when 0005 reports idle', async () => {
+test('USB capture defers every pending receipt and confirms them when 0005 readback reports idle', async () => {
+  const timers = controlledTimers();
   let busy = true;
-  const panel = makePanel({ usbCapture: () => busy });
+  const panel = makePanel({ timers, usbCapture: () => busy });
   const recordings = new Map([[7, recording(0x31)], [8, recording(0x32)]]);
   for (const [id, bytes] of recordings) panel.files.set(id, bytes);
   await panel.connect();
@@ -2592,9 +2696,11 @@ test('USB capture defers every pending receipt and confirms them when 0005 repor
   automatic.checked = false;
   automatic.emit('change');
   busy = false;
-  panel.notify();
-  panel.notify();
+  timers.fire(12000);
   await until(() => panel.receipts.size === 2 && !download.disabled, 'the released USB capture did not flush the receipts');
+  panel.notify();
+  panel.notify();
+  await panel.enqueueGatt(async () => {});
   assert.deepEqual(panel.receiptCommands.slice().sort(), [7, 8]);
   assert.deepEqual(panel.windows, windows);
   assert.deepEqual(panel.reads, reads);

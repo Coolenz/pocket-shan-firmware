@@ -199,6 +199,49 @@ class UsbRecordTest(unittest.TestCase):
                 usb_record.record_wav("COM9")
         open_selected.assert_not_called()
 
+    def test_prepared_recording_follows_the_original_usb_serial_after_renumbering(self):
+        pcm = b"\x40\x00\x80\xff\xfe\x7f" * 240000
+        connection = RecordingSerial(AUDIO_HEADER + pcm_frames(pcm, 3, 960) + AUDIO_END)
+        selected = SimpleNamespace(device="COM9", vid=0x303a, pid=0x1001, serial_number="selected", location=None)
+        replacement = SimpleNamespace(device="COM9", vid=0x303a, pid=0x1001, serial_number="replacement", location=None)
+        ports = [selected]
+        with (
+            patch("usb_ota_port.list_ports.comports", side_effect=lambda: ports[:]),
+            patch.object(usb_ota, "open_port", return_value=connection) as open_port,
+            patch.object(usb_record, "time", connection),
+            patch.object(usb_ota, "time", connection),
+        ):
+            capture = usb_record.prepare_record_wav("COM9")
+            open_port.assert_not_called()
+            selected.device = "COM12"
+            ports[:] = [replacement, selected]
+            result = capture()
+        open_port.assert_called_once_with("COM12")
+        self.assertEqual(connection.writes, [INFO_REQUEST, RECORD_REQUEST])
+        with wave.open(BytesIO(result), "rb") as audio:
+            self.assertEqual(audio.getparams()[:5], (1, 3, 48000, 480000, "NONE"))
+            self.assertEqual(audio.readframes(480000), pcm)
+
+    def test_prepared_recording_sends_no_commands_if_the_port_is_reused_while_opening(self):
+        connection = RecordingSerial(b"")
+        selected = SimpleNamespace(device="COM9", vid=0x303a, pid=0x1001, serial_number="selected", location=None)
+        replacement = SimpleNamespace(device="COM9", vid=0x303a, pid=0x1001, serial_number="replacement", location=None)
+        ports = [selected]
+
+        def open_replacement(_):
+            ports[:] = [replacement]
+            return connection
+
+        with (
+            patch("usb_ota_port.list_ports.comports", side_effect=lambda: ports[:]),
+            patch.object(usb_ota, "open_port", side_effect=open_replacement) as open_port,
+        ):
+            capture = usb_record.prepare_record_wav("COM9")
+            with self.assertRaises(usb_ota.PortLocationError):
+                capture()
+        open_port.assert_called_once_with("COM9")
+        self.assertEqual(connection.writes, [])
+
     def capture(self, connection):
         with patch.object(usb_record, "time", connection), patch.object(usb_ota, "time", connection):
             return usb_record.capture(connection)

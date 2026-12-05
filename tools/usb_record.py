@@ -182,15 +182,24 @@ def save_wav(output, recording):
             print(f"录音已保存。清理暂存文件 {staged} 失败：{cleanup}", file=sys.stderr)
 
 
-def record_wav(port):
+def prepare_record_wav(port):
+    """Select a USB device now and return a function that records from it later."""
     locator = OtaPort(port)
     if not locator.has_usb_serial:
         raise OtaError(f"无法确认 {port} 的 USB 设备序列号")
-    with _open_selected(locator) as (_, connection):
-        recording = capture(connection)
-    output = BytesIO()
-    write_wav(output, recording)
-    return output.getvalue()
+
+    def record_selected():
+        with _open_selected(locator) as (_, connection):
+            recording = capture(connection)
+        output = BytesIO()
+        write_wav(output, recording)
+        return output.getvalue()
+
+    return record_selected
+
+
+def record_wav(port):
+    return prepare_record_wav(port)()
 
 
 def main():
