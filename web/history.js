@@ -603,6 +603,13 @@ function createBreathObservationReader(record) {
   };
 }
 
+async function withBreathHistoryLock(deviceId, channel, signal, operation) {
+  if (signal.aborted) throw signal.reason;
+  const locks = globalThis.navigator?.locks;
+  if (!locks || !deviceId) return operation();
+  return locks.request(`zhihu-breath-history:${channel}:${deviceId}`, { signal }, operation);
+}
+
 function readBreathReplayPage(data, afterSequence, receivedAt) {
   if (!isBreathPacket(data) || data.byteLength < breathReplayHeaderBytes) return;
   const count = data.getUint8(1);
@@ -956,7 +963,7 @@ function observationCsvFilename(deviceId, daily, now = Date.now()) {
 
 globalThis.zhihuDeviceHistory = {
   store: observationStore, readBreathObservation, createBreathObservationReader, replayBreathObservations, createBreathHistorySync,
-  createBreathTailRecovery,
+  createBreathTailRecovery, withBreathHistoryLock,
   createRetainedBreathQuery, replayRetainedBreaths, createRetainedBreathBackfill, retainedBreathStatusText,
   formatObservationCsv, formatDailyObservationCsv, observationCsvFilename, observationDetailLimit, guidePresetNames,
 };

@@ -309,6 +309,8 @@ async function observeBreaths(current, primary, link) {
   const reader = observationHistory.createBreathObservationReader((entry) => record(entry, link.breathTail?.noteLive));
   const get = (number) => retryGattSetup(link, active,
     () => enqueueGatt(() => optionalCharacteristic(primary, number), link));
+  const queryPage = (channel, operation) => observationHistory.withBreathHistoryLock(
+    deviceId, channel, link.controller.signal, () => enqueueGatt(operation, link));
 
   const live = await get('a');
   if (live && active()) await retryGattSetup(link, active, () => observeGatt(link, live, reader.notify));
@@ -319,11 +321,11 @@ async function observeBreaths(current, primary, link) {
     await sync.start((afterSequence) => {
       const request = Uint8Array.of(1, 0, 0, 0, 0);
       new DataView(request.buffer).setUint32(1, afterSequence, true);
-      return enqueueGatt(async () => {
+      return queryPage('replay', async () => {
         if (!active()) return;
         await replay.writeValueWithResponse(request);
         if (active()) return replay.readValue();
-      }, link);
+      });
     });
   }
 
@@ -344,7 +346,7 @@ async function observeBreaths(current, primary, link) {
   }
   let retained;
   const backfill = observationHistory.createRetainedBreathBackfill({
-    readPage: (afterCursor) => enqueueGatt(async () => {
+    readPage: (afterCursor) => queryPage('retained', async () => {
       if (!active()) return;
       try { retained ??= await primary.getCharacteristic(characteristic(0x12)); } catch (error) {
         if (error.name === 'NotFoundError') return null;
@@ -353,7 +355,7 @@ async function observeBreaths(current, primary, link) {
       if (!active()) return;
       await retained.writeValueWithResponse(observationHistory.createRetainedBreathQuery(afterCursor));
       if (active()) return retained.readValue();
-    }, link),
+    }),
     onBreath: (bootKey, breath) => active() && observations.noteBreath(deviceId, bootKey, breath),
     isActive: active,
     onStatus: showRetainedHistory,
