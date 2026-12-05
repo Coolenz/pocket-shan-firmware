@@ -55,6 +55,7 @@ OFFLINE_CAPTURE_MARGIN = 1
 OFFLINE_SAVE_GRACE = 2
 MIN_STANDBY_RECORDING_SECONDS = 15
 RECORDING_START_TIMEOUT = 5
+RECORDING_SAMPLE_AT_SECONDS = 10
 STANDBY_POLL_SECONDS = 0.25
 DIAGNOSTIC_SETTLE_SECONDS = 0.5
 
@@ -267,7 +268,7 @@ class NoseRecorder:
         if self.state.phase != 0 or self.state.flags & 0x18:
             raise RecordingCheckError("鼻键录音验收期间进入了引导、提醒或投喂状态")
         if self.hardware.flags & 0x05 != 0x05:
-            raise RecordingCheckError("GPIO13 鼻键和 INMP441 必须均已初始化")
+            raise RecordingCheckError("GPIO1 鼻键和 INMP441 必须均已初始化")
         if not self.status[0] & STATUS_AVAILABLE or self.status[0] & STATUS_USB_CAPTURE:
             raise RecordingCheckError("录音区未就绪或麦克风已被 USB 原声录音占用")
 
@@ -697,7 +698,8 @@ class RecordingStandbyCheck:
                     # A slow GATT read can straddle the expected transition. Use a confirmed awake
                     # read after the lower bound, not just the receipt time of the first asleep read.
                     if last_awake_at is None or last_awake_at - latest < minimum:
-                        raise RecordingCheckError("BLE 回报的时间证据不足，无法确认保存后约 10 秒进入待机")
+                        raise RecordingCheckError(
+                            f"BLE 回报的时间证据不足，无法确认保存后约 {EXPECTED_STANDBY_SECONDS} 秒进入待机")
                 break
             last_awake_at = read_at
             await asyncio.sleep(STANDBY_POLL_SECONDS)
@@ -732,9 +734,9 @@ class RecordingStandbyCheck:
                 break
             await asyncio.sleep(STANDBY_POLL_SECONDS)
 
-        report("麦克风已唤醒并开始采集，等待录音跨过 10 秒再核对采样计数。")
-        # Both reads must follow the threshold and allow for the firmware's diagnostic publish interval.
-        next_sample = captured_at + EXPECTED_STANDBY_SECONDS + DIAGNOSTIC_SETTLE_SECONDS
+        report("麦克风已唤醒并开始采集，稍后核对录音期间的采样计数。")
+        # Leave time for both reads before automatic stop and for the diagnostic cache to update.
+        next_sample = captured_at + RECORDING_SAMPLE_AT_SECONDS + DIAGNOSTIC_SETTLE_SECONDS
         samples = []
         while len(samples) < 2:
             await asyncio.sleep(STANDBY_POLL_SECONDS)
@@ -746,7 +748,7 @@ class RecordingStandbyCheck:
         if not await self.capture_is_active(initial_count, latest_id, initial_error):
             raise RecordingCheckError("读取晚段采样时，录音已经结束")
         if samples[0] == samples[1]:
-            raise RecordingCheckError("录音超过 10 秒后，麦克风采样计数未继续增加")
+            raise RecordingCheckError("麦克风采样计数在录音期间未继续增加")
         return captured_at
 
 
@@ -874,7 +876,7 @@ async def verify_recording(client, service, uuid_stem, seconds, output, *, ffmpe
                         raise RecordingCheckError("录音待机验收未找到唯一新增的板载录音")
                     if last_busy_at is None:
                         raise RecordingCheckError("缺少保存前的录音回报，无法确认待机时机")
-                    report("已确认录音超过 10 秒后仍在采样，录音已保存，等待恢复待机。")
+                    report("已确认录音期间持续采样，录音已保存，等待恢复待机。")
                     elapsed = await standby.stable_standby(saved_between=(last_busy_at, saved_at))
                     if await recording_boot(client, service, uuid_stem) != boot:
                         raise RecordingCheckError("录音待机验收期间设备重启")

@@ -33,15 +33,15 @@ menu "Zhihu board"
                 and the configured digital airflow input have priority.
 
         config TOY_BSP_DISABLE_AIRFLOW_DO
-            bool "Disable GPIO9 airflow input for microphone-only trials"
+            bool "Disable digital airflow input for microphone-only trials"
             depends on TOY_BSP_MIC_AIRFLOW
             default n
             help
                 Disable the digital airflow input explicitly when testing the microphone
-                backup. GPIO9 remains reserved for the airflow module.
+                backup. The board's airflow GPIO remains reserved for the module.
 
         choice TOY_BSP_BUTTON_POLARITY
-            prompt "GPIO13 nose button polarity"
+            prompt "Nose button polarity"
             default TOY_BSP_BUTTON_POLARITY_AUTO
 
             config TOY_BSP_BUTTON_POLARITY_AUTO
@@ -53,7 +53,7 @@ menu "Zhihu board"
         endchoice
 
         choice TOY_BSP_AIRFLOW_POLARITY
-            prompt "GPIO9 digital airflow polarity"
+            prompt "Digital airflow polarity"
             depends on !TOY_BSP_DISABLE_AIRFLOW_DO
             default TOY_BSP_AIRFLOW_POLARITY_AUTO
 
@@ -68,11 +68,9 @@ menu "Zhihu board"
         config TOY_BSP_LED_GPIO
             int "WS2812B data GPIO (-1 disables the ring)"
             range -1 48
-            default 0
+            default 41
             help
-                GPIO0 drives the belly LED DIN once the application starts.
-                Keep the DIN circuit from pulling GPIO0 low during reset so the
-                ESP32-S3 can boot from flash.
+                The default board connects the belly LED strip DIN to GPIO41.
 
         choice TOY_BSP_LED_LAYOUT
             prompt "WS2812B pixel layout"
@@ -92,8 +90,7 @@ menu "Zhihu board"
             int "WS2812B LED count"
             range 9 9 if TOY_BSP_LED_LAYOUT_GRID
             range 1 32 if !TOY_BSP_LED_LAYOUT_GRID
-            default 9 if TOY_BSP_LED_LAYOUT_GRID
-            default 12
+            default 9
 
         config TOY_BSP_LED_RING_ORIGIN
             int "Index of the first arc center on the LED ring"

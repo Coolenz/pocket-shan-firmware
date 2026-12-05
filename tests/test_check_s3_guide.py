@@ -281,8 +281,8 @@ class NoseGuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.presses, 1)
 
     async def test_rejects_unproven_or_incorrect_physical_acceptance_with_no_control_write(self):
-        cases = (("unrelated_start", "恰好一次 GPIO13"), ("legacy_ends", "阶段顺序异常"),
-                 ("unrelated_stop", "第二次 GPIO13 鼻键按压超时"), ("late_stop", "1 秒内"),
+        cases = (("unrelated_start", "恰好一次 GPIO1"), ("legacy_ends", "阶段顺序异常"),
+                 ("unrelated_stop", "第二次 GPIO1 鼻键按压超时"), ("late_stop", "1 秒内"),
                  ("stop_uncertain", "时间分辨率不足"),
                  ("double_stop", "应只按一次鼻键"), ("mock", "使用模拟外设"), ("unready", "鼻键诊断"))
         for fault, message in cases:
@@ -481,6 +481,7 @@ class StandbyClient(FakeClient):
         elif self.fault == "sampling_while_asleep":
             samples[4] += 48000
         self.diagnostic_reads = iter(samples)
+        self.diagnostic_times = []
         self.diagnostic_number = 0
 
     async def read_gatt_char(self, characteristic, *, use_cached):
@@ -488,6 +489,7 @@ class StandbyClient(FakeClient):
             return await super().read_gatt_char(characteristic, use_cached=use_cached)
         assert use_cached is False
         self.diagnostic_number += 1
+        self.diagnostic_times.append(self.clock)
         samples = next(self.diagnostic_reads)
         if self.fault == "slow_read_masks_sampling":
             if self.diagnostic_number == 4:
@@ -496,9 +498,9 @@ class StandbyClient(FakeClient):
                 samples += 48000
         return b"\x01\x01" + samples.to_bytes(4, "little") + bytes(10)
 
-    def update(self, at, phase=guide.IDLE, remaining=0, flags=0):
+    def update(self, at, phase=guide.IDLE, remaining=0, flags=0, *, count=0):
         self.clock = at
-        self.state = packet(phase=phase, remaining=remaining, flags=flags)
+        self.state = packet(phase=phase, count=count, remaining=remaining, flags=flags)
         self.notifier(2, self.state)
 
     async def write_gatt_char(self, characteristic, command, *, response):
@@ -507,21 +509,23 @@ class StandbyClient(FakeClient):
         at = self.clock + 0.02
         if command == bytes((1, 2)):
             self.active = 0
+            self.guide_started_at = at
             self.update(at, guide.CALIBRATE, 2000, guide.MIC_STANDBY_FLAG)
             self.update(at + 0.2, guide.CALIBRATE, 1800)
             self.update(at + 3.0, guide.INHALE, 3000)
             self.update(at + 7.0, guide.HOLD, 1000)
-            self.update(at + 8.3, guide.EXHALE, 5700)
-            self.update(at + 9.6, guide.EXHALE, 4400,
-                        guide.MIC_STANDBY_FLAG if self.fault == "sleep_during_guide" else 0)
-            self.update(at + 11.2, guide.EXHALE, 2800)
+            self.update(at + 59.4, guide.EXHALE, 2600, count=4)
+            self.update(at + 60.94, guide.EXHALE, 1060,
+                        guide.MIC_STANDBY_FLAG if self.fault == "sleep_during_guide" else 0, count=4)
+            self.update(at + 61.2, guide.EXHALE, 800, count=4)
+            self.update(at + 62.4, guide.INHALE, 3600, count=5)
             return
 
         assert command == bytes((1, 3))
         self.active = 255
         self.update(at, flags=1)
         self.update(at + 0.40)
-        delay = 4 if self.fault == "early_standby" else 10.46
+        delay = 10 if self.fault == "early_standby" else 60.46
         self.sleep_at = at + delay
         for period in (0, 0.94, 1.95, 2.97, 4.02, 5.1):
             flags = guide.MIC_STANDBY_FLAG
@@ -548,7 +552,10 @@ class StandbyAcceptanceTest(unittest.IsolatedAsyncioTestCase):
     async def test_wakes_and_keeps_sampling_then_reenters_standby_after_stop_feedback(self):
         client = StandbyClient()
         report = await self.verify(client)
-        self.assertIn("10.46 秒进入麦克风待机", report[-1])
+        self.assertIn("60.46 秒进入麦克风待机", report[-1])
+        first, second = client.diagnostic_times[1:3]
+        self.assertGreaterEqual(first, client.guide_started_at + 60)
+        self.assertGreaterEqual(second - first, 1)
         self.assertEqual(client.commands, [b"\x01\x02", b"\x01\x03"])
         self.assertIsNone(client.notifier)
 

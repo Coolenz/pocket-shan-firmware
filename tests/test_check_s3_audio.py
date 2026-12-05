@@ -224,7 +224,7 @@ class NoseToy(WindowToy):
         self.telemetry[channel](channel, data)
 
     def saved(self, error=0):
-        # The 0005 terminal notification can arrive before the GPIO13 release diagnostic.
+        # The 0005 terminal notification can arrive before the GPIO1 release diagnostic.
         self.emit(5, self.status_packet(clip_id=42, count=2, error=error))
         self.emit(2, self.state_packet())
 

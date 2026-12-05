@@ -40,7 +40,7 @@ python -m http.server 8765 --bind 127.0.0.1 --directory web
 
 运行看山食堂仓库的 `host/memo/serve.py --diagnostics D:\zhihu\web` 后，打开 [带离线纪要的 S3 联调页](http://localhost:8767/s3/)。收到录音后可点击「生成离线纪要」，也可断开设备后从本地录音选择既有文件。转写使用电脑上的本地模型。纪要保留录音开始时的实际目标色，旧录音按已有情绪编号使用默认色。再次选择同一段录音，会打开已经保存的纪要，可继续编辑并下载 Markdown。
 
-麦克风由独立的 I²S 任务接收 DMA 数据，USB 原声录音使用 48 kHz、24 位单声道 PCM。设备在空闲待机 10 秒后暂停麦克风时钟，开始交互、USB 原声录音或板载录音会恢复采样。USB OTA 和鼻键扫描在待机期间保持工作。
+麦克风由独立的 I²S 任务接收 DMA 数据，USB 原声录音使用 48 kHz、24 位单声道 PCM。设备空闲满 60 秒后暂停麦克风时钟，开始交互、USB 原声录音或板载录音会恢复采样。USB OTA 和鼻键扫描在待机期间保持工作。
 
 真实板在确认启动前会检查麦克风 DMA 是否持续交付新帧。启动自检失败时可用 BLE 查看硬件诊断，并按 USB OTA 恢复流程处理。有意在麦克风不可用的板子上调试时，可在 `Zhihu board` 菜单关闭 `TOY_BSP_REQUIRE_MIC_ON_STARTUP`。[麦克风启动自检](docs/功能框图.md#麦克风启动自检)
 
@@ -48,9 +48,11 @@ python -m http.server 8765 --bind 127.0.0.1 --directory web
 
 S3 联调页和 `tools/check_s3.py` 可查看麦克风的 DMA 丢块、录音缓冲区溢出、I²S 读取错误和本次采集故障。闪存写入期间的录音对照测试可使用[独立 I²S IRAM 构建](docs/功能框图.md#闪存写入与录音诊断)。
 
-真实板默认在 GPIO0 驱动肚皮的 WS2812B，采用 12 灯单圈布局。灯板 DIN 接 GPIO0，灯板与开发板共地，上电和复位时 GPIO0 需保持高电平。腹灯跟随吸气渐亮、屏息保持和呼气渐暗。录音时，腹灯用开录时的情绪色循环渐亮和渐暗。实际灯数和布局可在 `idf.py menuconfig` 的 `Zhihu board` 中调整，马达和 FSR 接线后也在此启用。[板级配置和验收步骤](docs/功能框图.md#灯环马达与捏握)
+当前鼻键 OUT 接 GPIO1，VCC 接 GPIO2，GND 接地。固件启动时将 GPIO2 拉高，运行期间保持供电。气流传感器 DO 接 GPIO42。INMP441 的 SD 接 GPIO4，WS 接 GPIO6，SCK 接 GPIO5，L/R 接地。[接线与输入自测](docs/功能框图.md#当前接线与输入自测)
 
-SDP31 也可在同一菜单填写 SDA、SCL、I²C 地址和安装方向。网页会显示原始压差。呼吸判定在完成校准后使用有效压差，缺少有效压差时用 GPIO9。[SDP31 配置与校准](docs/功能框图.md#sdp31-数字压差)
+真实板默认使用 9 颗 WS2812B，DIN 接 GPIO41，灯板与开发板共地。沿用单圈布局和双弧扩亮效果。腹灯跟随吸气渐亮、屏息保持和呼气渐暗。录音时，腹灯用开录时的情绪色循环渐亮和渐暗。实际灯数和布局可在 `idf.py menuconfig` 的 `Zhihu board` 中调整，马达和 FSR 接线后也在此启用。[板级配置和验收步骤](docs/功能框图.md#灯环马达与捏握)
+
+SDP31 也可在同一菜单填写 SDA、SCL、I²C 地址和安装方向。网页会显示原始压差。呼吸判定在完成校准后使用有效压差，缺少有效压差时用 GPIO42。[SDP31 配置与校准](docs/功能框图.md#sdp31-数字压差)
 
 可另行构建「麦克风备用气流」联调版，在只有麦克风可用时检查声学吹气判定。该版用已有 INMP441 采样计算相对幅度，网页显示校准状态和使用的输入源。[备用气流构建与验收](docs/功能框图.md#麦克风备用气流)
 
@@ -93,17 +95,17 @@ python .\tools\usb_ota.py --port COM9
 
 从待机自动验收呼吸引导，可运行 `python .\tools\check_s3.py --guide-test all`，分别验证三种节拍的一口完整呼吸。要核对默认节拍连续十口，运行 `python .\tools\check_s3.py --guide-test default --guide-cycles 10`。工具订阅 BLE 状态通知，检查阶段顺序、时长、计数和马达指令。阶段内按设备剩余时间核对 100 ms 脉冲及连续脉冲间的 80 ms 间隔。测试结束时发出停止指令，核对待机状态和两次停止提示。实物震动、出光和传感器读数仍需直接观察。多个同名设备同时广播时用 `--address` 选择。
 
-按 V3 PRD 验收实体鼻键时，设备空闲并断开网页连接后运行 `python .\tools\check_s3.py --nose-guide-test`。按终端提示单击鼻键，等默认 4–2–6 节拍完成十口并进入第十一口后再次单击。工具通过 GPIO13 按压回报和 BLE 状态核对校准、阶段、亮度、马达指令及停止后 1 秒内回待机，仅订阅和读取设备。
+按 V3 PRD 验收实体鼻键时，设备空闲并断开网页连接后运行 `python .\tools\check_s3.py --nose-guide-test`。按终端提示单击鼻键，等默认 4–2–6 节拍完成十口并进入第十一口后再次单击。工具通过 GPIO1 按压回报和 BLE 状态核对校准、阶段、亮度、马达指令及停止后 1 秒内回待机，仅订阅和读取设备。
 
 验收三轮练习时，运行 `python .\tools\check_s3.py --guide-test all --guide-three-rounds`。工具检查各节拍的三轮顺序、3 秒完成阶段和设备自动回待机。成功完成时由设备自行结束练习。
 
-运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、超过 10 秒仍在采样，以及停止后重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
+设备空闲满 60 秒会自动待机并熄灭腹灯，鼻键和 BLE 仍可唤醒引导或录音。运行 `python .\tools\check_s3.py --standby-test` 可自动验收麦克风待机、默认引导唤醒、引导期间持续采样，以及停止后约 60 秒重新待机和采样计数稳定。开始前让玩具空闲，并断开网页的 BLE 连接。
 
 验收情绪回报与断线持续引导时，断开网页蓝牙，让设备待机并保持松手，再运行 `python .\tools\check_s3.py --emotion-link-test`。工具从写入情绪命令前计时，要求 5 秒内收到目标情绪和输出色值。随后断开蓝牙 13 秒，重连同一设备核对启动标识、情绪、节拍和呼吸计数。工具会尝试停止本次引导，设备保留验收时选的新情绪。手机点击到实际灯环换色的时间按实物流程测量。
 
 从待机验收录音和蓝牙传输，可运行 `python .\tools\check_s3.py --record-test 5 --output .\recordings\ble-5s.opus`。工具经 BLE 完整下载录音，核对 Ogg 页 CRC、结束页和容器样本数。有可用 FFmpeg 时，还会解码并核对 48 kHz 单声道的实际样本数。FFmpeg 默认从 `PATH` 查找，也可用 `--ffmpeg` 指定可执行文件路径。系统找不到 FFmpeg 时，输出会标明只完成传输和容器校验。通过本次检查后才保存到指定的新文件。板上录音保留，可继续用网页管理。运行前断开网页蓝牙连接。
 
-用 `python .\tools\check_s3.py --record-test 15 --record-standby-test --output .\recordings\ble-standby.opus` 验收录音跨过 10 秒后仍在采样。工具先确认麦克风处于待机，从实际开始采集计时，第 10 秒后读取两次采样计数。自动保存后，再核对约 10 秒进入待机且采样计数稳定。检查通过后才下载和导出。录制至少 15 秒，保持玩具空闲并断开网页的 BLE 连接。
+用 `python .\tools\check_s3.py --record-test 15 --record-standby-test --output .\recordings\ble-standby.opus` 验收待机唤醒和录音期间持续采样。工具先确认麦克风处于待机，在录音期间读取两次采样计数。自动保存后，再核对约 60 秒进入待机且采样计数稳定。检查通过后才下载和导出。录制至少 15 秒，保持玩具空闲并断开网页的 BLE 连接。
 
 默认录音验收走 `0006` 分块读取。要单独验收网页使用的 `0007` 窗口通知，可运行 `python .\tools\check_s3.py --record-test 5 --transfer window --output .\recordings\ble-window-5s.opus`。窗口验收要求每个窗口都按连续偏移收齐。在单连接验收中，超时、断线或响应数据有误都会使本次验收失败。
 
@@ -123,9 +125,9 @@ python .\tools\usb_ota.py --port COM9
 
 在同一块开发板上联合验收 USB 原声和 BLE 引导，可运行 `python .\tools\check_s3.py --usb-guide-test --port COM9 --output .\recordings\usb-guide.wav`。先断开网页蓝牙连接并让开发板待机；发现多个同名设备时，增加 `--address` 指定与 USB 串口对应的设备。工具在首个呼气阶段启动 10 秒原声录音，检查呼吸历史在录音结束后补写，再核对 USB OTA 仍可查询。通过后才输出 WAV。
 
-验收已接线的 GPIO13 鼻键、GPIO9 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
+验收已接线的 GPIO1 鼻键、GPIO42 气流 DO 和 INMP441 时，运行 `python .\tools\check_s3.py --input-test`，按终端提示按鼻键开始、先完成一口安静呼吸、再在呼气阶段持续吹气，最后按鼻键结束。工具只读取和订阅蓝牙回传，核对按键边沿、呼吸判定和麦克风非零采样。验收前后的静止电平一致时，输出两个 GPIO 的原始电平。
 
-加上 `--input-hold-test` 可实物验收持续气流。按提示用小风扇等可控气流源跨两次呼气保持气流，检查 GPIO9 只记一口。停气等待释放，随后在下一口重新触发，工具检查能再次计入。
+加上 `--input-hold-test` 可实物验收持续气流。按提示用小风扇等可控气流源跨两次呼气保持气流，检查 GPIO42 只记一口。停气等待释放，随后在下一口重新触发，工具检查能再次计入。
 
 可以用 `python -m unittest discover -s tests -p 'test_usb_ota*.py' -v` 运行模拟串口回归测试。
 

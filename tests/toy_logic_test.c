@@ -1229,28 +1229,42 @@ static void test_standby(void)
     toy_t toy;
     toy_breath_t report;
     const bsp_inputs_t quiet = {0};
-    toy_init(&toy, 100);
-    assert(!toy_update_standby(&toy, 10099, false));
-    assert(toy_update_standby(&toy, 10100, false));
-    assert(!toy_update_standby(&toy, 10120, true));
-    assert(!toy_update_standby(&toy, 20119, false));
+    const uint32_t idle_ms = 60000;
+    const uint32_t boot_at = 100;
+    const uint32_t wake_at = boot_at + idle_ms + 20;
+    toy_init(&toy, boot_at);
+    assert(!toy_update_standby(&toy, boot_at + idle_ms - 1, false));
+    assert(toy_update_standby(&toy, boot_at + idle_ms, false));
+    assert(!toy_update_standby(&toy, wake_at, true));
+    assert(!toy_update_standby(&toy, wake_at + idle_ms - 1, false));
 
-    toy_start(&toy, 20000);
-    assert(!toy_update_standby(&toy, 30000, false));
-    toy_stop(&toy, NULL, 30020, NULL);
-    assert(!toy_update_standby(&toy, 30020, false));
-    assert(!toy_step(&toy, &quiet, 30420, &report));
-    assert(toy_update_standby(&toy, 40020, false));
+    const uint32_t guide_at = wake_at + idle_ms;
+    const uint32_t stop_at = guide_at + idle_ms + 40;
+    toy_start(&toy, guide_at);
+    for (uint32_t now = guide_at; now < stop_at; now += 20) {
+        toy_step(&toy, &quiet, now, &report);
+    }
+    assert(toy.count > 0 && !toy.haptic_count);
+    assert(!toy_update_standby(&toy, stop_at - 20, false));
+    toy_stop(&toy, NULL, stop_at, NULL);
+    assert(!toy_update_standby(&toy, stop_at, false));
+    assert(!toy_step(&toy, &quiet, stop_at + 400, &report));
+    assert(toy_update_standby(&toy, stop_at + idle_ms, false));
 
-    toy_set_recording(&toy, true, true, 40020);
-    assert(!toy_update_standby(&toy, 50020, false));
-    toy_set_recording(&toy, false, false, 50040);
+    const uint32_t record_at = stop_at + idle_ms;
+    const uint32_t record_end_at = record_at + idle_ms + 20;
+    toy_set_recording(&toy, true, true, record_at);
+    assert(!toy_step(&toy, &quiet, record_at + 400, &report) && !toy.haptic_count);
+    assert(!toy_update_standby(&toy, record_at + idle_ms, false));
+    toy_set_recording(&toy, false, false, record_end_at);
+    assert(!toy_step(&toy, &quiet, record_end_at + 400, &report) && !toy.haptic_count);
     toy_remind(&toy);
-    assert(!toy_update_standby(&toy, 60040, false));
+    assert(!toy_update_standby(&toy, record_end_at + idle_ms, false));
 
-    toy_init(&toy, UINT32_MAX - 5000);
-    assert(!toy_update_standby(&toy, 4998, false));
-    assert(toy_update_standby(&toy, 4999, false));
+    const uint32_t boot_near_wrap = UINT32_MAX - 5000;
+    toy_init(&toy, boot_near_wrap);
+    assert(!toy_update_standby(&toy, boot_near_wrap + idle_ms - 1, false));
+    assert(toy_update_standby(&toy, boot_near_wrap + idle_ms, false));
 }
 
 static void test_three_round_guides(void)

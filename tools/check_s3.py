@@ -16,8 +16,9 @@ if __package__:
     from .check_s3_audio import (MIN_OFFLINE_RECORDING_SECONDS, MIN_STANDBY_RECORDING_SECONDS, RecordingCheckError,
                                  find_ffmpeg, verify_recording)
     from .check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
-    from .check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
-                                 GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
+    from .check_s3_guide import (EXPECTED_STANDBY_SECONDS, GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED,
+                                 GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS, GuideCheckError, read_preset_report,
+                                 verify_guide, verify_nose_guide, verify_standby)
     from .check_s3_inputs import InputCheckError, verify_inputs
     from .check_s3_usb_guide import UsbGuideCheckError, verify_usb_guide
 else:
@@ -26,8 +27,9 @@ else:
     from check_s3_audio import (MIN_OFFLINE_RECORDING_SECONDS, MIN_STANDBY_RECORDING_SECONDS, RecordingCheckError,
                                 find_ffmpeg, verify_recording)
     from check_s3_emotion import EmotionLinkCheckError, verify_emotion_link
-    from check_s3_guide import (GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED, GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS,
-                                GuideCheckError, read_preset_report, verify_guide, verify_nose_guide, verify_standby)
+    from check_s3_guide import (EXPECTED_STANDBY_SECONDS, GUIDE_FINITE_ACTIVE, GUIDE_FINITE_SUPPORTED,
+                                GUIDE_TEST_PRESETS, GUIDE_THREE_ROUNDS, GuideCheckError, read_preset_report,
+                                verify_guide, verify_nose_guide, verify_standby)
     from check_s3_inputs import InputCheckError, verify_inputs
     from check_s3_usb_guide import UsbGuideCheckError, verify_usb_guide
 
@@ -191,7 +193,7 @@ def diagnostics_text(data):
               if flags & 4 else "未就绪")
     airflow = (f"{'有气流' if flags & 32 else '静止'}（原始 {int(bool(flags & 16))}），累计跳变 {edges}"
                if flags & 8 else "未就绪")
-    return f"麦克风 {mic}\n  鼻键 GPIO13 {button}\n  气流 GPIO9 {airflow}"
+    return f"麦克风 {mic}\n  鼻键 GPIO1 {button}\n  气流 GPIO42 {airflow}"
 
 
 def mic_faults_text(data):
@@ -617,9 +619,9 @@ def main(argv=None):
     mode.add_argument("--nose-record-test", action="store_true",
                       help="按提示双击鼻键开始、单击提前停录，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--input-test", action="store_true",
-                      help="按提示操作实物，验收 GPIO13 鼻键、GPIO9 气流和 INMP441 采样")
+                      help="按提示操作实物，验收 GPIO1 鼻键、GPIO42 气流和 INMP441 采样")
     mode.add_argument("--standby-test", action="store_true",
-                      help="验收麦克风待机、呼吸唤醒、引导期间采样和停后 10 秒待机")
+                      help=f"验收麦克风待机、呼吸唤醒、引导期间采样和停后 {EXPECTED_STANDBY_SECONDS} 秒待机")
     mode.add_argument("--breath-archive-check", action="store_true",
                       help="逐页验收保留的板载呼吸记录，检查时间和启动来源")
     mode.add_argument("--emotion-link-test", action="store_true",
@@ -641,7 +643,7 @@ def main(argv=None):
     parser.add_argument("--nose-auto-stop", action="store_true",
                         help="配合 --nose-record-test 等待鼻键录音自动停止")
     parser.add_argument("--input-hold-test", action="store_true",
-                        help="配合 --input-test，用可控持续气流验收 GPIO9 只计一次及释放后再次触发")
+                        help="配合 --input-test，用可控持续气流验收 GPIO42 只计一次及释放后再次触发")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--save-breath-baseline", type=Path, metavar="文件.json",
                           help="配合 --breath-archive-check 保存重启前的板载记录")

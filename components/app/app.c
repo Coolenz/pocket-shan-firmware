@@ -844,7 +844,8 @@ static void run_toy(void *arg)
         }
         refresh_feed_transaction(&toy, now, connectivity_ble_control_session());
         const bool next_standby = toy_update_standby(&toy, now, interaction);
-        if (standby != next_standby) {
+        const bool standby_changed = standby != next_standby;
+        if (standby_changed) {
             bsp_set_standby(next_standby);
             standby = next_standby;
         }
@@ -852,13 +853,18 @@ static void run_toy(void *arg)
         const bool mic_changed = mic_standby != last_mic_standby;
         const uint32_t telemetry_ms = mic_standby ? 1000 : 200;
         last_mic_standby = mic_standby;
-        const bsp_outputs_t output = toy_outputs(&toy, now);
+        bsp_outputs_t output = toy_outputs(&toy, now);
+        if (standby) {
+            output.brightness = 0;
+            output.halo = 0;
+        }
         const bool motor_changed = output.motor != last_output.motor;
         const bool capture_changed = toy.capturing != was_capturing;
         bsp_write_outputs(&output);
         last_output = output;
         publish_emotion_profile(&toy);
-        if (mic_changed || now - last_publish >= telemetry_ms || toy.phase != previous_phase || toy.recording != was_recording ||
+        if (standby_changed || mic_changed || now - last_publish >= telemetry_ms ||
+            toy.phase != previous_phase || toy.recording != was_recording ||
             capture_changed || toy.feed_waiting != was_waiting || motor_changed) {
             publish_state(&toy, &input, &output, now, mic_standby);
             last_publish = now;

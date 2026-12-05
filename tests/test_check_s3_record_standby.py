@@ -11,6 +11,7 @@ from tools.check_s3_audio import RecordingCheckError, SAMPLE_RATE, verify_record
 
 
 SECONDS = 15
+STANDBY_SECONDS = 60
 START = (1, struct.pack("<BBH", 1, 9, SECONDS))
 
 
@@ -30,7 +31,7 @@ class StandbyRecordingToy(Toy):
     async def sleep(self, delay):
         assert delay >= 0
         self.clock += delay
-        assert self.clock < 180, "standby acceptance did not settle in bounded time"
+        assert self.clock < 100 + SECONDS + STANDBY_SECONDS + 15, "standby acceptance did not settle in bounded time"
 
     async def write_gatt_char(self, characteristic, packet, *, response):
         await super().write_gatt_char(characteristic, packet, response=response)
@@ -47,7 +48,7 @@ class StandbyRecordingToy(Toy):
         saved = started and self.clock >= self.idle_since
         busy = started and not saved
         elapsed = max(0, self.clock - self.capture_starts) if started else 0
-        standby_delay = 6 if self.fault == "early after save" else 10
+        standby_delay = 10 if self.fault == "early after save" else STANDBY_SECONDS
         asleep = not started or (saved and self.clock >= self.idle_since + standby_delay and self.fault != "never asleep")
         asleep |= self.fault == "early standby" and capturing and elapsed >= 6
         if characteristic == 0x02:
@@ -67,7 +68,7 @@ class StandbyRecordingToy(Toy):
             if self.fault == "early freeze":
                 span = min(elapsed, 9.75)
             elif self.fault != "sampling during standby":
-                span = min(elapsed, SECONDS + 10.5)
+                span = min(elapsed, SECONDS + STANDBY_SECONDS + 0.5)
             # Place the wrap between the two late sampling checks.
             samples = ((1 << 32) - 11 * SAMPLE_RATE + round(span * SAMPLE_RATE)) & 0xFFFFFFFF
             self.diagnostic_reads.append((self.clock, capturing, asleep, samples))
@@ -116,7 +117,7 @@ class RecordingStandbyTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(end[0] - start[0], 1 - 1e-6)
         return start[1], end[1]
 
-    async def test_records_past_ten_seconds_and_settles_back_into_mic_standby(self):
+    async def test_records_and_settles_back_into_mic_standby_after_one_minute(self):
         toy = StandbyRecordingToy()
         with TemporaryDirectory() as directory:
             output = Path(directory) / "verified.opus"
@@ -132,7 +133,7 @@ class RecordingStandbyTests(unittest.IsolatedAsyncioTestCase):
         before = [(at, count) for (at, _, asleep, count) in toy.diagnostic_reads
                   if asleep and at < toy.capture_starts]
         after = [(at, count) for (at, _, asleep, count) in toy.diagnostic_reads
-                 if asleep and at >= toy.idle_since + 10]
+                 if asleep and at >= toy.idle_since + STANDBY_SECONDS]
         for samples in (before, after):
             self.assertGreaterEqual(len(samples), 2)
             self.assertGreaterEqual(samples[-1][0] - samples[0][0], 2 - 1e-6)
@@ -170,7 +171,7 @@ class RecordingStandbyTests(unittest.IsolatedAsyncioTestCase):
                         await self.verify(toy, output)
                     self.assertFalse(output.exists())
                     self.assert_single_start(toy)
-                    self.assertGreaterEqual(toy.clock - toy.idle_since, 10)
+                    self.assertGreaterEqual(toy.clock - toy.idle_since, STANDBY_SECONDS)
                     self.verify_late_sample_pair(toy)
 
     async def test_distinguishes_early_standby_from_an_ambiguous_ble_timing_window(self):

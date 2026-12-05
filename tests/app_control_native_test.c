@@ -34,9 +34,13 @@ static uint32_t board_next_guide_at;
 static bool board_starts_guiding, board_skips_click_deadline;
 static uint32_t board_guide_started_at, board_guide_stopped_at;
 static uint8_t board_flags, board_mode, board_mood, board_mic_flags;
+enum { BOARD_LED_SLEEP_AT = 60000, BOARD_LED_WAKE_AT = BOARD_LED_SLEEP_AT + 40,
+       BOARD_LED_GUIDE_AT = BOARD_LED_WAKE_AT + 400 };
+static unsigned board_led_standby_changes;
+static uint32_t board_led_state_at[2];
 typedef enum {
     BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
-    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY, BOARD_RECORD_OFFLINE,
+    BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_CLICK_BOUNDARY, BOARD_RECORD_OFFLINE, BOARD_LED_STANDBY,
 } board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
@@ -273,9 +277,20 @@ void vTaskSuspend(TaskHandle_t task)
 void vTaskDelayUntil(TickType_t *wake, TickType_t period)
 {
     assert(board_running && period == pdMS_TO_TICKS(20));
+    const uint32_t tick = board_ms;
     board_ms += 20;
     *wake += period;
-    if (board_scenario == BOARD_CLICK_BOUNDARY) {
+    if (board_scenario == BOARD_LED_STANDBY) {
+        if (board_ms == BOARD_LED_SLEEP_AT - 200) {
+            // A late poll moves the periodic BLE report away from the standby boundary.
+            board_ms += 20;
+            *wake += period;
+        }
+        if (tick == BOARD_LED_SLEEP_AT || tick == BOARD_LED_WAKE_AT || tick == BOARD_LED_GUIDE_AT) {
+            assert(board_led_state_at[0] == tick && board_led_state_at[1] == tick);
+        }
+        if (tick == BOARD_LED_GUIDE_AT) longjmp(board_done, 1);
+    } else if (board_scenario == BOARD_CLICK_BOUNDARY) {
         if (board_skips_click_deadline && board_ms == 420) {
             // Model a late app poll at the boundary while the hardware still sees the next press.
             board_ms += 20;
@@ -339,6 +354,9 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
 bsp_inputs_t bsp_read_inputs(uint32_t now)
 {
     assert(board_running && now == board_ms);
+    if (board_scenario == BOARD_LED_STANDBY) {
+        return (bsp_inputs_t){.nose_pressed = now == BOARD_LED_WAKE_AT};
+    }
     if (board_scenario == BOARD_SHUTDOWN && now == 14000) {
         // Let the independent restart task request a stop while this observation is in progress.
         atomic_store(&toy_restart_state, TOY_RESTART_REQUESTED);
@@ -373,9 +391,20 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
                             .airflow_active = now >= (board_scenario == BOARD_SHUTDOWN ? 13400 : 13500) &&
                                               now <= 14000, .battery = 82 };
 }
+
+static bool board_led_awake(void)
+{
+    return board_ms < BOARD_LED_SLEEP_AT || board_ms >= BOARD_LED_WAKE_AT;
+}
+
 void bsp_write_outputs(const bsp_outputs_t *outputs)
 {
     assert(board_running && outputs);
+    if (board_scenario == BOARD_LED_STANDBY) {
+        assert(outputs->brightness == (board_led_awake() ? 20 : 0));
+        assert(outputs->halo == (board_led_awake() ? 30 : 0));
+        return;
+    }
     if (board_scenario == BOARD_RECORD_END && board_ms) {
         const bool expected = board_ms < 100 || (board_ms >= 200 && board_ms < 300) ||
                               (board_ms >= 380 && board_ms < 480);
@@ -408,7 +437,13 @@ bsp_diagnostics_t bsp_read_diagnostics(void)
 }
 bsp_peripherals_t bsp_read_peripherals(void) { assert(board_running); return (bsp_peripherals_t){0}; }
 bool bsp_mic_in_standby(void) { assert(board_running); return false; }
-void bsp_set_standby(bool standby) { abort(); }
+void bsp_set_standby(bool standby)
+{
+    assert(board_running && board_scenario == BOARD_LED_STANDBY);
+    assert(board_led_standby_changes == (standby ? 0 : 1));
+    assert(board_ms == (standby ? BOARD_LED_SLEEP_AT : BOARD_LED_WAKE_AT));
+    ++board_led_standby_changes;
+}
 
 esp_err_t audio_store_init(void) { assert(checking_startup); return ESP_OK; }
 audio_store_status_t audio_store_status(void)
@@ -557,6 +592,16 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         return;
     }
     assert(board_running);
+    const bool extended = channel == CONNECTIVITY_BLE_STATE_EXTENDED;
+    if (board_scenario == BOARD_LED_STANDBY && (channel == CONNECTIVITY_BLE_STATE || extended)) {
+        const unsigned offset = extended ? 3 : 0;
+        assert(length == WIRE_STATE_LEN + offset && packet[0] == WIRE_VERSION);
+        assert(packet[1] == (board_ms == BOARD_LED_GUIDE_AT ? TOY_CALIBRATE : TOY_IDLE));
+        assert(packet[5 + offset] == (board_led_awake() ? 20 : 0) &&
+               packet[6 + offset] == (board_led_awake() ? 30 : 0));
+        assert(!(packet[10 + offset] & 128)); // The microphone stub never reports standby.
+        board_led_state_at[extended] = board_ms;
+    }
     if (channel == CONNECTIVITY_BLE_STATE) {
         board_flags = packet[10] & (16 | 32);
         if (board_scenario == BOARD_CLICK_BOUNDARY) {
@@ -1175,6 +1220,19 @@ static void check_nose_press_after_click_boundary(bool starts_guiding, bool late
     board_running = false;
 }
 
+static void check_idle_led_standby(void)
+{
+    board_scenario = BOARD_LED_STANDBY;
+    board_ms = 0;
+    board_led_standby_changes = 0;
+    board_led_state_at[0] = board_led_state_at[1] = UINT32_MAX;
+    board_recording = false;
+    board_running = true;
+    if (setjmp(board_done) == 0) run_toy(&ready_storage);
+    assert(board_led_standby_changes == 2 && board_mode == MODE_GUIDE);
+    board_running = false;
+}
+
 static void check_audio_metadata_transfer(void)
 {
     const uint8_t legacy[] = {TRANSFER_METADATA, 42, 0, 0, 0};
@@ -1321,6 +1379,7 @@ int main(void)
     check_nose_press_after_click_boundary(true, true);
     check_nose_press_after_click_boundary(false, false);
     check_nose_press_after_click_boundary(false, true);
+    check_idle_led_standby();
     check_delete_request_preflight();
     check_usb_capture_guards();
     check_archive_startup();
@@ -1340,6 +1399,7 @@ int main(void)
     puts("Mixed guide stop passed: taps through the original 400 ms window are absorbed and a later press starts again");
     puts("Recording terminal press passed: finish feedback plays once, same-gesture taps do not start a new action");
     puts("Nose boundary passed: a later independent press follows the new mode even when the deadline poll is late");
+    puts("LED standby passed: idle lights turn off at 60 seconds and a nose press wakes them and starts guiding");
     puts("Short recording passed: one captured packet gives three pulses, a failed start gives none");
     puts("Offline recording passed: a stale stop cannot end the capture; the saved clip status is available on reconnect");
     puts("Archive app integration passed: final restart observation, bounded quiescence and flush, fail-soft startup and queue");

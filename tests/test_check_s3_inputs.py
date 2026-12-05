@@ -153,8 +153,8 @@ class InputCheckTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.stopped, [inputs.BREATH, inputs.HARDWARE, inputs.STATE])
 
     async def test_reports_raw_idle_levels_only_when_start_and_end_match(self):
-        for levels, expected in ((inputs.AIRFLOW_RAW, 'GPIO13=0，GPIO9=1'),
-                                 (inputs.NOSE_RAW, 'GPIO13=1，GPIO9=0')):
+        for levels, expected in ((inputs.AIRFLOW_RAW, 'GPIO1=0，GPIO42=1'),
+                                 (inputs.NOSE_RAW, 'GPIO1=1，GPIO42=0')):
             with self.subTest(levels=levels):
                 client = FakeLink(idle_levels=levels)
                 await self.verify(client)
@@ -167,7 +167,7 @@ class InputCheckTests(unittest.IsolatedAsyncioTestCase):
         cases = (
             ('mock', '模拟外设'), ('sdp31', '配置了 SDP31'), ('missing_gpio', '必须均已初始化'),
             ('no_press', '按下计数增加并进入校准'), ('double_press', '只按一次'), ('quiet_valid', '第一口'),
-            ('no_gpio_activity', 'GPIO9 有效电平跳变'), ('invalid_breath', '一口有效吹气'),
+            ('no_gpio_activity', 'GPIO42 有效电平跳变'), ('invalid_breath', '一口有效吹气'),
             ('pressure', '第二口回报'), ('silent_mic', '非零采样增长'),
         )
         for fault, expected in cases:
@@ -192,7 +192,7 @@ class InputCheckTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sustained_gpio_input_needs_fresh_continuous_hardware_and_each_breath(self):
         cases = (("edge_changed", "中间没有释放"), ("duplicate_breath", "重复判为有效"),
-                 ("sequence_gap", "第三口回报"), ("stale_hardware", "第三口结束后新的 GPIO9 诊断"),
+                 ("sequence_gap", "第三口回报"), ("stale_hardware", "第三口结束后新的 GPIO42 诊断"),
                  ("not_rearmed", "未计入第四口有效呼吸"))
         for fault, expected in cases:
             with self.subTest(fault=fault):

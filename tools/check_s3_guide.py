@@ -18,9 +18,8 @@ IDLE_ACTIVITY_FLAGS = 0x3A
 MOCK_PROFILE_FLAG = 0x04
 NOSE_READY_FLAG = 0x04
 NOSE_DOWN_FLAG = 0x80
-EXPECTED_STANDBY_SECONDS = 10
-STANDBY_WAIT_SECONDS = 13
-ACTIVE_OBSERVATION_SECONDS = 11
+EXPECTED_STANDBY_SECONDS = 60
+STANDBY_WAIT_SECONDS = EXPECTED_STANDBY_SECONDS + 3
 HAPTIC_PULSE_MS = 100
 HAPTIC_GAP_MS = 80
 # The app polls at 20 ms (10 ms in acoustic phases) and publishes motor changes.
@@ -452,7 +451,7 @@ class NoseSample:
 
 def read_nose_sample(at, data):
     if len(data) != 16 or data[0] != 1 or not data[1] & NOSE_READY_FLAG:
-        raise GuideCheckError("0004 未回传就绪的 GPIO13 鼻键诊断")
+        raise GuideCheckError("0004 未回传就绪的 GPIO1 鼻键诊断")
     return NoseSample(at, int.from_bytes(data[12:14], "little"), bool(data[1] & NOSE_DOWN_FLAG))
 
 
@@ -471,7 +470,7 @@ async def wait_for_nose_press(link, samples, before):
         try:
             at, data = await asyncio.wait_for(samples.get(), max(0, deadline - link.loop.time()))
         except asyncio.TimeoutError as error:
-            raise GuideCheckError("等待第二次 GPIO13 鼻键按压超时") from error
+            raise GuideCheckError("等待第二次 GPIO1 鼻键按压超时") from error
         if at < before.at:
             continue
         current = read_nose_sample(at, data)
@@ -515,7 +514,7 @@ async def verify_nose_guide(client, service, *, report):
         if not await link.active_preset(preset_id):
             raise GuideCheckError("鼻键没有启动持续的默认 4–2–6 引导")
         if nose_press_count(await read_nose(link, diagnostic), baseline) != 1:
-            raise GuideCheckError("开始引导时未观察到恰好一次 GPIO13 鼻键按压")
+            raise GuideCheckError("开始引导时未观察到恰好一次 GPIO1 鼻键按压")
 
         for cycle in range(NOSE_GUIDE_CYCLES):
             for phase, duration in pattern:
@@ -571,7 +570,7 @@ async def wait_for_standby(link, state, *, stopped=False):
         if state.flags & MIC_STANDBY_FLAG:
             elapsed = state.at - started
             if stopped and elapsed < EXPECTED_STANDBY_SECONDS - TIMING_TOLERANCE:
-                raise GuideCheckError(f"停止引导后 {elapsed:.2f} 秒就进入待机，早于预期的 10 秒。")
+                raise GuideCheckError(f"停止引导后 {elapsed:.2f} 秒就进入待机，早于预期的 {EXPECTED_STANDBY_SECONDS} 秒。")
             if elapsed > STANDBY_WAIT_SECONDS:
                 raise GuideCheckError(f"等待麦克风待机超时，耗时 {elapsed:.2f} 秒。")
             return state
@@ -634,8 +633,9 @@ async def verify_standby(client, service, *, report):
                 raise GuideCheckError("设备未保持本次呼吸引导。")
             state = await link.next_state(wake_deadline, "引导唤醒麦克风")
 
-        report("已从待机唤醒，观察引导是否持续超过 10 秒。")
-        active_deadline = link.loop.time() + ACTIVE_OBSERVATION_SECONDS + START_TIMEOUT
+        report(f"已从待机唤醒，等待引导超过 {EXPECTED_STANDBY_SECONDS} 秒再核对采样计数。")
+        active_deadline = link.loop.time() + STANDBY_WAIT_SECONDS + GATT_TIMEOUT
+        next_sample_at = issued + EXPECTED_STANDBY_SECONDS + TIMING_TOLERANCE
         active_samples = None
         while True:
             if state.phase == IDLE or state.recording or not matches_start_time(state, issued, pattern):
@@ -643,20 +643,21 @@ async def verify_standby(client, service, *, report):
             if state.flags & MIC_STANDBY_FLAG:
                 raise GuideCheckError("呼吸引导仍在运行时，麦克风提前进入待机。")
             minimum_count = state.count
-            if state.at >= issued + ACTIVE_OBSERVATION_SECONDS:
-                break
-            if active_samples is None and state.at >= issued + ACTIVE_OBSERVATION_SECONDS - 3:
+            if state.at >= next_sample_at:
+                if active_samples is not None:
+                    break
                 active_samples = await microphone_samples(link, diagnostic)
+                next_sample_at = monotonic() + 1
             state = await link.next_state(active_deadline, "持续呼吸引导")
         final_samples = await microphone_samples(link, diagnostic)
-        if final_samples == before or active_samples is None or final_samples == active_samples:
+        if final_samples == before or final_samples == active_samples:
             raise GuideCheckError("引导末段没有观察到麦克风采样继续增加。")
 
         stop_at = monotonic()
         await link.send(bytes((1, 3)))
         idle = await link.stop_state(stop_at)
         stopped = True
-        report("已停止引导，核对约 10 秒后的待机和采样暂停。")
+        report(f"已停止引导，核对约 {EXPECTED_STANDBY_SECONDS} 秒后的待机和采样暂停。")
         asleep = await wait_for_standby(link, idle, stopped=True)
         await check_sleep_samples(link, diagnostic, asleep)
         report(f"待机验收通过。停止后 {asleep.at - idle.at:.2f} 秒进入麦克风待机，采样计数保持稳定。")
