@@ -1000,9 +1000,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       const token = nextToken;
       const length = Math.min(windowBytes, content.length - base);
       let timeout;
+      let pending;
       const finished = new Promise((resolve, reject) => {
-        current.window = { token, base, content, length, count: 0, resolve, reject };
-        timeout = setTimeout(() => reject(new Error('蓝牙传输超时')), 8000);
+        pending = { token, base, content, length, count: 0, resolve, reject };
       });
       const request = new DataView(new ArrayBuffer(11));
       request.setUint8(0, 2);
@@ -1011,7 +1011,10 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       request.setUint16(9, token, true);
       const sent = enqueueGatt(() => {
         check(current);
-        if (current.window?.token === token) return stream.writeValueWithResponse(request);
+        // Notifications may arrive before the write response. Start timing after the queue wait.
+        current.window = pending;
+        timeout = setTimeout(() => pending.reject(new Error('蓝牙传输超时')), 8000);
+        return stream.writeValueWithResponse(request);
       }, current.link);
       try {
         await Promise.all([sent, finished]);
@@ -1020,7 +1023,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
         if (attempt >= 2 || !isConnection(current)) throw error;
       } finally {
         clearTimeout(timeout);
-        current.window = undefined;
+        if (current.window === pending) current.window = undefined;
       }
     }
   }

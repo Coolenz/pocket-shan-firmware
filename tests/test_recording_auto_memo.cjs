@@ -27,7 +27,8 @@ async function until(predicate) {
 function setup({ settings = new Map(), entries = [], hostname = 'localhost', busyOnce = false,
   linked = new Map(), locks, clock, atomic = false, loseAtomicResponse = false, pathname = '/s3/',
   allowDiscard = true, blockStorageWrites = false, session = new Map(), available = true,
-  beforeGeneration = async () => {}, beforeSave = async () => {}, beforeLookup = async () => {} } = {}) {
+  beforeCapabilities = async () => {}, beforeGeneration = async () => {}, beforeSave = async () => {},
+  beforeLookup = async () => {} } = {}) {
   const archive = new Map(entries.map((entry) => [entry.id, entry]));
   const elements = new Map();
   const requests = [];
@@ -61,7 +62,7 @@ function setup({ settings = new Map(), entries = [], hostname = 'localhost', bus
     return { status, ok: status >= 200 && status < 300, json: async () => data };
   }
   function confirm() { return allowDiscard; }
-  const ctx = vm.createContext({ URLSearchParams, localStorage, sessionStorage, location: { hostname, pathname },
+  const ctx = vm.createContext({ URLSearchParams, AbortSignal, localStorage, sessionStorage, location: { hostname, pathname },
     crypto: webcrypto, confirm,
     Option: class Option { constructor(text, value) { this.textContent = text; this.value = value; } },
     document: { createElement() { return { textContent: '', value: '' }; } },
@@ -87,12 +88,15 @@ function setup({ settings = new Map(), entries = [], hostname = 'localhost', bus
       const color = url.searchParams.get('emotion_color');
       requests.push({ path: url.pathname, method, search: url.searchParams, headers: options.headers });
       if (url.pathname === '/api/memo' && method === 'GET') {
+        const failure = await beforeCapabilities();
+        if (failure) return response(failure, {});
         return response(200, { available, library: available, recording_memos: available, recording_emotion_color: available,
           atomic_recording_memos: atomic });
       }
       if (url.pathname === '/api/memos/by-recording') {
         const memo = linked.get(memoKey(url.searchParams.get('sha256'), emotion, color));
-        await beforeLookup();
+        const failure = await beforeLookup();
+        if (failure) return response(failure, {});
         return memo ? response(200, { memo }) : response(404, {});
       }
       if (url.pathname === '/api/memo' && method === 'POST') {
@@ -166,6 +170,47 @@ function memoFor(clip) {
   const key = memoKey(clip.digest, clip.emotion, clip.emotionColor);
   return { memo, key, linked: new Map([[key, memo]]) };
 }
+
+test('late memo service recovery looks up only the current recording and does not start transcription', async () => {
+  const first = recording(1);
+  const second = recording(2);
+  const { memo, linked } = memoFor(second);
+  const firstResponse = deferred();
+  const retryResponse = deferred();
+  let checks = 0;
+  const tab = setup({ linked, beforeCapabilities: () => ++checks === 1 ? firstResponse.promise : retryResponse.promise });
+  tab.panel.setRecording(tab.panel.createClip(first));
+  assert.equal(checks, 1, 'selection joins the initial request');
+  firstResponse.resolve(503);
+  await delay(0);
+  assert.equal(tab.el('audio-memo-panel').hidden, true);
+
+  tab.emit('focus');
+  tab.panel.setRecording(tab.panel.createClip(second));
+  tab.emit('online');
+  assert.equal(checks, 2, 'the service check is shared after focus, selection and network recovery');
+  retryResponse.resolve();
+  await until(() => tab.el('audio-memo-editor').value === memo.markdown);
+  assert.equal(tab.el('audio-memo-source').textContent, second.name);
+  assert.deepEqual(tab.requests.filter(({ path }) => path === '/api/memos/by-recording')
+    .map(({ search }) => search.get('sha256')), [second.digest]);
+  assert.deepEqual(generationRequests(tab), []);
+});
+
+test('network recovery retries the failed memo lookup after service capabilities were already loaded', async () => {
+  const clip = recording(3);
+  const { memo, linked } = memoFor(clip);
+  let lookups = 0;
+  const tab = setup({ linked, beforeLookup: async () => ++lookups === 1 ? 503 : undefined });
+  tab.panel.setRecording(tab.panel.createClip(clip));
+  await until(() => tab.el('audio-memo-status').textContent.includes('查找纪要失败'));
+  tab.emit('online');
+  tab.emit('focus');
+  await until(() => tab.el('audio-memo-editor').value === memo.markdown);
+  assert.equal(lookups, 2);
+  assert.equal(tab.requests.filter(({ path }) => path === '/api/memo').length, 1);
+  assert.deepEqual(generationRequests(tab), []);
+});
 
 async function openMemo(tab, recording) {
   tab.panel.setRecording(tab.panel.createClip(recording));

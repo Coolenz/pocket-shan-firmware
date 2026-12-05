@@ -38,6 +38,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
   const autoJobPrefix = `${autoPreference}:`;
   const draftPrefix = 'zhihu-device-memo-draft:';
   const draftMoods = ['焦虑', '开心', '平静', '疲惫'];
+  const memoReadTimeoutMs = 10000;
   const retryDelays = [5000, 15000, 30000];
   const autoJobs = new Map();
   const drafts = new Map();
@@ -218,7 +219,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     const needsColorSupport = available && current && recordingColor(current) && !recordingEmotionColor;
     showDraftChoices(draft);
     const hasDraftChoices = draftChoices && !draftChoices.hidden;
-    panel.hidden = !current || (!available && !hasMemo && !lookingUp && !draft?.error && !hasDraftChoices);
+    panel.hidden = !current || (!available && !hasMemo && !lookingUp && !draft?.error && !draft?.lookupError && !hasDraftChoices);
     source.textContent = current?.name ?? '';
     useLibrary.hidden = !librarySelection || librarySelection.key === current?.key ||
       (!available && !linkedMemoQuery(librarySelection));
@@ -249,7 +250,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     const message = lookingUp ? '正在查找已保存的纪要…' : current && pending
       ? pending.key === current.key ? '正在生成离线纪要…' : '正在处理另一段录音…'
       : draft?.saving ? '正在保存到本机纪要…'
-        : draft?.error ?? draft?.conflict ?? (needsColorSupport ? '本机纪要服务需要新版接口才能保留这段录音的情绪色。'
+        : draft?.error ?? draft?.lookupError ?? draft?.conflict ?? (needsColorSupport ? '本机纪要服务需要新版接口才能保留这段录音的情绪色。'
           : copyRequired ? '当前纪要缺少版本，请另存为副本或下载 Markdown。'
           : localStatus ?? (updatedWhileEditing ? '录音的情绪信息已更新。请先保存当前草稿，再切换到更新后的录音信息。'
             : draft?.saved === value ? '已保存到本机纪要。' : ''));
@@ -273,6 +274,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     if (clip && changed) {
       if (!dirtyDraft(drafts.get(clip.key))) recoverDraft(clip);
       readLinkedMemo(clip);
+      if (localMemoPage && (!available || !libraryAvailable)) void readCapabilities();
     }
     render();
   }
@@ -299,12 +301,14 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       }
       render();
     });
-    window.addEventListener('online', retryAutomaticMemos);
-    window.addEventListener('focus', retryAutomaticMemos);
+    window.addEventListener('online', resumeMemoService);
+    window.addEventListener('focus', resumeMemoService);
   }
 
   function readCapabilities() {
-    capabilityRequest ??= fetch('/api/memo', { cache: 'no-store', redirect: 'error' }).then(async (response) => {
+    capabilityRequest ??= fetch('/api/memo', {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(memoReadTimeoutMs),
+    }).then(async (response) => {
       if (response.ok) {
         const capabilities = await response.json();
         available = capabilities.available === true;
@@ -319,6 +323,15 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
       capabilityRequest = undefined;
     });
     return capabilityRequest;
+  }
+
+  function resumeMemoService() {
+    if (current && (!available || !libraryAvailable)) {
+      void readCapabilities().then(retryAutomaticMemos);
+      return;
+    }
+    if (current && drafts.get(current.key)?.lookupError) readLinkedMemo(current);
+    retryAutomaticMemos();
   }
 
   function addRecordingMood(query, clip) {
@@ -352,7 +365,9 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
   }
 
   async function findMemo(path) {
-    const response = await fetch(path, { cache: 'no-store', redirect: 'error' });
+    const response = await fetch(path, {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(memoReadTimeoutMs),
+    });
     if (response.status === 404) return;
     const data = await response.json().catch(() => null);
     if (!response.ok || !validStoredMemo(data?.memo)) throw new Error(data?.error || '无法读取已保存的纪要。');
@@ -378,6 +393,7 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
     const request = unlinked ? findMemo(`/api/memos/${encodeURIComponent(draft.id)}`) : findLinkedMemo(query);
     void request.then((memo) => {
       if (!currentLookup()) return;
+      if (draft) delete draft.lookupError;
       if (recoveredEdit && dirtyDraft(draft)) {
         if (memo?.markdown === draft.markdown && !draft.saving) {
           forgetRecord(draft.record);
@@ -393,7 +409,10 @@ function createRecordingMemo({ el, memoPath = '/s3/', onSaved = () => {} }) {
         else if (draft?.markdown === undefined) drafts.delete(key);
       }
     }, (error) => {
-      if (currentLookup() && mayReplace()) drafts.set(key, { ...draft, error: `查找纪要失败。${error.message}` });
+      if (!currentLookup() || (!recoveredEdit && !mayReplace())) return;
+      const lookupError = `查找纪要失败。${error.message}`;
+      if (draft) draft.lookupError = lookupError;
+      else drafts.set(key, { lookupError });
     }).finally(() => {
       if (lookups.get(key) === lookup) lookups.delete(key);
       render();

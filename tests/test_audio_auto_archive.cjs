@@ -288,6 +288,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   async function connect({ interruptAt, legacy = false, failStreamSubscription = false,
     failStatusSubscription = false, raceInitialStatus = false, interruptMetadata = false,
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
+    sendStreamWindow = (_id, _offset, emitChunks) => emitChunks(),
     blockUnavailable = () => false, directoryUnavailable = () => false,
     directoryMarker, directoryPage = (entries) => entries,
     lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false, clipDigest,
@@ -408,22 +409,24 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
       const offset = request.getUint32(5, true);
       const token = request.getUint16(9, true);
       windows.push([id, offset]);
-      const page = files.get(id).subarray(offset, offset + 4096);
-      for (let cursor = 0; cursor < page.length; cursor += 180) {
-        if (cursor === 180 && missingStreamChunk(id, offset)) continue;
-        const payload = page.subarray(cursor, cursor + 180);
-        const bytes = new Uint8Array(payload.length + 4);
-        const response = view(bytes);
-        response.setUint16(0, token, true);
-        response.setUint16(2, cursor, true);
-        bytes.set(payload, 4);
-        stream.value = response;
-        stream.emit('characteristicvaluechanged');
-        if (shouldInterrupt(offset, windows.length)) {
-          disconnect();
-          break;
+      await sendStreamWindow(id, offset, () => {
+        const page = files.get(id).subarray(offset, offset + 4096);
+        for (let cursor = 0; cursor < page.length; cursor += 180) {
+          if (cursor === 180 && missingStreamChunk(id, offset)) continue;
+          const payload = page.subarray(cursor, cursor + 180);
+          const bytes = new Uint8Array(payload.length + 4);
+          const response = view(bytes);
+          response.setUint16(0, token, true);
+          response.setUint16(2, cursor, true);
+          bytes.set(payload, 4);
+          stream.value = response;
+          stream.emit('characteristicvaluechanged');
+          if (shouldInterrupt(offset, windows.length)) {
+            disconnect();
+            break;
+          }
         }
-      }
+      });
     };
     const deletion = new Control();
     deletion.readValue = readDeletion;
@@ -1019,6 +1022,70 @@ test('an unavailable stream subscription falls back to queued block reads', asyn
   await until(() => panel.writes.some(([kind]) => kind === 'ACK'), 'legacy reads did not complete');
   assert.equal(panel.windows.length, 0);
   assert.ok(panel.reads.length > 1);
+});
+
+test('a streaming window starts its deadline at the GATT write and accepts chunks before the ACK', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers, autoReceive: false });
+  const file = recording(0x29);
+  const queueHead = deferred();
+  const queueStarted = deferred();
+  const notifications = deferred();
+  const notificationsSent = deferred();
+  const acknowledgment = deferred();
+  panel.files.set(7, file);
+  await panel.connect({
+    clipDigest(id, content) {
+      void panel.enqueueGatt(async () => {
+        queueStarted.resolve();
+        await queueHead.promise;
+      });
+      return clipDigestResponse(id, content);
+    },
+    async sendStreamWindow(_id, offset, emitChunks) {
+      if (!offset) await notifications.promise;
+      emitChunks();
+      if (!offset) {
+        notificationsSent.resolve();
+        await acknowledgment.promise;
+      }
+    },
+  });
+  await until(() => !panel.el('audio-download').disabled, 'download did not become available');
+  const download = panel.el('audio-download').emit('click');
+  await queueStarted.promise;
+  await wait(0);
+  assert.deepEqual(panel.windows, []);
+  assert.ok(![...timers.pending.values()].includes(8000), 'time in the queue cannot use the window budget');
+  queueHead.resolve();
+  await until(() => panel.windows.length === 1, 'window write did not reach the head of the queue');
+  assert.ok([...timers.pending.values()].includes(8000), 'deadline starts before the native write');
+  notifications.resolve();
+  await notificationsSent.promise;
+  assert.deepEqual(panel.windows, [[7, 0]], 'ACK is still required before the next window');
+  acknowledgment.resolve();
+  await download;
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 8192]]);
+  assert.deepEqual(panel.reads, []);
+  assert.equal(panel.streamStops.length, 0);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), file);
+});
+
+test('a live streaming window with no packets still times out and falls back at its last complete offset', async () => {
+  const timers = controlledTimers();
+  const panel = makePanel({ timers });
+  const file = recording(0x2a);
+  panel.files.set(7, file);
+  await panel.connect({ sendStreamWindow(_id, offset, emitChunks) { if (!offset) emitChunks(); } });
+  for (let attempt = 0; attempt < 3; ++attempt) {
+    await until(() => panel.windows.length === 2 + attempt, 'next streaming attempt did not start');
+    timers.fire(8000);
+  }
+  await until(() => panel.receipts.has(7), 'block fallback did not complete the recording');
+  assert.deepEqual(panel.windows, [[7, 0], [7, 4096], [7, 4096], [7, 4096]]);
+  assert.deepEqual(panel.reads[0], [7, 4096]);
+  assert.equal(panel.streamStops.length, 1);
+  assert.deepEqual(Buffer.from(await panel.archive[0].blob.arrayBuffer()), file);
 });
 
 test('failed streaming windows fall back from their complete prefix and retry stream on a new link', async () => {
@@ -2040,6 +2107,7 @@ test('uses the stored recording color to look up, generate and save the memo', a
   const requests = [];
   const json = (status, body) => ({ status, ok: status < 400, async json() { return body; } });
   const context = createContext({
+    AbortSignal,
     el: panel.el,
     location: { hostname: 'localhost', pathname: '/s3/' },
     window: new Control(),
