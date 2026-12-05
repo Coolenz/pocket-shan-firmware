@@ -134,7 +134,8 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   checkpoints, autoReceive = true, recordingColors = false, onArchived = () => {}, timers,
   onCommand = async () => {}, readDeletion = async () => undefined, beforeArchiveRead = () => {},
   beforeArchiveAttempt = () => {}, beforeRemovedDigests = () => {}, getFreeBytes = () => 1024 ** 2,
-  hashRecording, usbCapture = () => false, archive = [], receiptStorage = new Map(), storageAccess } = {}) {
+  hashRecording, usbCapture = () => false, archive = [], receiptStorage = new Map(),
+  browserStorage = new Map(), locks, storageAccess } = {}) {
   const controls = new Map();
   const el = (id) => {
     if (!controls.has(id)) controls.set(id, new Control());
@@ -156,6 +157,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   const removalLocks = new Set();
   const removalKey = (deviceId, id, digest) => JSON.stringify([deviceId, id, digest]);
   const windows = [];
+  const streamTokens = [];
   const streamStops = [];
   const reads = [];
   const setupLookups = [];
@@ -186,7 +188,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
   }
 
   const context = createContext({
-    ArrayBuffer, Blob, DataView, Uint8Array, setTimeout: timers?.set ?? setTimeout,
+    AbortController, DOMException, ArrayBuffer, Blob, DataView, Uint8Array, setTimeout: timers?.set ?? setTimeout,
     clearTimeout: timers?.clear ?? clearTimeout, el,
     crypto: hashRecording
       ? { randomUUID: webcrypto.randomUUID.bind(webcrypto), subtle: { digest: hashRecording } }
@@ -199,7 +201,11 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     },
     moods: ['焦虑', '开心', '平静', '疲惫'],
     document: { createElement: () => new Control() },
-    localStorage: { getItem: () => autoReceive ? null : 'off' },
+    navigator: locks && { locks },
+    localStorage: {
+      getItem: (key) => browserStorage.get(key) ?? (key === 'zhihu-audio-auto-receive' && !autoReceive ? 'off' : null),
+      setItem: (key, value) => browserStorage.set(key, String(value)),
+    },
     sessionStorage: receiptStorage && {
       getItem: (key) => receiptStorage.get(key) ?? null,
       setItem: (key, value) => receiptStorage.set(key, String(value)),
@@ -290,7 +296,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     metadataUnavailable = () => false, missingStreamChunk = () => false, failStreamStop = false,
     sendStreamWindow = (_id, _offset, emitChunks) => emitChunks(),
     blockUnavailable = () => false, directoryUnavailable = () => false,
-    directoryMarker, directoryPage = (entries) => entries,
+    directoryMarker, directoryPage = (entries) => entries, transferMailbox = {}, afterTransferWrite,
     lookupError = () => undefined, readStatus = (value) => value, dispatchReadEvent = false, clipDigest,
     deviceId = 'S3' } = {}) {
     const shouldInterrupt = typeof interruptAt === 'function' ? interruptAt : (offset) => offset === interruptAt;
@@ -325,17 +331,19 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     const legacyStatus = statusCharacteristic(5);
     status = storageAccess ? statusCharacteristic(0x13) : legacyStatus;
     const transfer = new Control();
-    let request;
     transfer.writeValueWithResponse = async (bytes) => {
-      request = bytes instanceof DataView ? bytes : view(bytes);
+      const request = bytes instanceof DataView ? bytes : view(bytes);
       if (request.getUint8(0) === 4) receiptCommands.push(request.getUint32(1, true));
       if (request.getUint8(0) === 7) {
         assert.equal(request.byteLength, 5);
         digestQueries.push(request.getUint32(1, true));
         if (!clipDigest) throw new Error('Firmware does not support clip digests');
       }
+      transferMailbox.request = request;
+      if (afterTransferWrite) await afterTransferWrite(request);
     };
     transfer.readValue = async () => {
+      const request = transferMailbox.request;
       const code = request.getUint8(0);
       if (code === 1 || code === 8) {
         const byId = code === 8;
@@ -409,6 +417,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
       const offset = request.getUint32(5, true);
       const token = request.getUint16(9, true);
       windows.push([id, offset]);
+      streamTokens.push(token);
       await sendStreamWindow(id, offset, () => {
         const page = files.get(id).subarray(offset, offset + 4096);
         for (let cursor = 0; cursor < page.length; cursor += 180) {
@@ -456,7 +465,7 @@ function makePanel({ saveToArchive = async () => {}, failReceipt = false, archiv
     isMarkedRemoved: (...key) => removalMarkers.has(removalKey(...key)),
     withRemovalLock: context.audioArchive.withRemovalLock,
     isRemovalLocked: (...key) => removalLocks.has(removalKey(...key)),
-    memoSelections, reads, setupLookups, statusRequests, statusSubscriptions, windows, streamStops, writes,
+    memoSelections, reads, setupLookups, statusRequests, statusSubscriptions, windows, streamTokens, streamStops, writes,
     get statusReads() { return statusReads; },
     get forcedDisconnects() { return forcedDisconnects; },
     notify(extraFlags) { status.value = snapshot(extraFlags); status.emit('characteristicvaluechanged'); },
@@ -992,6 +1001,198 @@ test('a catalog status change during a cursor read restarts the directory at zer
   await until(() => clips.value === '66', 'refreshed catalog was not published');
   assert.deepEqual(clips.options.map(({ value }) => Number(value)), Array.from({ length: 65 }, (_, index) => 66 - index));
   assert.deepEqual(panel.directoryCursors, [0, 64, 0, 65]);
+});
+
+function boardLockFixture() {
+  const tails = new Map();
+  return {
+    tab() {
+      const requests = [];
+      return {
+        requests,
+        request(name, { signal }, operation) {
+          const result = Promise.withResolvers();
+          const abort = () => result.reject(signal.reason);
+          if (signal?.aborted) abort();
+          else signal?.addEventListener('abort', abort, { once: true });
+          const entered = (tails.get(name) ?? Promise.resolve()).then(async () => {
+            if (signal?.aborted) return;
+            signal?.removeEventListener('abort', abort);
+            try { result.resolve(await operation({ name })); }
+            catch (error) { result.reject(error); }
+          });
+          tails.set(name, entered);
+          void entered.then(() => {
+            if (tails.get(name) === entered) tails.delete(name);
+          });
+          requests.push({ name, result: result.promise, signal });
+          return result.promise;
+        },
+      };
+    },
+  };
+}
+
+function chooseBoardRecording(panel, id) {
+  const clips = panel.el('audio-clips');
+  clips.value = String(id);
+  clips.emit('change');
+}
+
+test('two tabs archive the matching metadata when the board has only one 0006 response slot', async (t) => {
+  const boardLocks = boardLockFixture();
+  const first = makePanel({ autoReceive: false, recordingColors: true, locks: boardLocks.tab() });
+  const otherLocks = boardLocks.tab();
+  const other = makePanel({ autoReceive: false, recordingColors: true, locks: otherLocks });
+  const transferMailbox = {};
+  const release = deferred();
+  let firstWriteHeld = false;
+  let hold = false;
+  let otherWrites = 0;
+  t.after(() => { release.resolve(); first.disconnect(); other.disconnect(); });
+  const audio = recording(0x71);
+  const infoHasColor = (panel, color) => !panel.el('audio-clip-info').hidden &&
+    panel.el('audio-clip-info').textContent.includes(color);
+  const options = { deviceId: 'metadata-shared-board', legacy: true, transferMailbox, clipDigest: clipDigestResponse,
+    readStatus(value) { value.setUint8(1, value.getUint8(1) & ~16); return value; } };
+  for (const panel of [first, other]) {
+    panel.files.set(7, audio);
+    panel.files.set(8, recording(0x72));
+    panel.colors.set(7, [0x11, 0x22, 0x33]);
+    panel.colors.set(8, [0xa1, 0xb2, 0xc3]);
+  }
+  await first.connect({ ...options, afterTransferWrite(request) {
+    if (!hold || request.getUint8(0) !== 6 || request.getUint32(1, true) !== 7) return;
+    firstWriteHeld = true;
+    return release.promise;
+  } });
+  await until(() => infoHasColor(first, '#A1B2C3'), 'the first tab did not load its initial metadata');
+  await other.connect({ ...options, afterTransferWrite() { otherWrites++; } });
+  await until(() => infoHasColor(other, '#A1B2C3'), 'the other tab did not load its initial metadata');
+  chooseBoardRecording(other, 7);
+  await until(() => infoHasColor(other, '#112233'), 'the other tab did not select clip 7');
+
+  hold = true;
+  chooseBoardRecording(first, 7);
+  await until(() => firstWriteHeld, 'the first tab did not write its request');
+  const priorRequests = otherLocks.requests.length;
+  const priorWrites = otherWrites;
+  chooseBoardRecording(other, 8);
+  await until(() => otherLocks.requests.length > priorRequests || otherWrites > priorWrites,
+    'the other tab did not attempt a competing request');
+  release.resolve();
+  await until(() => !first.el('audio-clip-info').hidden && infoHasColor(other, '#A1B2C3'), 'the clients did not read their replies');
+  await first.el('audio-download').emit('click');
+  assert.equal(first.archive[0]?.id, 7);
+  assert.deepEqual(Buffer.from(await first.archive[0].blob.arrayBuffer()), audio);
+  assert.equal(first.archive[0].emotionColor, '112233', 'clip 7 must never be archived with the other clip’s valid color reply');
+  assert.ok(infoHasColor(first, '#112233'));
+});
+
+test('disconnecting a tab while it waits for the board reply lock never writes its queued request', async (t) => {
+  const boardLocks = boardLockFixture();
+  const first = makePanel({ autoReceive: false, recordingColors: true, locks: boardLocks.tab() });
+  const otherLocks = boardLocks.tab();
+  const other = makePanel({ autoReceive: false, recordingColors: true, locks: otherLocks });
+  const transferMailbox = {};
+  const release = deferred();
+  const holding = deferred();
+  const options = { deviceId: 'canceled-shared-audio', transferMailbox, legacy: true };
+  let staleWrites = 0;
+  t.after(() => { release.resolve(); first.disconnect(); other.disconnect(); });
+  for (const panel of [first, other]) {
+    panel.files.set(7, recording(0x73));
+    panel.files.set(8, recording(0x74));
+  }
+  await first.connect({ ...options, afterTransferWrite(request) {
+    if (request.getUint8(0) === 6 && request.getUint32(1, true) === 7) {
+      holding.resolve();
+      return release.promise;
+    }
+  } });
+  await until(() => first.metadataReads.length === 1 && first.receiptReads.length === 1, 'the first tab is not ready');
+  await other.connect({ ...options, afterTransferWrite(request) {
+    if (request.getUint8(0) === 6 && request.getUint32(1, true) === 7) staleWrites++;
+  } });
+  await until(() => other.metadataReads.length === 1 && other.receiptReads.length === 1, 'the other tab is not ready');
+  chooseBoardRecording(first, 7);
+  await holding.promise;
+
+  const priorRequests = otherLocks.requests.length;
+  chooseBoardRecording(other, 7);
+  await until(() => otherLocks.requests.length > priorRequests || staleWrites > 0, 'the next request did not enter the lock queue');
+  assert.equal(staleWrites, 0);
+  const waiting = otherLocks.requests.at(-1);
+  const canceled = assert.rejects(waiting.result, /蓝牙连接已断开/);
+  other.disconnect();
+  await canceled;
+  assert.equal(waiting.signal.aborted, true);
+  release.resolve();
+  await until(() => first.metadataReads.length === 2 && first.receiptReads.length === 2, 'the active tab did not finish');
+  assert.equal(staleWrites, 0, 'the canceled request must remain absent after the lock is released');
+});
+
+test('same-board tabs wait for a complete streaming window and use different notification tokens', async (t) => {
+  for (const holdWrite of [false, true]) {
+    await t.test(holdWrite ? 'write response after failed notifications' : 'window notifications after a successful write', async (t) => {
+      const boardLocks = boardLockFixture();
+      const browserStorage = new Map();
+      const firstLocks = boardLocks.tab();
+      const otherLocks = boardLocks.tab();
+      const first = makePanel({ autoReceive: false, browserStorage, locks: firstLocks });
+      const other = makePanel({ autoReceive: false, browserStorage, locks: otherLocks });
+      let firstWindow = true;
+      let skipChunk = false;
+      let releaseWindow;
+      t.after(() => { releaseWindow?.(); first.disconnect(); other.disconnect(); });
+      const deviceId = 'shared-stream-board';
+      const audio7 = recording(0x75);
+      const audio8 = recording(0x76);
+      for (const panel of [first, other]) {
+        panel.files.set(7, audio7);
+        panel.files.set(8, audio8);
+      }
+      await first.connect({ deviceId, clipDigest: clipDigestResponse, missingStreamChunk: () => skipChunk,
+        sendStreamWindow(_id, _offset, emitChunks) {
+          if (!firstWindow) return emitChunks();
+          firstWindow = false;
+          if (!holdWrite) {
+            releaseWindow = emitChunks;
+            return;
+          }
+          skipChunk = true;
+          emitChunks();
+          skipChunk = false;
+          const write = deferred();
+          releaseWindow = write.resolve;
+          return write.promise;
+        },
+      });
+      await other.connect({ deviceId, clipDigest: clipDigestResponse });
+      await until(() => !first.el('audio-download').disabled && !other.el('audio-download').disabled,
+        'the boards did not finish loading');
+      chooseBoardRecording(first, 7);
+      const firstDownload = first.el('audio-download').emit('click');
+      await until(() => releaseWindow, 'the first window was not requested');
+      const streamLock = firstLocks.requests.at(-1)?.name;
+      const previous = otherLocks.requests.length;
+      const otherDownload = other.el('audio-download').emit('click');
+      await until(() => otherLocks.requests.slice(previous).some(({ name }) => name === streamLock) || other.windows.length,
+        'the other tab did not reach its streaming request');
+      // Waiting for notifications must leave the first tab's GATT queue available.
+      if (!holdWrite) await first.enqueueGatt(async () => {});
+      const prematureWindows = other.windows.slice();
+      releaseWindow();
+      releaseWindow = undefined;
+      await Promise.all([firstDownload, otherDownload]);
+      assert.deepEqual(prematureWindows, [], 'the next client must wait for notifications and the native write to settle');
+      assert.equal(first.windows.filter(([, offset]) => offset === 0).length, holdWrite ? 2 : 1);
+      const tokens = [...first.streamTokens, ...other.streamTokens];
+      assert.equal(new Set(tokens).size, tokens.length, 'tokens are distinct across both clients on the same device');
+      assert.deepEqual(Buffer.from(await first.archive[0].blob.arrayBuffer()), audio7);
+      assert.deepEqual(Buffer.from(await other.archive[0].blob.arrayBuffer()), audio8);
+    });
+  }
 });
 
 test('an unrecognized cursor marker keeps offset pagination and rejects a repeated legacy ID', async () => {

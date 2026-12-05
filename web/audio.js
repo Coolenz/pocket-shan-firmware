@@ -4,7 +4,8 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   let setup;
   let downloadState;
   let saveUrl;
-  let nextToken = 0;
+  const transportLocks = globalThis.navigator?.locks;
+  let nextToken = globalThis.crypto?.getRandomValues?.(new Uint16Array(1))[0] ?? 0;
   let deletion;
   let guiding = false;
   const section = el('audio-storage');
@@ -433,8 +434,19 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     }
   }
 
+  async function withTransportLock(current, channel, operation) {
+    check(current);
+    const deviceId = current.session.device.id;
+    if (!transportLocks || !deviceId) return operation();
+    const controller = current.transportLockController ??= new AbortController();
+    return transportLocks.request(`zhihu-audio-${channel}:${deviceId}`, { signal: controller.signal }, () => {
+      check(current);
+      return operation();
+    });
+  }
+
   function exchange(current, request, writeSettled, canWrite) {
-    return enqueueGatt(async () => {
+    return withTransportLock(current, 'request', () => enqueueGatt(async () => {
       check(current);
       if (canWrite && !canWrite()) return;
       try {
@@ -444,7 +456,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
       }
       check(current);
       return current.transfer.readValue();
-    }, current.link);
+    }, current.link));
   }
 
   function clipRequest(operation, file, includeSize = false) {
@@ -1043,38 +1055,61 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
     if (pending.count === pending.length) pending.resolve();
   }
 
+  function windowToken(current) {
+    const deviceId = current.session.device.id;
+    if (transportLocks && deviceId) {
+      // The window lock serializes this counter across documents sharing the device.
+      try {
+        const key = `zhihu-audio-stream-token:${deviceId}`;
+        const saved = localStorage.getItem(key);
+        if (saved !== null && /^\d{1,5}$/.test(saved)) nextToken = Number(saved);
+        nextToken = (nextToken + 1) & 65535;
+        localStorage.setItem(key, String(nextToken));
+        return nextToken;
+      } catch { /* This page can still use its own sequence without shared storage. */ }
+    }
+    nextToken = (nextToken + 1) & 65535;
+    return nextToken;
+  }
+
   async function readWindow(current, file, content, base) {
     const stream = current.stream;
+    const length = Math.min(windowBytes, content.length - base);
     for (let attempt = 0; ; ++attempt) {
-      check(current);
-      nextToken = (nextToken + 1) & 65535;
-      const token = nextToken;
-      const length = Math.min(windowBytes, content.length - base);
-      let timeout;
-      let pending;
-      const finished = new Promise((resolve, reject) => {
-        pending = { token, base, content, length, count: 0, resolve, reject };
-      });
-      const request = new DataView(new ArrayBuffer(11));
-      request.setUint8(0, 2);
-      request.setUint32(1, file.id, true);
-      request.setUint32(5, base, true);
-      request.setUint16(9, token, true);
-      const sent = enqueueGatt(() => {
-        check(current);
-        // Notifications may arrive before the write response. Start timing after the queue wait.
-        current.window = pending;
-        timeout = setTimeout(() => pending.reject(new Error('蓝牙传输超时')), 8000);
-        return stream.writeValueWithResponse(request);
-      }, current.link);
       try {
-        await Promise.all([sent, finished]);
-        return length;
+        return await withTransportLock(current, 'stream', async () => {
+          const token = windowToken(current);
+          let timeout;
+          let pending;
+          const finished = new Promise((resolve, reject) => {
+            pending = { token, base, content, length, count: 0, resolve, reject };
+          });
+          const request = new DataView(new ArrayBuffer(11));
+          request.setUint8(0, 2);
+          request.setUint32(1, file.id, true);
+          request.setUint32(5, base, true);
+          request.setUint16(9, token, true);
+          const sent = enqueueGatt(() => {
+            check(current);
+            // Notifications may arrive before the write response. Start timing after the queue wait.
+            current.window = pending;
+            timeout = setTimeout(() => pending.reject(new Error('蓝牙传输超时')), 8000);
+            return stream.writeValueWithResponse(request);
+          }, current.link);
+          try {
+            await Promise.all([sent, finished]);
+            return length;
+          } catch (error) {
+            // A rejected notification window can precede the native write response.
+            await sent.catch(() => {});
+            throw error;
+          } finally {
+            clearTimeout(timeout);
+            if (current.window === pending) current.window = undefined;
+          }
+        });
       } catch (error) {
         if (attempt >= 2 || !isConnection(current)) throw error;
-      } finally {
-        clearTimeout(timeout);
-        if (current.window === pending) current.window = undefined;
       }
     }
   }
@@ -1484,9 +1519,9 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           const stream = current.stream;
           stream.removeEventListener('characteristicvaluechanged', current.onChunk);
           current.stream = undefined;
-          void enqueueGatt(async () => {
+          void withTransportLock(current, 'stream', () => enqueueGatt(async () => {
             if (isConnection(current)) await stream.stopNotifications();
-          }, current.link).catch(() => {});
+          }, current.link)).catch(() => {});
           transferStatus('蓝牙窗口传输中断，继续分块读取…');
         }
       }
@@ -1942,6 +1977,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
   });
 
   function removeListeners(current) {
+    current.transportLockController?.abort(new Error('蓝牙连接已断开'));
     clearDirectoryTimer(current);
     clearUsbCaptureStatus(current);
     clearRecordingStatusRecovery(current);
@@ -2025,7 +2061,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
           await status.startNotifications();
         });
         check(current);
-        if (stream) await enqueueGatt(async () => {
+        if (stream) await withTransportLock(current, 'stream', () => enqueueGatt(async () => {
           check(current);
           try {
             await stream.startNotifications();
@@ -2033,7 +2069,7 @@ function createAudioPanel({ el, characteristic, getSession, enqueueGatt, send, p
             stream.removeEventListener('characteristicvaluechanged', current.onChunk);
             current.stream = undefined;
           }
-        }, link);
+        }, link));
         if (current.statusRevision === undefined) {
           try {
             await retrySetup(attempt, async () => {
