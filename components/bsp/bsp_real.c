@@ -20,7 +20,7 @@
 
 enum {
     MIC_SD = 4, MIC_SCK = 5, MIC_WS = 6,
-    AIRFLOW_DO = 42, BUTTON_POWER = 2, BUTTON_OUT = 1,
+    AIRFLOW_DO = 42, BUTTON_POWER = 1, BUTTON_OUT = 2,
     BATTERY_SAMPLE_PERIOD_MS = 1000,
 #ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
     MIC_AIRFLOW_MAX_AGE_MS = 80,
@@ -39,7 +39,7 @@ static uint32_t battery_sample_at;
 static bool battery_ready, battery_sampled;
 static bsp_peripherals_t peripherals = {.battery_mv = BSP_BATTERY_MV_UNAVAILABLE};
 static bsp_outputs_t applied_light;
-static bool led_write_failed, motor_write_failed;
+static bool led_layout_dirty, led_write_failed, motor_write_failed;
 static bool mic_ready;
 static uint16_t button_presses, airflow_edges;
 #if defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_HIGH)
@@ -63,15 +63,17 @@ static const bool digital_airflow = true;
 #endif
 
 #if defined(CONFIG_TOY_BSP_LED_LAYOUT_RING)
-static const bsp_light_layout_t led_layout = BSP_LIGHT_RING;
-static const unsigned led_ring_origin = CONFIG_TOY_BSP_LED_RING_ORIGIN;
+#define LED_DEFAULT_LAYOUT BSP_LIGHT_RING
+#define LED_DEFAULT_ORIGIN (CONFIG_TOY_BSP_LED_RING_ORIGIN % CONFIG_TOY_BSP_LED_COUNT)
 #elif defined(CONFIG_TOY_BSP_LED_LAYOUT_GRID)
-static const bsp_light_layout_t led_layout = BSP_LIGHT_GRID;
-static const unsigned led_ring_origin = 0;
+#define LED_DEFAULT_LAYOUT BSP_LIGHT_GRID
+#define LED_DEFAULT_ORIGIN 0
 #else
-static const bsp_light_layout_t led_layout = BSP_LIGHT_UNIFORM;
-static const unsigned led_ring_origin = 0;
+#define LED_DEFAULT_LAYOUT BSP_LIGHT_UNIFORM
+#define LED_DEFAULT_ORIGIN 0
 #endif
+static bsp_led_layout_t led_layout = LED_DEFAULT_LAYOUT;
+static uint8_t led_ring_origin = LED_DEFAULT_ORIGIN;
 
 static bool optional_gpio_available(int pin)
 {
@@ -182,13 +184,14 @@ static void init_optional_peripherals(void)
 esp_err_t bsp_init(void)
 {
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
-    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35, button_polarity), TAG, "Button input init failed");
+    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35, button_polarity),
+                        TAG, "Button input init failed");
     if (digital_airflow) {
         ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20, airflow_polarity), TAG, "Airflow input init failed");
     }
 
     ESP_RETURN_ON_ERROR(gpio_set_level(BUTTON_POWER, 1), TAG, "Button power latch failed");
-    ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_0), TAG, "Button power drive failed");
+    ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_DEFAULT), TAG, "Button power drive failed");
     ESP_RETURN_ON_ERROR(gpio_set_direction(BUTTON_POWER, GPIO_MODE_OUTPUT), TAG, "Button power init failed");
 
     // Let the modules settle before runtime sampling begins; idle confirmation never blocks startup.
@@ -295,7 +298,8 @@ void bsp_write_outputs(const bsp_outputs_t *output)
         }
         motor_write_failed = result != ESP_OK;
     }
-    if (peripherals.led_ready && (output->red != applied_light.red || output->green != applied_light.green ||
+    if (peripherals.led_ready && (led_layout_dirty || output->red != applied_light.red ||
+                                  output->green != applied_light.green ||
                                   output->blue != applied_light.blue || output->brightness != applied_light.brightness ||
                                   (led_layout != BSP_LIGHT_UNIFORM && output->halo != applied_light.halo))) {
         toy_ws2812_pixel_t pixels[TOY_WS2812_MAX_LEDS];
@@ -303,11 +307,30 @@ void bsp_write_outputs(const bsp_outputs_t *output)
         const esp_err_t result = toy_ws2812_set_pixels(&ring, pixels, ring.count);
         if (result == ESP_OK) {
             applied_light = *output;
+            led_layout_dirty = false;
         } else if (!led_write_failed) {
             ESP_LOGW(TAG, "LED ring output failed: %s", esp_err_to_name(result));
         }
         led_write_failed = result != ESP_OK;
     }
+}
+
+uint8_t bsp_led_count(void) { return peripherals.led_ready ? (uint8_t)ring.count : 0; }
+
+bsp_led_layout_t bsp_led_default_layout(void) { return LED_DEFAULT_LAYOUT; }
+
+uint8_t bsp_led_default_origin(void) { return LED_DEFAULT_ORIGIN; }
+
+void bsp_led_set_layout(bsp_led_layout_t layout, uint8_t origin)
+{
+    const uint8_t count = bsp_led_count();
+    if ((unsigned)layout > BSP_LIGHT_GRID || origin >= count || (layout == BSP_LIGHT_GRID && count != 9) ||
+        (layout == led_layout && origin == led_ring_origin)) {
+        return;
+    }
+    led_layout = layout;
+    led_ring_origin = origin;
+    led_layout_dirty = true;
 }
 
 bsp_peripherals_t bsp_read_peripherals(void) { return peripherals; }

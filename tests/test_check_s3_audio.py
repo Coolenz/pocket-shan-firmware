@@ -230,7 +230,7 @@ class NoseToy(WindowToy):
 
     def report(self, message):
         self.messages.append(message)
-        if message.startswith("请在 20 秒内快速双击"):
+        if message.startswith("请在 20 秒内长按鼻键 1 秒"):
             if self.nose_fault == "guide":
                 self.emit(4, self.hardware_packet(1))
                 self.emit(2, self.state_packet(phase=1))
@@ -238,14 +238,14 @@ class NoseToy(WindowToy):
                 self.emit(5, self.status_packet(flags=0x73))
                 self.emit(2, self.state_packet(flags=0x20))
                 if self.nose_fault != "web start":
-                    self.emit(4, self.hardware_packet(2, down=True))
-                    self.emit(4, self.hardware_packet(2))
+                    self.emit(4, self.hardware_packet(1, down=True))
+                    self.emit(4, self.hardware_packet(1))
         elif message.startswith("已确认开始录音") and self.nose_fault == "premature":
             self.saved()
-        elif message.startswith("现在请单击鼻键一次"):
+        elif message.startswith("现在请长按鼻键 2 秒"):
             self.saved(error=0x107 if self.nose_fault == "capture fault" else 0)
             if self.nose_fault != "web stop":
-                self.emit(4, self.hardware_packet(4 if self.nose_fault == "extra stop press" else 3))
+                self.emit(4, self.hardware_packet(3 if self.nose_fault == "extra stop press" else 2))
 
 
 class AutomaticNoseToy(NoseToy):
@@ -254,12 +254,12 @@ class AutomaticNoseToy(NoseToy):
         if not message.startswith("已确认开始录音") or self.nose_fault in ("premature", "no save"):
             return
         if self.nose_fault == "extra stop press":
-            self.emit(4, self.hardware_packet(3, down=True))
+            self.emit(4, self.hardware_packet(2, down=True))
             return
 
         def finish_recording():
             if self.nose_fault == "delayed counter":
-                self.last_hardware = self.hardware_packet(3)
+                self.last_hardware = self.hardware_packet(2)
             self.emit(5, self.status_packet(flags=0x75))
             self.saved(error=0x107 if self.nose_fault == "capture fault" else 0)
 
@@ -764,8 +764,8 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         with patch.multiple("tools.check_s3_audio", NOSE_RECORDING_LIMIT=0.16, NOSE_DURATION_MARGIN=0.07,
                             NOSE_AUTO_SAVE_MARGIN=0.2):
             await self.verify(toy, mode="window", require_fingerprint=True, auto_stop=True)
-        self.assertIn("双击开始并自动停录", "\n".join(toy.messages))
-        self.assertNotIn("现在请单击鼻键一次", "\n".join(toy.messages))
+        self.assertIn("长按开始并自动停录", "\n".join(toy.messages))
+        self.assertNotIn("现在请长按鼻键 2 秒", "\n".join(toy.messages))
         self.assertIn("SHA-256 指纹", "\n".join(toy.messages))
         self.assertEqual(toy.unsubscribed, [5, 4, 2, 7])
         self.assertEqual(self.output.read_bytes(), toy.content)
@@ -791,7 +791,7 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 toy = NoseToy(windowed_recording())
                 await self.verify(toy, mode=mode)
-                self.assertIn("双击开始、单击提前停录", "\n".join(toy.messages))
+                self.assertIn("长按开始、长按提前停录", "\n".join(toy.messages))
                 self.assertEqual(toy.unsubscribed, [5, 4, 2] + ([7] if mode == "window" else []))
                 self.assertEqual(self.output.read_bytes(), toy.content)
                 self.output.unlink()
@@ -802,7 +802,7 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
         actions = []
         await self.verify(first, mode="window", require_fingerprint=True,
                           reconnect=recording_reconnect(first, second, self.output, actions))
-        self.assertIn("双击开始、单击提前停录", "\n".join(first.messages))
+        self.assertIn("长按开始、长按提前停录", "\n".join(first.messages))
         self.assertEqual(first.unsubscribed, [5, 4, 2, 7])
         self.assertFalse(first.telemetry)
         self.assertEqual(transfer_offsets(first, 7), [0])
@@ -818,7 +818,7 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     async def test_nose_recording_rejects_missing_physical_or_recording_evidence(self):
         for fault, message in (("mock", "需要实物外设"), ("no nose", "必须均已初始化"),
                                ("USB busy", "原声录音占用"), ("guide", "进入了引导"),
-                               ("missing presses", "未观察到双击"), ("web start", "未观察到双击"),
+                               ("missing presses", "未观察到长按"), ("web start", "未观察到长按"),
                                ("premature", "在提示停录前"), ("extra stop press", "只按一次"),
                                ("web stop", "未观察到.*停录"), ("capture fault", "0x107.*录音编号 42")):
             with self.subTest(fault=fault):
@@ -833,7 +833,7 @@ class NoseRecordingCheckTests(unittest.IsolatedAsyncioTestCase):
     async def test_nose_recording_rejects_mismatched_duration_and_corruption_before_publish(self):
         wrong_duration = NoseToy(recording())
         wrong_duration.sample_count = 60 * 48_000
-        with self.assertRaisesRegex(RecordingCheckError, "与单击提前停录的观测不符"):
+        with self.assertRaisesRegex(RecordingCheckError, "与长按提前停录的观测不符"):
             await self.verify(wrong_duration)
         self.assertFalse(self.output.exists())
 

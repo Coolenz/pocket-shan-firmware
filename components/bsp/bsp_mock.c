@@ -54,6 +54,18 @@ void bsp_write_outputs(const bsp_outputs_t *output)
     });
 }
 
+uint8_t bsp_led_count(void) { return 0; }
+
+bsp_led_layout_t bsp_led_default_layout(void) { return BSP_LIGHT_UNIFORM; }
+
+uint8_t bsp_led_default_origin(void) { return 0; }
+
+void bsp_led_set_layout(bsp_led_layout_t layout, uint8_t origin)
+{
+    (void)layout;
+    (void)origin;
+}
+
 bool bsp_sim_available(void)
 {
     return true;

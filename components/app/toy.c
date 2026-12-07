@@ -13,7 +13,13 @@ enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
        MIC_AIRFLOW_LOW_PERCENT = 30, MIC_AIRFLOW_WINDOW_MS = 20, MIC_AIRFLOW_FRESH_MS = 60,
        MIC_AIRFLOW_SETTLE_MS = 240 };
 enum { HAPTIC_SHORT_MS = 100, HAPTIC_LONG_MS = 200, HAPTIC_GAP_MS = 80 };
-enum { REMINDER_BRIGHT_MS = 2000, REMINDER_DURATION_MS = 2 * REMINDER_BRIGHT_MS };
+enum { REMINDER_ON_MS = 500, REMINDER_PERIOD_MS = 2 * REMINDER_ON_MS,
+       REMINDER_DURATION_MS = 4 * REMINDER_PERIOD_MS };
+enum { BREATH_LIGHT_RISE_MS = 1000, BREATH_LIGHT_PERIOD_MS = 2 * BREATH_LIGHT_RISE_MS };
+enum { GUIDE_LIGHT_MIN = 0, LIGHT_MAX = 100 };
+enum { SQUEEZE_LIGHT_LEVEL = 20, SQUEEZE_RELEASE_MS = 2000 };
+enum { RECORD_LEVEL_QUIET = 104, RECORD_LEVEL_MAX = 1536, RECORD_FILTER_SCALE = 256,
+       RECORD_LIGHT_RISE_DIVISOR = 8, RECORD_LIGHT_FALL_DIVISOR = 12 };
 
 static const struct {
     uint16_t hold_ms, exhale_ms, rest_ms;
@@ -25,12 +31,12 @@ static const struct {
 static const struct {
     int16_t valence;
     uint16_t arousal;
-    toy_rgb_t color;
+    toy_rgb_t color, light;
 } emotion_defaults[TOY_EMOTION_COUNT] = {
-    [TOY_ANXIOUS] = { .valence = -600, .arousal = 700, .color = {{90, 123, 166}} },
-    [TOY_HAPPY] = { .valence = 700, .arousal = 600, .color = {{232, 160, 176}} },
-    [TOY_CALM] = { .valence = 300, .arousal = 250, .color = {{169, 203, 176}} },
-    [TOY_TIRED] = { .valence = -400, .arousal = 200, .color = {{155, 138, 196}} },
+    [TOY_ANXIOUS] = { .valence = -600, .arousal = 700, .color = {{90, 123, 166}}, .light = {{40, 125, 255}} },
+    [TOY_HAPPY] = { .valence = 700, .arousal = 600, .color = {{232, 160, 176}}, .light = {{255, 105, 166}} },
+    [TOY_CALM] = { .valence = 300, .arousal = 250, .color = {{169, 203, 176}}, .light = {{66, 216, 121}} },
+    [TOY_TIRED] = { .valence = -400, .arousal = 200, .color = {{155, 138, 196}}, .light = {{161, 92, 255}} },
 };
 
 static uint8_t brightness(const toy_t *toy, uint32_t now);
@@ -59,12 +65,41 @@ static uint8_t blend(uint8_t from, uint8_t to, uint32_t amount, uint32_t duratio
     return (from * (duration - amount) + to * amount) / duration;
 }
 
-static toy_rgb_t mood_color(const toy_t *toy, uint32_t now)
+static uint32_t squeeze_release_age(const toy_t *toy, uint32_t now)
+{
+    return min_u32(now - toy->release_at, SQUEEZE_RELEASE_MS);
+}
+
+static uint8_t breath_light(uint32_t elapsed, uint8_t minimum)
+{
+    const uint32_t pulse = elapsed % BREATH_LIGHT_PERIOD_MS;
+    const uint32_t rise = pulse <= BREATH_LIGHT_RISE_MS ? pulse : BREATH_LIGHT_PERIOD_MS - pulse;
+    return blend(minimum, LIGHT_MAX, rise, BREATH_LIGHT_RISE_MS);
+}
+
+static bool reminder_active(const toy_t *toy, uint32_t now)
+{
+    return toy->reminder && now - toy->reminder_at < REMINDER_DURATION_MS;
+}
+
+static bool same_color(toy_rgb_t first, toy_rgb_t second)
+{
+    return memcmp(first.channel, second.channel, sizeof(first.channel)) == 0;
+}
+
+static toy_rgb_t light_color_target(toy_emotion_t emotion, toy_rgb_t color)
+{
+    // Keep the PRD RGB on the wire. Tune the matching palette color for the LEDs.
+    return same_color(color, emotion_defaults[emotion].color) ? emotion_defaults[emotion].light : color;
+}
+
+toy_rgb_t toy_light_color(const toy_t *toy, uint32_t now)
 {
     toy_rgb_t color;
+    const toy_rgb_t target = light_color_target(toy->emotion, toy->color_target);
     const uint32_t age = min_u32(now - toy->color_at, 1000);
     for (size_t i = 0; i < 3; ++i) {
-        color.channel[i] = blend(toy->color_from.channel[i], toy->color_target.channel[i], age, 1000);
+        color.channel[i] = blend(toy->color_from.channel[i], target.channel[i], age, 1000);
     }
     return color;
 }
@@ -128,7 +163,7 @@ void toy_init(toy_t *toy, uint32_t now)
 {
     *toy = (toy_t){ .guide_preset = TOY_GUIDE_426, .emotion = TOY_CALM,
                     .valence = emotion_defaults[TOY_CALM].valence, .arousal = emotion_defaults[TOY_CALM].arousal,
-                    .color_from = emotion_defaults[TOY_CALM].color, .color_target = emotion_defaults[TOY_CALM].color,
+                    .color_from = emotion_defaults[TOY_CALM].light, .color_target = emotion_defaults[TOY_CALM].color,
                     .color_at = now, .phase_at = now, .activity_at = now };
 }
 
@@ -166,6 +201,8 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, bool finite, uint
     toy->mic_airflow_threshold = 0;
     toy->mic_airflow_calibrated = false;
     toy->calibration_brightness = brightness(toy, now);
+    toy->emotion_pulse = false;
+    toy->squeeze_light_suppressed = false;
     toy->reminder = false;
     toy->feed_waiting = false;
     clear_haptics(toy);
@@ -203,7 +240,7 @@ static void complete_exhale(toy_t *toy, toy_breath_t *breath)
 
 void toy_emotion(toy_t *toy, toy_emotion_t emotion, uint32_t now)
 {
-    if ((unsigned)emotion >= TOY_EMOTION_COUNT || emotion == toy->emotion) {
+    if ((unsigned)emotion >= TOY_EMOTION_COUNT) {
         return;
     }
     toy_set_emotion_profile(toy, emotion, emotion_defaults[emotion].valence, emotion_defaults[emotion].arousal,
@@ -217,19 +254,27 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
         return false;
     }
     const bool emotion_changed = emotion != toy->emotion;
-    const bool color_changed = memcmp(color.channel, toy->color_target.channel, sizeof(color.channel)) != 0;
+    const bool color_changed = !same_color(color, toy->color_target);
     if (!emotion_changed && !color_changed && valence == toy->valence && arousal == toy->arousal) {
         return false;
     }
 
-    if (color_changed) {
-        toy->color_from = mood_color(toy, now);
-        toy->color_target = color;
+    const bool light_changed = !same_color(light_color_target(toy->emotion, toy->color_target),
+                                          light_color_target(emotion, color));
+    if (light_changed) {
+        toy->color_from = toy_light_color(toy, now);
         toy->color_at = now;
     }
+    toy->color_target = color;
     toy->emotion = emotion;
     toy->valence = valence;
     toy->arousal = arousal;
+    if ((emotion_changed || light_changed) && toy->phase == TOY_IDLE && !toy->recording &&
+        !toy->feed_waiting && !reminder_active(toy, now)) {
+        toy->emotion_pulse = true;
+        toy->emotion_pulse_at = now;
+        toy->squeeze_light_suppressed = false;
+    }
     if (!emotion_changed) {
         return true;
     }
@@ -250,11 +295,6 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
     return true;
 }
 
-static bool reminder_active(const toy_t *toy, uint32_t now)
-{
-    return toy->reminder && now - toy->reminder_at < REMINDER_DURATION_MS;
-}
-
 bool toy_feed_wait(toy_t *toy, bool waiting, uint32_t now)
 {
     if (waiting && (toy->phase != TOY_IDLE || toy->recording || reminder_active(toy, now))) {
@@ -262,6 +302,9 @@ bool toy_feed_wait(toy_t *toy, bool waiting, uint32_t now)
     }
     toy->feed_waiting = waiting;
     toy->feed_wait_at = now;
+    if (waiting) {
+        toy->emotion_pulse = false;
+    }
     return true;
 }
 
@@ -280,7 +323,9 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
 {
     if (busy && !toy->recording) {
         toy->feed_waiting = false;
-        toy->recording_color = toy->color_target;
+        toy->emotion_pulse = false;
+        toy->squeeze_light_suppressed = false;
+        toy->recording_color = toy_light_color(toy, now);
     }
     toy->recording = busy;
     if (toy->capturing == capturing) {
@@ -288,7 +333,8 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
     }
     toy->capturing = capturing;
     if (capturing) {
-        toy->recording_at = now;
+        toy->recording_level_q8 = 0;
+        toy->recording_brightness_q8 = 0;
         clear_haptics(toy);
         toy->reminder = false;
     } else {
@@ -296,6 +342,20 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
         advance_haptics(toy, now);
     }
     haptic(toy, now, HAPTIC_SHORT_MS, !capturing);
+}
+
+void toy_update_recording_light(toy_t *toy, uint16_t pcm_level)
+{
+    const uint32_t input = min_u32(pcm_level, RECORD_LEVEL_MAX) * RECORD_FILTER_SCALE;
+    const uint32_t level = (3 * toy->recording_level_q8 + input) / 4;
+    toy->recording_level_q8 = level;
+
+    const uint32_t quiet = RECORD_LEVEL_QUIET * RECORD_FILTER_SCALE;
+    const uint32_t target = level <= quiet ? 0 : (level - quiet) * LIGHT_MAX / (RECORD_LEVEL_MAX - RECORD_LEVEL_QUIET);
+    const uint32_t current = toy->recording_brightness_q8;
+    // Smooth the displayed level separately so distinct syllables form a rounded rise and fall.
+    const uint32_t divisor = target > current ? RECORD_LIGHT_RISE_DIVISOR : RECORD_LIGHT_FALL_DIVISOR;
+    toy->recording_brightness_q8 = ((divisor - 1) * current + target) / divisor;
 }
 
 void toy_remind(toy_t *toy)
@@ -436,6 +496,7 @@ bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     if (toy->phase == TOY_IDLE) {
         return false;
     }
+    toy->squeeze_light_suppressed = true;
     if (toy->phase == TOY_COMPLETE) {
         return_to_idle(toy, now);
         return false;
@@ -557,15 +618,23 @@ bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     if (input->squeeze == 0 && toy->squeeze > 0) {
         toy->release_at = now;
         toy->release_squeeze = toy->squeeze;
+    } else if (input->squeeze > 0 && toy->squeeze == 0) {
+        toy->squeeze_light_suppressed = false;
+    } else if (toy->release_squeeze && squeeze_release_age(toy, now) == SQUEEZE_RELEASE_MS) {
+        toy->release_squeeze = 0;
     }
     toy->squeeze = input->squeeze;
 
     const bool report = step_phase(toy, now, input, new_mic_window, breath);
     toy->reminder = reminder_active(toy, now);
+    if (now - toy->emotion_pulse_at >= BREATH_LIGHT_PERIOD_MS) {
+        toy->emotion_pulse = false;
+    }
     if (toy->remind_pending && toy->phase == TOY_IDLE && !toy->recording && !toy->feed_waiting && !toy->haptic_count) {
         // Start the light and its pulse together after earlier feedback has finished.
         toy->remind_pending = false;
         toy->reminder = true;
+        toy->emotion_pulse = false;
         toy->reminder_at = now;
         haptic(toy, now, HAPTIC_LONG_MS, false);
     }
@@ -586,21 +655,32 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
     const uint16_t duration = phase_duration(toy);
     const uint32_t age = min_u32(now - toy->phase_at, duration);
     switch (toy->phase) {
-    case TOY_INHALE: return blend(20, 100, age, duration);
-    case TOY_HOLD: return 100;
-    case TOY_EXHALE: return blend(100, 20, age, duration);
-    case TOY_REST: return 20;
-    case TOY_COMPLETE: return 20;
+    case TOY_INHALE: return blend(GUIDE_LIGHT_MIN, LIGHT_MAX, age, duration);
+    case TOY_HOLD: return LIGHT_MAX;
+    case TOY_EXHALE: return blend(LIGHT_MAX, GUIDE_LIGHT_MIN, age, duration);
+    case TOY_REST:
+    case TOY_COMPLETE: return GUIDE_LIGHT_MIN;
     case TOY_CALIBRATE: return toy->calibration_brightness;
     case TOY_IDLE:
-        if (toy->reminder) {
-            return now - toy->reminder_at < REMINDER_BRIGHT_MS ? 100 : 0;
+        if (reminder_active(toy, now)) {
+            const uint32_t elapsed = now - toy->reminder_at;
+            return elapsed % REMINDER_PERIOD_MS < REMINDER_ON_MS ? LIGHT_MAX : 0;
         }
         if (toy->feed_waiting) {
             const uint32_t pulse = (now - toy->feed_wait_at) % 2000;
             return blend(20, 12, pulse <= 1000 ? pulse : 2000 - pulse, 1000);
         }
-        return 20;
+        if (toy->emotion_pulse && now - toy->emotion_pulse_at < BREATH_LIGHT_PERIOD_MS) {
+            return breath_light(now - toy->emotion_pulse_at, GUIDE_LIGHT_MIN);
+        }
+        if (toy->squeeze_light_suppressed) {
+            return 0;
+        }
+        if (toy->squeeze) {
+            return SQUEEZE_LIGHT_LEVEL;
+        }
+        return toy->release_squeeze ? blend(SQUEEZE_LIGHT_LEVEL, 0, squeeze_release_age(toy, now),
+                                             SQUEEZE_RELEASE_MS) : 0;
     }
     return 0;
 }
@@ -611,39 +691,18 @@ uint16_t toy_remaining(const toy_t *toy, uint32_t now)
     return duration - min_u32(now - toy->phase_at, duration);
 }
 
-static uint8_t shade(uint8_t channel, uint8_t grip)
-{
-    if (grip <= 50) {
-        return blend(blend(channel, 255, 25, 100), channel, grip, 50);
-    }
-    return blend(channel, blend(channel, 0, 25, 100), grip - 50, 50);
-}
-
-static uint8_t grip_shade(uint8_t squeeze)
-{
-    if (squeeze == 0) {
-        return 0;
-    }
-    return squeeze <= 50 ? 50 : 100;
-}
-
 bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)
 {
     const bool motor = motor_on(toy);
     if (toy->capturing) {
-        const uint32_t pulse = (now - toy->recording_at) % 2000;
         const toy_rgb_t color = toy->recording_color;
-        return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2],
-                               blend(20, 100, pulse <= 1000 ? pulse : 2000 - pulse, 1000), 100, motor};
+        const uint8_t light = (toy->recording_brightness_q8 + RECORD_FILTER_SCALE / 2) / RECORD_FILTER_SCALE;
+        return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2], light, 100, motor};
     }
-    const toy_rgb_t color = mood_color(toy, now);
-    const uint32_t release_age = min_u32(now - toy->release_at, 2000);
+    const uint32_t release_age = squeeze_release_age(toy, now);
     const uint8_t grip = toy->squeeze ? toy->squeeze :
-        blend(toy->release_squeeze, 0, release_age, 2000);
-    const uint8_t tint = toy->squeeze ? grip_shade(toy->squeeze) :
-        blend(grip_shade(toy->release_squeeze), 0, release_age, 2000);
+        blend(toy->release_squeeze, 0, release_age, SQUEEZE_RELEASE_MS);
+    const toy_rgb_t color = toy_light_color(toy, now);
     const uint8_t halo = blend(30, 100, grip, 100);
-    return (bsp_outputs_t){ shade(color.channel[0], tint), shade(color.channel[1], tint),
-                            shade(color.channel[2], tint), brightness(toy, now), halo,
-                            motor };
+    return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2], brightness(toy, now), halo, motor};
 }

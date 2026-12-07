@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
@@ -157,6 +158,17 @@ static int read_audio_catalog_version(uint16_t connection, uint16_t attribute,
 {
     static const uint8_t version = 1;
     return os_mbuf_append(context->om, &version, sizeof(version)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+static int read_usb_identity(uint16_t connection, uint16_t attribute,
+                             struct ble_gatt_access_ctxt *context, void *arg)
+{
+    // Native USB Serial/JTAG uses the factory base MAC as its serial number.
+    uint8_t mac[6];
+    if (esp_efuse_mac_get_default(mac) != ESP_OK) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    return os_mbuf_append(context->om, mac, sizeof(mac)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
 static int history_query_access(uint16_t connection, uint16_t attribute, struct ble_gatt_access_ctxt *context, void *arg)
@@ -351,6 +363,10 @@ static const struct ble_gatt_svc_def services[] = {
               .val_handle = &value_handles[CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED] },
             { .uuid = TOY_UUID(0x14), .flags = BLE_GATT_CHR_F_READ,
               .access_cb = read_audio_catalog_version },
+            { .uuid = TOY_UUID(0x15), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+              .access_cb = read_packet, .arg = (void *)(uintptr_t)CONNECTIVITY_BLE_LED_SETTINGS,
+              .val_handle = &value_handles[CONNECTIVITY_BLE_LED_SETTINGS] },
+            { .uuid = TOY_UUID(0x16), .flags = BLE_GATT_CHR_F_READ, .access_cb = read_usb_identity },
             {0},
         },
     },

@@ -91,8 +91,12 @@ class OtaPort:
 
     @property
     def has_usb_serial(self):
+        return self.usb_serial is not None
+
+    @property
+    def usb_serial(self):
         metadata = self._metadata
-        return metadata is not None and metadata.native and metadata.serial is not None
+        return metadata.serial if metadata is not None and metadata.native else None
 
     def _explicit_port(self, ports):
         name = _port_key(self.original_port)

@@ -55,7 +55,10 @@ typedef struct {
     uint16_t arousal;
     toy_rgb_t color_from, color_target;
     uint32_t color_at;
+    bool emotion_pulse;
+    uint32_t emotion_pulse_at;
     uint8_t squeeze;
+    bool squeeze_light_suppressed;
     uint32_t release_at;
     uint8_t release_squeeze;
 
@@ -65,7 +68,8 @@ typedef struct {
     uint32_t feed_wait_at;
     bool recording, capturing;
     toy_rgb_t recording_color;
-    uint32_t recording_at;
+    uint16_t recording_brightness_q8;
+    uint32_t recording_level_q8;
     toy_mood_haptic_t pending_mood_haptic;
     uint16_t haptics[24];
     uint8_t haptic_head, haptic_count;
@@ -87,7 +91,9 @@ bool toy_feed_wait(toy_t *toy, bool waiting, uint32_t now);
 bool toy_feed_wait_active(const toy_t *toy, uint32_t now);
 void toy_feed_result(toy_t *toy, toy_emotion_t emotion, uint32_t now);
 void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now);
+void toy_update_recording_light(toy_t *toy, uint16_t pcm_level);
 bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t *breath);
 bool toy_update_standby(toy_t *toy, uint32_t now, bool interaction);
+toy_rgb_t toy_light_color(const toy_t *toy, uint32_t now);
 bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now);
 uint16_t toy_remaining(const toy_t *toy, uint32_t now);

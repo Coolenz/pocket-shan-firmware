@@ -44,6 +44,7 @@
 
 enum {
     BITRATE = 32000, FRAME_MS = 20, FRAME_SAMPLES = BSP_MIC_SAMPLE_RATE * FRAME_MS / 1000,
+    CAPTURE_LEVEL_MAX_AGE_MS = 100,
     PAGE_BYTES = 2048, SPACE_PER_SECOND = 4400, STORE_RESERVE = 65536,
     OGG_HEADER_BYTES = 27, OGG_GRANULE_OFFSET = 6, OGG_SERIAL_OFFSET = 14, OGG_SEQUENCE_OFFSET = 18,
     OGG_CRC_OFFSET = 22, OGG_CONTINUED = 1, OGG_BEGIN_STREAM = 2, OGG_END_OF_STREAM = 4,
@@ -71,6 +72,7 @@ static SemaphoreHandle_t lock;
 static StaticSemaphore_t clip_files_mutex;
 static SemaphoreHandle_t clip_files_lock;
 static audio_store_status_t status;
+static TickType_t capture_level_at;
 static bool mounting, writing_receipt, update_reserved, publishing_recovery;
 static bool recovery_pending;
 static uint32_t deleted_id, space_blocked_capture_id;
@@ -479,7 +481,7 @@ static esp_err_t write_final_page(const ogg_output_t *output, uint64_t samples, 
     return ESP_OK;
 }
 
-static esp_err_t read_frame(uint8_t *raw, int16_t *pcm)
+static esp_err_t read_frame(uint8_t *raw, int16_t *pcm, uint16_t *level)
 {
     size_t read = 0;
     while (read < FRAME_SAMPLES) {
@@ -489,10 +491,14 @@ static esp_err_t read_frame(uint8_t *raw, int16_t *pcm)
         }
         read += count;
     }
+    uint32_t absolute_sum = 0;
     for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
         const uint8_t *sample = raw + i * BSP_MIC_SAMPLE_BYTES;
-        pcm[i] = (int16_t)((uint16_t)sample[2] << 8 | sample[1]);
+        const int32_t value = (int16_t)((uint16_t)sample[2] << 8 | sample[1]);
+        pcm[i] = (int16_t)value;
+        absolute_sum += value < 0 ? -value : value;
     }
+    *level = absolute_sum / FRAME_SAMPLES;
     return ESP_OK;
 }
 
@@ -558,7 +564,8 @@ static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp
     const unsigned frames = seconds * (1000 / FRAME_MS);
     bool frame_read_timed_out = false;
     while (frames_written < frames && (!frames_written || !audio_store_status().stopping)) {
-        result = read_frame(raw, pcm);
+        uint16_t level;
+        result = read_frame(raw, pcm, &level);
         if (result != ESP_OK) {
             frame_read_timed_out = result == ESP_ERR_TIMEOUT;
             break;
@@ -577,15 +584,18 @@ static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp
             break;
         }
         ++frames_written;
+        xSemaphoreTake(lock, portMAX_DELAY);
+        status.capture_level = level;
+        capture_level_at = xTaskGetTickCount();
         if (frames_written == 1) {
-            xSemaphoreTake(lock, portMAX_DELAY);
             status.capturing = true;
             ++status.capture_sequence;
-            xSemaphoreGive(lock);
         }
+        xSemaphoreGive(lock);
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     status.capturing = false;
+    status.capture_level = 0;
     status.stopping = true;
     xSemaphoreGive(lock);
     const esp_err_t mic_result = bsp_mic_record_end();
@@ -1467,6 +1477,9 @@ audio_store_status_t audio_store_status(void)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     audio_store_status_t current = status;
+    if (current.capturing && xTaskGetTickCount() - capture_level_at > pdMS_TO_TICKS(CAPTURE_LEVEL_MAX_AGE_MS)) {
+        current.capture_level = 0;
+    }
     if (update_reserved) {
         current.mode = AUDIO_STORE_OTA_RESERVED;
         current.protection_error = !status.ready || recovery_pending ? status.last_error : sequence_error;

@@ -7,6 +7,7 @@ const colors = [[90, 123, 166], [232, 160, 176], [169, 203, 176], [155, 138, 196
 const moodMetrics = [[-600, 700], [700, 600], [300, 250], [-400, 200]];
 const feedMoods = [2, 2, 1, 1, 1, 1, 1, 0, 0];
 const el = (id) => document.getElementById(id);
+const ledSettings = globalThis.zhihuLedSettings?.createPanel({ root: el('led-settings'), uuid: characteristic });
 const missingPressure = -32768;
 const airflowSources = ['无', 'SDP31 压差', 'GPIO DO', '麦克风'];
 const guideStateSilenceMs = 1500;
@@ -525,6 +526,7 @@ function endLink(current, resumeDownload, reason = new Error('蓝牙连接已断
   renderMicFaults();
   renderMicAirflow();
   el('emotion-profile-status').hidden = true;
+  ledSettings?.disconnect();
   audioPanel.disconnect(resumeDownload);
 }
 
@@ -788,6 +790,11 @@ async function attach(current) {
     feedback();
     connectionStatus(`已连接 ${current.device.name}`);
     renderState(link.stateReport);
+    void ledSettings?.connect({
+      primary,
+      run: (operation) => enqueueGatt(operation, link),
+      send: (packet) => enqueueGatt(() => command.writeValueWithResponse(packet), link),
+    });
     if (observations && !mockAvailable) void observeBreaths(current, primary, link).catch(() => {});
     const audioSetup = audioPanel.connect(primary, current, link);
     audioPanel.setRecordingHint(deviceRecording);

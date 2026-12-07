@@ -25,6 +25,7 @@ typedef struct {
     bool stopping;  // An active recording has been asked to stop or is being saved.
     bool usb_capture;  // USB holds the microphone for an uncompressed recording.
     uint16_t count;
+    uint16_t capture_level;  // Mean absolute 16-bit PCM level of the latest accepted frame, zero when stale or inactive.
     uint32_t free_bytes, latest_id;
     uint32_t capture_sequence;  // Advances once after the first audio packet is accepted, even if capture ends immediately.
     esp_err_t last_error;

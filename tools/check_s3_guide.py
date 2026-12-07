@@ -11,7 +11,8 @@ GATT_TIMEOUT = 8
 START_TIMEOUT = 3
 NOSE_ACTION_TIMEOUT = 20
 NOSE_GUIDE_CYCLES = 10
-NOSE_STOP_MAX_SECONDS = 1
+NOSE_STOP_HOLD_SECONDS = 2
+NOSE_STOP_TOLERANCE = 0.5
 TIMING_TOLERANCE = 0.85
 MIC_STANDBY_FLAG = 0x80
 IDLE_ACTIVITY_FLAGS = 0x3A
@@ -30,7 +31,7 @@ GUIDE_THREE_ROUNDS = 3
 GUIDE_COMPLETE_SECONDS = 3
 GUIDE_FINITE_SUPPORTED = 0x80
 GUIDE_FINITE_ACTIVE = 0x40
-DIM_LEVEL, FULL_LEVEL = 20, 100
+DIM_LEVEL, FULL_LEVEL = 0, 100
 PHASE_NAMES = {IDLE: "待机", CALIBRATE: "校准", INHALE: "吸气", HOLD: "屏息",
                EXHALE: "呼气", COMPLETE: "完成", REST: "呼气后停顿"}
 PRESETS = {
@@ -407,7 +408,7 @@ async def verify_one(link, preset_id, name, pattern, cycles, required_presets, *
         await link.send(bytes((1, 3)))
         ended = True
         state = await link.stop_state(stop_issued)
-        await verify_pulses(link, state, IDLE, cycles, 2, held_level=DIM_LEVEL)
+        await verify_pulses(link, state, IDLE, cycles, 2, held_level=0)
         print(f"引导验收  {name}，{cycles} 口，阶段通知最大时间偏差 {max_error:.2f} 秒，已核对阶段马达指令时序和停止提示次数。",
               flush=True)
         print("阶段亮度与停止后的待机亮度指令符合预期。灯环出光和马达震动由实物确认。", flush=True)
@@ -451,7 +452,7 @@ class NoseSample:
 
 def read_nose_sample(at, data):
     if len(data) != 16 or data[0] != 1 or not data[1] & NOSE_READY_FLAG:
-        raise GuideCheckError("0004 未回传就绪的 GPIO1 鼻键诊断")
+        raise GuideCheckError("0004 未回传就绪的 GPIO2 鼻键诊断")
     return NoseSample(at, int.from_bytes(data[12:14], "little"), bool(data[1] & NOSE_DOWN_FLAG))
 
 
@@ -470,7 +471,7 @@ async def wait_for_nose_press(link, samples, before):
         try:
             at, data = await asyncio.wait_for(samples.get(), max(0, deadline - link.loop.time()))
         except asyncio.TimeoutError as error:
-            raise GuideCheckError("等待第二次 GPIO1 鼻键按压超时") from error
+            raise GuideCheckError("等待第二次 GPIO2 鼻键按压超时") from error
         if at < before.at:
             continue
         current = read_nose_sample(at, data)
@@ -508,13 +509,13 @@ async def verify_nose_guide(client, service, *, report):
             raise GuideCheckError("开始前请松开鼻键")
         ready_at = monotonic()
         awaiting_user = True
-        report(f"请在 {NOSE_ACTION_TIMEOUT} 秒内单击鼻键并松开。校准后保持引导连续运行十口。")
+        report(f"请在 {NOSE_ACTION_TIMEOUT} 秒内短按鼻键并松开。校准后保持引导连续运行十口。")
         state = await link.start_state(ready_at, NOSE_ACTION_TIMEOUT)
         state, max_error = await verify_phase(link, state, CALIBRATE, 2, 0, 0, idle.brightness)
         if not await link.active_preset(preset_id):
             raise GuideCheckError("鼻键没有启动持续的默认 4–2–6 引导")
         if nose_press_count(await read_nose(link, diagnostic), baseline) != 1:
-            raise GuideCheckError("开始引导时未观察到恰好一次 GPIO1 鼻键按压")
+            raise GuideCheckError("开始引导时未观察到恰好一次 GPIO2 鼻键按压")
 
         for cycle in range(NOSE_GUIDE_CYCLES):
             for phase, duration in pattern:
@@ -529,26 +530,29 @@ async def verify_nose_guide(client, service, *, report):
         if before_stop.down or nose_press_count(before_stop, baseline) != 1:
             raise GuideCheckError("十口引导期间应松开鼻键并且没有新的按压")
         stop_at = monotonic()
-        report(f"已进入第十一口。请在 {NOSE_ACTION_TIMEOUT} 秒内单击鼻键并松开，结束引导。")
+        report(f"已进入第十一口。请在 {NOSE_ACTION_TIMEOUT} 秒内长按鼻键 {NOSE_STOP_HOLD_SECONDS} 秒并松开，结束引导。")
         before_press, after_press = await wait_for_nose_press(link, nose_samples, before_stop)
         idle = await link.stop_state(stop_at)
-        # The diagnostics packet is periodic (200 ms during a guide). Use the last
-        # unchanged count to include that uncertainty in the observed stop window.
-        if idle.at < before_press.at or idle.at - after_press.at > NOSE_STOP_MAX_SECONDS:
-            raise GuideCheckError("未确认设备在第二次鼻键按压后 1 秒内回到待机")
-        if idle.at - before_press.at > NOSE_STOP_MAX_SECONDS:
-            raise GuideCheckError("鼻键与待机通知的时间分辨率不足，无法确认 1 秒内结束")
+        # The button press occurred between the two diagnostics packets.
+        earliest_stop = idle.at - after_press.at
+        latest_stop = idle.at - before_press.at
+        if latest_stop < NOSE_STOP_HOLD_SECONDS - NOSE_STOP_TOLERANCE:
+            raise GuideCheckError("鼻键按压后过早回到待机，未观察到约 2 秒长按")
+        if earliest_stop > NOSE_STOP_HOLD_SECONDS + NOSE_STOP_TOLERANCE:
+            raise GuideCheckError("鼻键按压后回到待机过晚，未观察到约 2 秒长按")
+        if latest_stop > NOSE_STOP_HOLD_SECONDS + NOSE_STOP_TOLERANCE:
+            raise GuideCheckError("鼻键与待机通知的时间分辨率不足，无法确认约 2 秒长按结束")
         if idle.count < NOSE_GUIDE_CYCLES:
             raise GuideCheckError("停止时累计呼吸口数少于十口")
-        await verify_pulses(link, idle, IDLE, idle.count, 2, held_level=DIM_LEVEL)
+        await verify_pulses(link, idle, IDLE, idle.count, 2, held_level=0)
         if nose_press_count(await read_nose(link, diagnostic), baseline) != 2:
             raise GuideCheckError("验收应只观察到启动和停止两次鼻键按压")
         finished = True
-        report(f"实物鼻键验收通过。{name} 连续运行至少十口，鼻键与待机通知符合 1 秒内结束的要求。"
+        report(f"实物鼻键验收通过。{name} 连续运行至少十口，鼻键与待机通知符合长按 2 秒结束的要求。"
                f"阶段通知最大时间偏差 {max_error:.2f} 秒，已核对亮度和马达指令。")
     finally:
         if awaiting_user and not finished:
-            report("如设备仍在引导，请在设备上单击鼻键结束。")
+            report("如设备仍在引导，请长按鼻键 2 秒结束。")
         if client.is_connected:
             for characteristic in reversed(subscribed):
                 try:

@@ -74,7 +74,7 @@ menu "Zhihu board"
 
         choice TOY_BSP_LED_LAYOUT
             prompt "WS2812B pixel layout"
-            default TOY_BSP_LED_LAYOUT_RING
+            default TOY_BSP_LED_LAYOUT_UNIFORM
 
             config TOY_BSP_LED_LAYOUT_RING
                 bool "Ring with two opposite expansion centers"

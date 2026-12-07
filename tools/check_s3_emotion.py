@@ -37,6 +37,7 @@ CYCLE_SECONDS = sum(duration for _, duration in DEFAULT_STAGES)
 GUIDE_STAGES = ((CALIBRATE, 2), *DEFAULT_STAGES)
 MOOD_NAMES = ("焦虑", "开心", "平静", "疲惫")
 MOOD_COLORS = ((90, 123, 166), (232, 160, 176), (169, 203, 176), (155, 138, 196))
+LED_COLORS = ((40, 125, 255), (255, 105, 166), (66, 216, 121), (161, 92, 255))
 MOOD_LEVELS = ((-600, 700), (700, 600), (300, 250), (-400, 200))
 
 
@@ -105,16 +106,15 @@ def read_observation(data):
     return Observation(boot, sequence, preset if flags & 4 else None)
 
 
-def ungripped_rgb(rgb):
-    # Firmware's ungripped tint blends the reported target base color 25% toward white.
-    return tuple((channel * 75 + 255 * 25) // 100 for channel in rgb)
+def light_rgb(mood):
+    return LED_COLORS[mood.emotion] if mood.rgb == MOOD_COLORS[mood.emotion] else mood.rgb
 
 
 def target_mood(baseline, state):
     for emotion in (1, 0, 2, 3):
-        rgb = MOOD_COLORS[emotion]
-        if emotion != baseline.emotion and ungripped_rgb(rgb) not in (ungripped_rgb(baseline.rgb), state.rgb):
-            return Mood(emotion, GUIDE_MODE, *MOOD_LEVELS[emotion], rgb)
+        target = Mood(emotion, GUIDE_MODE, *MOOD_LEVELS[emotion], MOOD_COLORS[emotion])
+        if emotion != baseline.emotion and light_rgb(target) not in (light_rgb(baseline), state.rgb):
+            return target
     raise EmotionLinkCheckError("未能选择与当前灯光明显不同的情绪色")
 
 
@@ -227,7 +227,7 @@ async def preflight(link, clock):
     if (state.phase != IDLE or active_preset != 255 or state.flags & IDLE_BUSY_FLAGS or audio_flags & AUDIO_BUSY_FLAGS
             or mood.mode != 0 or state.mood != mood.emotion):
         raise EmotionLinkCheckError("请让设备处于待机，并结束录音、捏握、提醒或投喂后重试")
-    if state.halo != UNTINTED_HALO or state.rgb != ungripped_rgb(mood.rgb):
+    if state.halo != UNTINTED_HALO or state.rgb != light_rgb(mood):
         raise EmotionLinkCheckError("设备灯光仍在变化，请松手并等到情绪色稳定后重试")
     return emotion_control, observation, target_mood(mood, state)
 
@@ -258,7 +258,7 @@ async def change_emotion(link, control, target, run, clock, sleep):
         if state.flags & SQUEEZE_FLAG:
             raise EmotionLinkCheckError("验收期间检测到捏握。请松开设备后重试")
         if (mood == target and state.mood == target.emotion and state.halo == UNTINTED_HALO
-                and state.rgb == ungripped_rgb(target.rgb)):
+                and state.rgb == light_rgb(target)):
             elapsed = clock() - started
             if not is_default_continuous(await link.preset()):
                 raise EmotionLinkCheckError("更改情绪后，设备节拍已改变")
@@ -344,7 +344,7 @@ async def verify_emotion_link(client, service, *, reconnect, report, clock=monot
                     raise EmotionLinkCheckError("重连后未观察到同一引导的新呼吸序号和 32 位口数")
                 if await resumed.mood() != target or state.mood != target.emotion:
                     raise EmotionLinkCheckError("重连后设备未保留验收时的情绪及目标颜色")
-                if state.flags & SQUEEZE_FLAG or state.halo != UNTINTED_HALO or state.rgb != ungripped_rgb(target.rgb):
+                if state.flags & SQUEEZE_FLAG or state.halo != UNTINTED_HALO or state.rgb != light_rgb(target):
                     raise EmotionLinkCheckError("重连后 0010 未回传验收时的灯光颜色。请松开设备后重试")
                 report(f"情绪断线验收通过。断开 {offline:.2f} 秒，呼吸序号 {before_observation.sequence} → "
                        f"{observation.sequence}，本轮口数 {before.count} → {state.count}。"

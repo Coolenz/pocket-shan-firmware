@@ -17,6 +17,7 @@ STEM = "a0f11ea0-4c10-47b9-93b3-5f44ad01"
 CALM = (2, 300, 250, (169, 203, 176))
 HAPPY = (1, 700, 600, (232, 160, 176))
 ANXIOUS = (0, -600, 700, (90, 123, 166))
+LED_RGB = {0: (40, 125, 255), 1: (255, 105, 166), 2: (66, 216, 121)}
 START = b"\x01\x02"
 STOP = b"\x01\x03"
 
@@ -44,7 +45,7 @@ class Board:
         self.started_at = None
         self.stop_at = None
         self.mood = mood
-        self.runtime_rgb = mood[-1]
+        self.runtime_rgb = LED_RGB[mood[0]]
         self.fade_ends_at = None
         self.boot = b"sameboot"
         self.text_delay_ms = text_delay_ms
@@ -81,18 +82,18 @@ class Board:
             return 1, 0, 2000 - elapsed, 20
         count, position = divmod(elapsed - 2000, 12_000)
         if position < 4000:
-            return 2, count, 4000 - position, 20 + (80 * position) // 4000
+            return 2, count, 4000 - position, 100 * position // 4000
         if position < 6000:
             return 3, count, 6000 - position, 100
-        return 4, count, 12_000 - position, 20 + (80 * (12_000 - position)) // 6000
+        return 4, count, 12_000 - position, 100 * (12_000 - position) // 6000
 
     def read(self, characteristic):
         phase, count, remaining, brightness = self.phase()
         emotion, valence, arousal, target = self.mood
         if characteristic == STATE:
-            rgb = target if self.fade_ends_at is not None and self.now_ms >= self.fade_ends_at else self.runtime_rgb
-            runtime = tuple((channel * 75 + 255 * 25) // 100 for channel in rgb)
-            return struct.pack("<BBBI7BhhH", 1, phase, emotion, count, 90, brightness, 30, *runtime, 0x40,
+            settled = self.fade_ends_at is not None and self.now_ms >= self.fade_ends_at
+            rgb = LED_RGB[emotion] if settled else self.runtime_rgb
+            return struct.pack("<BBBI7BhhH", 1, phase, emotion, count, 90, brightness, 30, *rgb, 0x40,
                                -32768, -32768, remaining)
         if characteristic == GUIDE:
             return bytes((1, 0x87, 0 if phase else 255))
@@ -196,7 +197,7 @@ class EmotionLinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(board.disconnect_at - first_write, 1.749)
                 reads_before_unplug = [(char, data) for event, link, char, data, at in board.events
                                        if event == "read" and link == "initial" and first_write <= at <= board.disconnect_at]
-                expected_runtime = bytes((channel * 75 + 255 * 25) // 100 for channel in selected[-1])
+                expected_runtime = bytes(LED_RGB[selected[0]])
                 expected_target = b"\x01" + sync_frame(selected)[2:]
                 self.assertTrue(any(char == STATE and data[1] in (2, 3, 4) and data[2] == selected[0]
                                     and data[10:13] == expected_runtime for char, data in reads_before_unplug))

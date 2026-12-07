@@ -19,6 +19,14 @@ static bool defer_startup;
 static ble_advertising_start_fn *pending_startup;
 static const struct ble_gatt_chr_def *canteen_write;
 static uint32_t binary_session, canteen_session;
+static const uint8_t factory_mac[] = {0x02, 0x23, 0x45, 0x67, 0x89, 0xab};
+
+esp_err_t esp_efuse_mac_get_default(uint8_t *mac)
+{
+    assert(on_host);
+    memcpy(mac, factory_mac, sizeof(factory_mac));
+    return ESP_OK;
+}
 
 int xQueueOverwrite(QueueHandle_t queue, const void *entry)
 {
@@ -382,6 +390,17 @@ static void check_history_transfer_sessions(void)
     disconnect(7);
 }
 
+static void check_usb_identity(void)
+{
+    const struct ble_gatt_chr_def *identity = &services[0].characteristics[21];
+    assert(BLE_UUID128(identity->uuid)->value[0] == 0x16);
+    assert(identity->flags == BLE_GATT_CHR_F_READ);
+    struct os_mbuf value = {0};
+    struct ble_gatt_access_ctxt read = { .op = BLE_GATT_ACCESS_OP_READ_CHR, .om = &value };
+    assert(identity->access_cb(7, 0, &read, identity->arg) == 0);
+    assert(value.size == sizeof(factory_mac) && memcmp(value.bytes, factory_mac, sizeof(factory_mac)) == 0);
+}
+
 static void subscribe(uint16_t connection, bool notify)
 {
     struct ble_gap_event event = { .type = BLE_GAP_EVENT_SUBSCRIBE,
@@ -436,6 +455,7 @@ int main(void)
     check_control_sessions();
     check_audio_status_characteristics();
     check_history_transfer_sessions();
+    check_usb_identity();
     connect(7);
     subscribe(7, true);
     assert(request(7, 1, 1, 1, 11) == 0);

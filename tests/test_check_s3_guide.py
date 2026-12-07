@@ -13,7 +13,7 @@ PATTERNS = (
 )
 
 
-def packet(phase=0, count=0, remaining=0, flags=0, brightness=20):
+def packet(phase=0, count=0, remaining=0, flags=0, brightness=0):
     return bytes((1, phase, 0, count, 0, brightness, 0, 0, 0, 0, flags, 0, 0, 0, 0)) + remaining.to_bytes(2, "little")
 
 
@@ -64,32 +64,35 @@ class FakeClient:
             return bytes((1, self.mask & ~guide.GUIDE_FINITE_ACTIVE, 255))
         return bytes((1, self.mask, self.active))
 
-    def emit(self, at, phase, count, remaining=0, motor=False, brightness=20):
+    def emit(self, at, phase, count, remaining=0, motor=False, brightness=0):
         self.clock = at
         self.state = packet(phase, count, remaining, int(motor), brightness)
         self.notifier(2, self.state)
 
     def pulse_phase(self, at, phase, count, duration, pulses):
         duration_ms = duration * 1000
+        calibration_level = self.state[5]
 
         def sample(elapsed, motor=False, received_ms=None):
             remaining_ms = max(0, duration_ms - elapsed)
             if self.fault == "constant_dark":
                 brightness = 0
             elif phase == 2:
-                brightness = 20 + 80 * elapsed // duration_ms
+                brightness = 100 * elapsed // duration_ms
             elif phase == 3:
                 brightness = 99 if self.fault == "dim_hold" else 100
             elif phase == 4:
-                brightness = 100 if self.fault == "fixed_exhale" else 20 + 80 * remaining_ms // duration_ms
-            elif phase == 6:
-                brightness = 40 if self.fault == "bright_rest" else 20
+                brightness = 100 if self.fault == "fixed_exhale" else 100 * remaining_ms // duration_ms
+            elif phase in (guide.REST, guide.COMPLETE):
+                brightness = 40 if self.fault == "bright_rest" else 0
             elif phase == 1 and self.fault == "calibration_drift" and elapsed:
                 brightness = 21
             elif phase == 1 and self.fault == "changing_feed_light":
                 brightness = 17
-            elif phase == 0 and self.fault == "wrong_idle_after_stop":
-                brightness = 0
+            elif phase == guide.CALIBRATE:
+                brightness = calibration_level
+            elif phase == guide.IDLE:
+                brightness = 20 if self.fault == "wrong_idle_after_stop" else 0
             else:
                 brightness = 20
             received_ms = elapsed if received_ms is None else received_ms
@@ -180,9 +183,9 @@ class FakeClient:
         if finite:
             self.finish_at = at
             if self.fault == "finite_short_complete":
-                self.emit(at, guide.COMPLETE, self.cycles, 3000, preset != 2)
-                self.emit(at + 0.10, guide.COMPLETE, self.cycles, 2900)
-                self.emit(at + 1.40, guide.COMPLETE, self.cycles, 1600)
+                self.emit(at, guide.COMPLETE, self.cycles, 3000, preset != 2, brightness=0)
+                self.emit(at + 0.10, guide.COMPLETE, self.cycles, 2900, brightness=0)
+                self.emit(at + 1.40, guide.COMPLETE, self.cycles, 1600, brightness=0)
                 self.emit(at + 1.95, guide.IDLE, self.cycles)
             else:
                 pulses = int(preset != 2)
@@ -247,7 +250,7 @@ class NoseGuideClient(FakeClient):
             self.presses += 2 if self.fault == "double_stop" else 1
             self.nose_notifier(4, self.nose_diagnostics())
         self.active = 255
-        delay = {"late_stop": 1.3, "stop_uncertain": 0.95}.get(self.fault, 0.35)
+        delay = {"early_stop": 0.95, "late_stop": 2.7, "stop_uncertain": 2.45}.get(self.fault, 1.95)
         count = self.state[3]
         self.pulse_phase(self.clock + delay, guide.IDLE, count, 0, 2)
 
@@ -281,8 +284,9 @@ class NoseGuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.presses, 1)
 
     async def test_rejects_unproven_or_incorrect_physical_acceptance_with_no_control_write(self):
-        cases = (("unrelated_start", "恰好一次 GPIO1"), ("legacy_ends", "阶段顺序异常"),
-                 ("unrelated_stop", "第二次 GPIO1 鼻键按压超时"), ("late_stop", "1 秒内"),
+        cases = (("unrelated_start", "恰好一次 GPIO2"), ("legacy_ends", "阶段顺序异常"),
+                 ("unrelated_stop", "第二次 GPIO2 鼻键按压超时"), ("early_stop", "过早回到待机"),
+                 ("late_stop", "回到待机过晚"),
                  ("stop_uncertain", "时间分辨率不足"),
                  ("double_stop", "应只按一次鼻键"), ("mock", "使用模拟外设"), ("unready", "鼻键诊断"))
         for fault, message in cases:

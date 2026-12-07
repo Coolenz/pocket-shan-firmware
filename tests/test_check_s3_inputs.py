@@ -93,7 +93,7 @@ class FakeLink:
                                                    samples=20, nonzero=START_NONZERO, presses=0, edges=0))
             self.emit(inputs.BREATH, breath(2, int(self.fault != 'invalid_breath'), 1,
                                            peak=55 if self.fault == 'pressure' else inputs.PRESSURE_UNAVAILABLE))
-        elif message.startswith('再按一次鼻键'):
+        elif message.startswith('长按鼻键 2 秒'):
             idle = self.idle_levels ^ inputs.NOSE_RAW if self.fault == 'unstable_idle' else self.idle_levels
             nonzero = START_NONZERO if self.fault == 'silent_mic' else 0x55
             self.emit(inputs.HARDWARE, hardware(inputs.READY_INPUTS | idle, samples=0x80,
@@ -130,7 +130,7 @@ class HoldLink(FakeLink):
             self.sample(2, active=True)
             self.emit(inputs.BREATH, breath(4, int(self.fault != "not_rearmed"), 3))
             self.sample(3)
-        elif message.startswith("再按一次鼻键"):
+        elif message.startswith("长按鼻键 2 秒"):
             self.reports.append(message)
             self.sample(3, presses=1)
             self.emit(inputs.STATE, state(count=4))
@@ -153,8 +153,8 @@ class InputCheckTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.stopped, [inputs.BREATH, inputs.HARDWARE, inputs.STATE])
 
     async def test_reports_raw_idle_levels_only_when_start_and_end_match(self):
-        for levels, expected in ((inputs.AIRFLOW_RAW, 'GPIO1=0，GPIO42=1'),
-                                 (inputs.NOSE_RAW, 'GPIO1=1，GPIO42=0')):
+        for levels, expected in ((inputs.AIRFLOW_RAW, 'GPIO2=0，GPIO42=1'),
+                                 (inputs.NOSE_RAW, 'GPIO2=1，GPIO42=0')):
             with self.subTest(levels=levels):
                 client = FakeLink(idle_levels=levels)
                 await self.verify(client)

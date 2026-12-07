@@ -36,6 +36,7 @@ static format_case_t format_case;
 static unsigned mount_calls, format_calls, flash_reads;
 static TaskFunction_t pending_task;
 static unsigned capture_frames, frames_before_stop, timeout_frame, encoder_fail_frame;
+static TickType_t capture_ticks;
 static size_t remaining_capture_samples;
 static bool capture_open, fail_muxer_close;
 static esp_err_t capture_begin_error, capture_end_error;
@@ -270,11 +271,18 @@ esp_err_t bsp_mic_record_begin(size_t count)
     return ESP_OK;
 }
 
+TickType_t xTaskGetTickCount(void) { return capture_ticks; }
+
 size_t bsp_mic_record_read(uint8_t *pcm, size_t capacity, uint32_t timeout_ms)
 {
     assert(capture_open && capacity == FRAME_SAMPLES && timeout_ms == 1000);
     const audio_store_status_t status = audio_store_status();
     assert(status.recording && status.capturing == (capture_frames != 0));
+    assert(status.capture_level == (capture_frames ? 32716 : 0));
+    if (capture_frames == 1) {
+        capture_ticks += pdMS_TO_TICKS(120);
+        assert(audio_store_status().capturing && audio_store_status().capture_level == 0);
+    }
     assert(remaining_capture_samples >= capacity);
     if (capture_frames + 1 == timeout_frame) {
         return 0;
@@ -285,6 +293,7 @@ size_t bsp_mic_record_read(uint8_t *pcm, size_t capacity, uint32_t timeout_ms)
         memcpy(pcm + i * sizeof(sample), sample, sizeof(sample));
     }
     remaining_capture_samples -= capacity;
+    capture_ticks += pdMS_TO_TICKS(FRAME_MS);
     if (++capture_frames == frames_before_stop) {
         assert(audio_store_stop() == ESP_OK);
         assert(audio_store_status().stopping);
@@ -295,7 +304,7 @@ size_t bsp_mic_record_read(uint8_t *pcm, size_t capacity, uint32_t timeout_ms)
 esp_err_t bsp_mic_record_end(void)
 {
     const audio_store_status_t status = audio_store_status();
-    assert(capture_open && status.recording && !status.capturing && status.stopping);
+    assert(capture_open && status.recording && !status.capturing && status.stopping && status.capture_level == 0);
     assert(!audio_store_reserve_update());
     capture_open = false;
     if (capture_end_error != ESP_OK) {

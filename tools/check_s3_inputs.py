@@ -138,7 +138,7 @@ class InputObserver:
         if self.state.flags & BUSY_FLAGS:
             raise InputCheckError("设备正在录音、提醒或等待投喂")
         if self.hardware.flags & READY_INPUTS != READY_INPUTS:
-            raise InputCheckError("GPIO1 鼻键、GPIO42 气流和麦克风必须均已初始化")
+            raise InputCheckError("GPIO2 鼻键、GPIO42 气流和麦克风必须均已初始化")
 
     def observe(self, channel, data):
         if channel == STATE:
@@ -237,7 +237,7 @@ async def verify_inputs(client, service, uuid_stem, *, report, hold_test=False):
         observer.before_actions = monotonic()
         report("按一下鼻键并松开，保持气流传感器静止。请在 20 秒内操作。")
         await observer.until(lambda: observer.calibration_seen and change(observer.hardware.presses, baseline.presses, 16),
-                             HUMAN_TIMEOUT, "GPIO1 按下计数增加并进入校准")
+                             HUMAN_TIMEOUT, "GPIO2 按下计数增加并进入校准")
         if change(observer.hardware.presses, baseline.presses, 16) != 1:
             raise InputCheckError("第一次操作应只按一次鼻键")
 
@@ -267,7 +267,7 @@ async def verify_inputs(client, service, uuid_stem, *, report, hold_test=False):
         if hold_test:
             await verify_airflow_hold(observer, blown, report)
 
-        report("再按一次鼻键并松开，结束引导。")
+        report("长按鼻键 2 秒并松开，结束引导。")
         await observer.until(lambda: observer.state.phase == IDLE and not observer.hardware.flags & (NOSE_DOWN | AIRFLOW_ACTIVE)
                              and change(observer.hardware.presses, baseline.presses, 16) >= 2
                              and change(observer.hardware.airflow_edges, observer.blow_edges, 16) >= 2,
@@ -284,17 +284,17 @@ async def verify_inputs(client, service, uuid_stem, *, report, hold_test=False):
         if idle_levels == (observer.hardware.flags & RAW_INPUT_LEVELS):
             nose = int(bool(idle_levels & NOSE_RAW))
             airflow = int(bool(idle_levels & AIRFLOW_RAW))
-            report(f"起止静止电平一致。GPIO1={nose}，GPIO42={airflow}。")
+            report(f"起止静止电平一致。GPIO2={nose}，GPIO42={airflow}。")
         else:
             report("起止静止电平不一致，请保持鼻键松开和气流静止后重测极性。")
         gpio_result = "持续气流跨两口仅一次有效，释放后再次触发有效" if hold_test else "静止无效且吹气有效"
-        report(f"接线验收通过。GPIO1 启停 2 次，GPIO42 {gpio_result}，"
+        report(f"接线验收通过。GPIO2 启停 2 次，GPIO42 {gpio_result}，"
                f"INMP441 新增 {samples:,} 个样本，其中 {nonzero:,} 个非零，区间峰值 {observer.peak}。")
     except (InputCheckError, asyncio.CancelledError):
         if hold_test and observer.blow_edges is not None:
             report("如外部气流源仍在运行，请关闭后再重测。")
         if observer.state is not None and observer.state.phase != IDLE and observer.calibration_seen:
-            report("如设备仍在引导，请在设备上单击鼻键结束。")
+            report("如设备仍在引导，请长按鼻键 2 秒结束。")
         raise
     finally:
         await observer.close()

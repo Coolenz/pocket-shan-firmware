@@ -3,9 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>手持刘看山 · BLE 联调</title>
+  <title>口袋山 · BLE 联调</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="led-settings.css">
   <script src="history.js" defer></script>
+  <script src="led-settings.js" defer></script>
   <script src="app.js" defer></script>
   <script src="memo.js" defer></script>
   <script src="audio_archive.js" defer></script>
@@ -16,7 +18,7 @@
   <main>
     <header class="top">
       <div>
-        <h1>手持刘看山</h1>
+        <h1>口袋山</h1>
         <p>BLE 联调台</p>
       </div>
       <div class="connection">
@@ -53,6 +55,7 @@
           <div><dt>亮度 / 光晕预览</dt><dd id="light">—</dd></div>
           <div><dt>马达</dt><dd id="motor">—</dd></div>
         </dl>
+        <div id="led-settings" hidden></div>
       </section>
 
       <div class="controls">
@@ -90,7 +93,7 @@
             <div><dt>麦克风峰值</dt><dd id="mic-peak">—</dd></div>
             <div id="hardware-mic-fault-counts" hidden><dt>DMA 丢块 / 缓冲溢出 / I²S 错误</dt><dd id="mic-fault-counts">—</dd></div>
             <div id="hardware-mic-last-fault" hidden><dt>最近采集故障</dt><dd id="mic-last-fault">—</dd></div>
-            <div><dt>鼻键 OUT GPIO1 / VCC GPIO2</dt><dd id="button-input">—</dd></div>
+            <div><dt>鼻键 OUT GPIO2 / VCC GPIO1</dt><dd id="button-input">—</dd></div>
             <div><dt>按键次数</dt><dd id="button-count">—</dd></div>
             <div><dt>气流 DO GPIO42 / 跳变</dt><dd id="airflow-input">—</dd></div>
             <div id="hardware-mic-airflow" hidden><dt>当前气流来源 / 麦克风备用</dt><dd id="mic-airflow-status">—</dd></div>

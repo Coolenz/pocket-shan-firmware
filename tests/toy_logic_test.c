@@ -5,106 +5,56 @@
 #include "nose.h"
 #include "toy.h"
 
-static void test_nose(void)
+static void test_nose_gestures(void)
 {
     nose_t nose = {0};
-    assert(nose_click(&nose, true, 0) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 380) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 400) == NOSE_SINGLE_CLICK);
+    assert(nose_gesture(&nose, true, true, 0) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 999) == NOSE_SHORT_PRESS);
+    assert(nose_gesture(&nose, false, false, 1000) == NOSE_NO_GESTURE);
 
-    assert(nose_click(&nose, true, 1000) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 1260) == NOSE_DOUBLE_CLICK);
-    assert(nose_click(&nose, false, 1660) == NOSE_NO_CLICK);
-
-    nose_set_mode(&nose, NOSE_RECORDING);
-    assert(nose_click(&nose, true, 2000) == NOSE_SINGLE_CLICK);
-    assert(nose_click(&nose, true, 2100) == NOSE_NO_CLICK);
-    nose_set_mode(&nose, NOSE_IDLE);
-    nose_consume_press(&nose, 2200);  // A simultaneous terminal press must preserve the original window.
-    assert(nose_click(&nose, true, 2220) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 2400) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 2401) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 2801) == NOSE_SINGLE_CLICK);
-
-    assert(nose_click(&nose, true, UINT32_MAX - 200) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 59) == NOSE_DOUBLE_CLICK);
+    assert(nose_gesture(&nose, true, true, 1020) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 2019) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 2020) == NOSE_LONG_PRESS);
+    assert(nose_gesture(&nose, false, true, 3020) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 3040) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, true, false, 3060) == NOSE_SHORT_PRESS); // Simulated tap.
 }
 
-static void test_nose_click_deadline(void)
+static void test_nose_hold_deadline(void)
 {
     const uint32_t first = UINT32_MAX - 200;
-    for (uint32_t gap = 399; gap <= 401; ++gap) {
-        nose_t nose = {0};
-        assert(nose_click(&nose, true, first) == NOSE_NO_CLICK);
-        assert(nose_click(&nose, false, first + 380) == NOSE_NO_CLICK);
-        assert(nose_click(&nose, true, first + gap) == (gap <= 400 ? NOSE_DOUBLE_CLICK : NOSE_SINGLE_CLICK));
-        assert(nose_click(&nose, false, first + gap + 400) == (gap <= 400 ? NOSE_NO_CLICK : NOSE_SINGLE_CLICK));
+    const nose_mode_t modes[] = {NOSE_IDLE, NOSE_GUIDING, NOSE_RECORDING};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        const uint32_t deadline = modes[i] == NOSE_IDLE ? 1000 : 2000;
+        for (uint32_t duration = deadline - 1; duration <= deadline + 1; ++duration) {
+            nose_t nose = {.mode = modes[i]};
+            assert(nose_gesture(&nose, true, true, first) == NOSE_NO_GESTURE);
+            assert(nose_gesture(&nose, false, true, first + deadline - 20) == NOSE_NO_GESTURE);
+            assert(nose_gesture(&nose, false, false, first + duration) ==
+                   (duration < deadline ? NOSE_SHORT_PRESS : NOSE_LONG_PRESS));
+        }
     }
-}
-
-static void test_nose_guide_gestures(void)
-{
-    nose_t nose = {0};
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, true, 1000) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 1399) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 1800) == NOSE_NO_CLICK);
-
-    assert(nose_click(&nose, true, 2000) == NOSE_NO_CLICK);
-    nose_set_mode(&nose, NOSE_GUIDING); // The breath phase can advance while the gesture is pending.
-    assert(nose_click(&nose, false, 2399) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 2400) == NOSE_SINGLE_CLICK);
-
-    assert(nose_click(&nose, true, 3000) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 3400) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 3500) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 3901) == NOSE_SINGLE_CLICK);
-    nose_set_mode(&nose, NOSE_IDLE);
-    assert(nose_click(&nose, true, 4000) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 4220) == NOSE_DOUBLE_CLICK);
-
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, true, UINT32_MAX - 200) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 198) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 199) == NOSE_SINGLE_CLICK);
 }
 
 static void test_nose_mode_changes(void)
 {
     nose_t nose = {0};
-    assert(nose_click(&nose, true, 1000) == NOSE_NO_CLICK);
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, false, 1400) == NOSE_NO_CLICK);
+    assert(nose_set_mode(&nose, NOSE_GUIDING));
+    assert(nose_gesture(&nose, true, true, 20) == NOSE_NO_GESTURE);
+    assert(!nose_set_mode(&nose, NOSE_GUIDING));
+    assert(nose_gesture(&nose, false, true, 1020) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 2020) == NOSE_LONG_PRESS);
+    assert(nose_set_mode(&nose, NOSE_IDLE));
+    assert(nose_gesture(&nose, false, true, 3020) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 3040) == NOSE_NO_GESTURE);
 
-    assert(nose_click(&nose, true, 2000) == NOSE_NO_CLICK);
-    nose_set_mode(&nose, NOSE_IDLE);
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, false, 2400) == NOSE_NO_CLICK);
-}
-
-static void test_nose_external_guide_stop(void)
-{
-    const uint32_t first = UINT32_MAX - 200;
-    for (uint32_t gap = 399; gap <= 401; ++gap) {
-        nose_t nose = {0};
-        nose_set_mode(&nose, NOSE_GUIDING);
-        assert(nose_click(&nose, true, first) == NOSE_NO_CLICK);
-        nose_cancel_guide_click(&nose);
-        nose_set_mode(&nose, NOSE_IDLE);
-        assert(nose_click(&nose, true, first + gap) == NOSE_NO_CLICK);
-        assert(nose_click(&nose, false, first + gap + 400) == (gap <= 400 ? NOSE_NO_CLICK : NOSE_SINGLE_CLICK));
-    }
-
-    nose_t nose = {0};
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, true, 0) == NOSE_NO_CLICK);
-    nose_cancel_guide_click(&nose);
-    nose_set_mode(&nose, NOSE_IDLE);
-    nose_set_mode(&nose, NOSE_GUIDING);
-    assert(nose_click(&nose, true, 390) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 400) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, true, 401) == NOSE_NO_CLICK);
-    assert(nose_click(&nose, false, 801) == NOSE_SINGLE_CLICK);
+    assert(nose_set_mode(&nose, NOSE_RECORDING));
+    assert(nose_gesture(&nose, true, true, 3060) == NOSE_NO_GESTURE);
+    assert(nose_set_mode(&nose, NOSE_IDLE)); // Recording ended on its own.
+    assert(nose_gesture(&nose, false, true, 4060) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 4080) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, true, true, 4100) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 4120) == NOSE_SHORT_PRESS);
 }
 
 static void test_breathing(void)
@@ -144,7 +94,7 @@ static void test_breathing(void)
     const bsp_inputs_t quiet = {0};
     assert(!toy_step(&toy, &quiet, 122100, &report));
     assert(!toy.reminder && toy.remind_pending && toy_outputs(&toy, 122100).motor);
-    assert(toy_outputs(&toy, 122100).brightness == 20);
+    assert(toy_outputs(&toy, 122100).brightness == 0);
     assert(!toy_step(&toy, &quiet, 122200, &report));
     assert(!toy_outputs(&toy, 122200).motor);
     assert(!toy_step(&toy, &quiet, 122280, &report) && toy_outputs(&toy, 122280).motor);
@@ -284,7 +234,7 @@ static void test_long_exhale_guide(void)
             toy_start(&toy, now);
             assert(toy.guide_preset == TOY_GUIDE_46 && toy.phase_at == 6000);
         } else if (now == 9000) {
-            assert(toy_outputs(&toy, now).brightness == 60);
+            assert(toy_outputs(&toy, now).brightness == 50);
         }
         if (now == 12000 || now == 22000) {
             assert(report.count == (now == 12000 ? 1 : 2));
@@ -320,16 +270,16 @@ static void test_box_guide(void)
             assert(toy.phase == TOY_EXHALE && toy_remaining(&toy, now) == 4000);
             assert(toy_outputs(&toy, now).motor);
         } else if (now == 12000) {
-            assert(toy_outputs(&toy, now).brightness == 60);
+            assert(toy_outputs(&toy, now).brightness == 50);
         } else if (now == 14000 || now == 30000) {
             assert(toy.phase == TOY_REST && toy_remaining(&toy, now) == 4000);
-            assert(toy_outputs(&toy, now).brightness == 20 && toy_outputs(&toy, now).motor);
+            assert(toy_outputs(&toy, now).brightness == 0 && toy_outputs(&toy, now).motor);
             assert(report.count == (now == 14000 ? 1 : 2));
             assert(report.valid == (now == 14000) && report.peak_valid && report.peak == (now == 14000 ? 30 : 0));
             assert(report.preset == TOY_GUIDE_BOX);
         } else if (now == 14180 || now == 17980) {
             assert(toy.phase == TOY_REST && toy.flow_source == TOY_FLOW_NONE && toy.peak == 30);
-            assert(toy_outputs(&toy, now).brightness == 20 && !toy_outputs(&toy, now).motor);
+            assert(toy_outputs(&toy, now).brightness == 0 && !toy_outputs(&toy, now).motor);
             assert(!toy_update_standby(&toy, now, false));
         }
     }
@@ -351,14 +301,14 @@ static void test_belly_light_follows_offline_guide(void)
         toy_phase_t phase;
         toy_ws2812_pixel_t center;
     } frames[] = {
-        {    0, TOY_CALIBRATE, { 38,  43,  39}},
-        { 2000, TOY_INHALE,    { 38,  43,  39}},
-        { 4000, TOY_INHALE,    {114, 130, 117}},
-        { 6000, TOY_HOLD,      {190, 216, 195}},
-        { 7000, TOY_HOLD,      {190, 216, 195}},
-        { 8000, TOY_EXHALE,    {190, 216, 195}},
-        {11000, TOY_EXHALE,    {114, 130, 117}},
-        {14000, TOY_INHALE,    { 38,  43,  39}},
+        {    0, TOY_CALIBRATE, {  0,   0,   0}},
+        { 2000, TOY_INHALE,    {  0,   0,   0}},
+        { 4000, TOY_INHALE,    { 33, 108,  61}},
+        { 6000, TOY_HOLD,      { 66, 216, 121}},
+        { 7000, TOY_HOLD,      {255, 105, 166}},
+        { 8000, TOY_EXHALE,    {255, 105, 166}},
+        {11000, TOY_EXHALE,    {128,  53,  83}},
+        {14000, TOY_INHALE,    {  0,   0,   0}},
     };
 
     toy_t toy;
@@ -381,8 +331,24 @@ static void test_belly_light_follows_offline_guide(void)
             assert(pixels[pixel].blue == center.blue);
         }
         assert(pixels[3].red == 0 && pixels[3].green == 0 && pixels[3].blue == 0);
+        if (now == 6000) {
+            toy_emotion(&toy, TOY_HAPPY, now);
+        }
     }
     assert(breath.count == 1 && !breath.valid);
+
+    nose_t nose = {0};
+    nose_set_mode(&nose, NOSE_GUIDING);
+    assert(nose_gesture(&nose, true, true, 14100) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 16100) == NOSE_LONG_PRESS);
+    assert(!toy_stop(&toy, &quiet, 16100, NULL));
+    const bsp_outputs_t stopped = toy_outputs(&toy, 16100);
+    assert(toy.phase == TOY_IDLE && stopped.brightness == 0);
+    bsp_light_render(&stopped, BSP_LIGHT_RING, 0, PIXELS, pixels);
+    for (unsigned pixel = 0; pixel < PIXELS; ++pixel) {
+        assert(pixels[pixel].red == 0 && pixels[pixel].green == 0 && pixels[pixel].blue == 0);
+    }
+    assert(toy_outputs(&toy, 17100).brightness == 0);
 }
 
 static void test_calibrated_pressure(void)
@@ -904,9 +870,8 @@ static void test_recording_feedback(void)
     toy_start(&toy, 40);
     assert(toy.phase == TOY_IDLE);
     bsp_outputs_t output = toy_outputs(&toy, 20);
-    assert(output.red == 169 && output.green == 203 && output.blue == 176 && output.motor);
-    assert(output.halo == 100 && output.brightness == 20);
-    assert(toy_outputs(&toy, 1020).brightness == 100 && toy_outputs(&toy, 1520).brightness == 60);
+    assert(output.red == 66 && output.green == 216 && output.blue == 121 && output.motor);
+    assert(output.halo == 100 && output.brightness == 0);
     toy_remind(&toy);
     assert(!toy_step(&toy, &quiet, 1040, &report) && !toy.reminder);
     toy_set_recording(&toy, true, false, 1060);
@@ -961,14 +926,16 @@ static void test_reminder_after_queued_haptics(void)
         assert(!toy_step(&toy, &quiet, now, NULL));
         assert(!toy.reminder && toy.remind_pending);
         const bsp_outputs_t output = toy_outputs(&toy, now);
-        assert(output.brightness == 20 && output.motor == (elapsed % 280 < 200));
+        assert(output.motor == (elapsed % 280 < 200));
     }
 
     assert(!toy_step(&toy, &quiet, first_reminder - 1, NULL) && !toy.reminder);
     const bsp_outputs_t idle = toy_outputs(&toy, first_reminder - 1);
     const struct { uint32_t elapsed; uint8_t brightness; bool motor; } frames[] = {
-        {0, 100, true}, {199, 100, true}, {200, 100, false}, {1999, 100, false},
-        {2000, 0, false}, {3999, 0, false}, {4000, 20, false}, {4280, 20, false},
+        {0, 100, true}, {199, 100, true}, {200, 100, false}, {499, 100, false},
+        {500, 0, false}, {999, 0, false}, {1000, 100, false}, {1500, 0, false},
+        {2000, 100, false}, {2500, 0, false}, {3000, 100, false}, {3500, 0, false},
+        {3999, 0, false}, {4000, 0, false}, {4280, 0, false},
     };
     for (unsigned i = 0; i < sizeof(frames) / sizeof(frames[0]); ++i) {
         const uint32_t now = first_reminder + frames[i].elapsed;
@@ -1013,6 +980,51 @@ static void assert_emotion_color(const toy_t *toy, uint32_t now, uint8_t red, ui
     assert(output.red == red && output.green == green && output.blue == blue);
 }
 
+static void test_idle_emotion_breath_light(void)
+{
+    const uint32_t started = UINT32_MAX - 500;
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    toy_init(&toy, started);
+    assert(toy_outputs(&toy, started).brightness == 0);
+    toy_emotion(&toy, TOY_HAPPY, started);
+    assert(toy_outputs(&toy, started).brightness == 0);
+    assert(toy_outputs(&toy, started + 500).brightness == 50);
+    toy_emotion(&toy, TOY_HAPPY, started + 500);
+    assert(toy_outputs(&toy, started + 1000).brightness == 100);
+    assert_emotion_color(&toy, started + 1000, 255, 105, 166);
+    assert(toy_outputs(&toy, started + 1500).brightness == 50);
+    assert(!toy_step(&toy, &quiet, started + 2000, NULL));
+    assert(toy_outputs(&toy, started + 2000).brightness == 0);
+}
+
+static void test_idle_squeeze_light(void)
+{
+    const bsp_inputs_t pressed = {.squeeze = 100};
+    const bsp_inputs_t released = {0};
+    const uint32_t release_at = UINT32_MAX - 500;
+    toy_t toy;
+    toy_init(&toy, release_at - 200);
+    assert(!toy_step(&toy, &pressed, release_at - 20, NULL));
+    assert(toy_outputs(&toy, release_at - 20).brightness == 20);
+    assert_emotion_color(&toy, release_at - 20, 66, 216, 121);
+    assert(!toy_step(&toy, &released, release_at, NULL));
+    assert(toy_outputs(&toy, release_at + 1000).brightness == 10);
+    assert_emotion_color(&toy, release_at + 1000, 66, 216, 121);
+    assert(!toy_step(&toy, &released, release_at + 2000, NULL));
+    assert(toy_outputs(&toy, release_at + 2000).brightness == 0);
+    assert_emotion_color(&toy, release_at + 2000, 66, 216, 121);
+
+    assert(!toy_step(&toy, &pressed, release_at + 2100, NULL));
+    toy_start(&toy, release_at + 2120);
+    assert(toy.phase == TOY_CALIBRATE && toy_outputs(&toy, release_at + 2120).brightness == 20);
+    assert(!toy_stop(&toy, &pressed, release_at + 2140, NULL));
+    assert(toy.phase == TOY_IDLE && toy_outputs(&toy, release_at + 2140).brightness == 0);
+    assert(!toy_step(&toy, &released, release_at + 2160, NULL));
+    assert(!toy_step(&toy, &pressed, release_at + 2180, NULL));
+    assert(toy_outputs(&toy, release_at + 2180).brightness == 20);
+}
+
 static void test_emotion_profile(void)
 {
     toy_t toy;
@@ -1023,19 +1035,18 @@ static void test_emotion_profile(void)
     toy_init(&toy, 100);
     toy_step(&toy, &grip, 100, &breath);
     assert(toy.emotion == TOY_CALM && toy.valence == 300 && toy.arousal == 250);
-    assert_emotion_color(&toy, 100, 169, 203, 176);
+    assert_emotion_color(&toy, 100, 66, 216, 121);
 
     assert(toy_set_emotion_profile(&toy, TOY_CALM, 300, 250, first, 200));
-    assert_emotion_color(&toy, 200, 169, 203, 176);
+    assert_emotion_color(&toy, 200, 66, 216, 121);
     assert(toy_set_emotion_profile(&toy, TOY_CALM, 450, 550, first, 500));
     assert(!toy_set_emotion_profile(&toy, TOY_CALM, 450, 550, first, 600));
-    toy_emotion(&toy, TOY_CALM, 650);
     assert(toy.valence == 450 && toy.arousal == 550 && toy.color_at == 200);
     assert(toy.haptic_count == 0 && toy.phase == TOY_IDLE && !toy.recording);
-    assert_emotion_color(&toy, 700, 100, 158, 200);
+    assert_emotion_color(&toy, 700, 48, 164, 172);
 
     assert(toy_set_emotion_profile(&toy, TOY_CALM, 450, 550, second, 700));
-    assert_emotion_color(&toy, 700, 100, 158, 200);
+    assert_emotion_color(&toy, 700, 48, 164, 172);
     assert(toy_set_emotion_profile(&toy, TOY_HAPPY, 1000, 0, second, 800));
     assert(!toy_set_emotion_profile(&toy, TOY_HAPPY, 1000, 0, second, 900));
     assert(!toy_set_emotion_profile(&toy, TOY_EMOTION_COUNT, 0, 0, first, 900));
@@ -1048,7 +1059,7 @@ static void test_emotion_profile(void)
     assert(toy_outputs(&toy, 999).motor);
     toy_step(&toy, &grip, 1000, &breath);
     assert(!toy_outputs(&toy, 1000).motor);
-    assert_emotion_color(&toy, 1200, 155, 84, 110);
+    assert_emotion_color(&toy, 1200, 129, 87, 96);
     assert_emotion_color(&toy, 1700, 210, 10, 20);
     toy_step(&toy, &grip, 1700, &breath);
     assert(toy.haptic_count == 0);
@@ -1056,7 +1067,7 @@ static void test_emotion_profile(void)
     toy_emotion(&toy, TOY_TIRED, 1750);
     assert(toy.emotion == TOY_TIRED && toy.valence == -400 && toy.arousal == 200);
     assert(toy_outputs(&toy, 1750).motor);
-    assert_emotion_color(&toy, 2750, 155, 138, 196);
+    assert_emotion_color(&toy, 2750, 161, 92, 255);
 }
 
 static void test_emotion_profile_during_guide_and_recording(void)
@@ -1079,7 +1090,7 @@ static void test_emotion_profile_during_guide_and_recording(void)
     toy_stop(&toy, NULL, 2400, NULL);
     toy_set_recording(&toy, true, true, 2500);
     assert(toy_set_emotion_profile(&toy, TOY_ANXIOUS, -1000, 1000, second, 2550));
-    assert(toy.phase == TOY_IDLE && toy.recording && toy.recording_at == 2500);
+    assert(toy.phase == TOY_IDLE && toy.recording && toy.capturing);
     assert(toy.haptic_count == 2 && toy.haptic_at == 2500);
     assert_emotion_color(&toy, 2550, 210, 10, 20);
     toy_step(&toy, &grip, 2680, &breath);
@@ -1103,8 +1114,8 @@ static void test_mood_feedback_deferred_from_calibration(void)
         assert(!toy_step(&toy, &input, now, NULL));
         const bool expected = (now >= 2000 && now < 2100) || (now >= 2180 && now < 2380);
         assert(toy_outputs(&toy, now).motor == expected);
-        if (now == 1400) assert_emotion_color(&toy, now, 232, 160, 176);
-        if (now == 2500) assert_emotion_color(&toy, now, 232, 160, 176);
+        if (now == 1400) assert_emotion_color(&toy, now, 255, 105, 166);
+        if (now == 2500) assert_emotion_color(&toy, now, 255, 105, 166);
     }
 }
 
@@ -1132,26 +1143,70 @@ static void test_mood_feedback_deferred_from_recording(void)
         const bool expected = (now >= 100 && now < 200) || (now >= 1000 && now < 1100) ||
                               (now >= 1180 && now < 1280) || (now >= 1400 && now < 1600);
         assert(toy_outputs(&toy, now).motor == expected);
-        if (now >= 100 && now < 1000) assert_emotion_color(&toy, now, 169, 203, 176);
+        if (now >= 100 && now < 1000) assert_emotion_color(&toy, now, 66, 216, 121);
     }
+}
+
+static void test_recording_light_smoothing(void)
+{
+    toy_t toy;
+    toy_init(&toy, 0);
+    toy_set_recording(&toy, true, true, 0);
+    for (uint32_t now = 20; now <= 400; now += 20) {
+        toy_update_recording_light(&toy, 104);
+        assert(toy_outputs(&toy, now).brightness == 0);
+    }
+
+    toy_update_recording_light(&toy, UINT16_MAX);
+    assert(toy_outputs(&toy, 420).brightness <= 4);
+    for (uint32_t now = 440; now <= 1240; now += 20) {
+        toy_update_recording_light(&toy, 0);
+        assert(toy_outputs(&toy, now).brightness <= 6);
+    }
+    assert(toy_outputs(&toy, 1240).brightness == 0);
+
+    for (uint32_t now = 1260; now <= 2460; now += 20) {
+        toy_update_recording_light(&toy, 820);
+    }
+    uint8_t previous = toy_outputs(&toy, 2460).brightness;
+    assert(previous == 50);
+    for (uint32_t now = 2480; now <= 3680; now += 20) {
+        toy_update_recording_light(&toy, 1536);
+        const uint8_t current = toy_outputs(&toy, now).brightness;
+        assert(current >= previous && current - previous <= 7);
+        previous = current;
+    }
+    assert(previous == 100);
+    for (uint32_t now = 3700; now <= 5080; now += 20) {
+        toy_update_recording_light(&toy, 0);
+        const uint8_t current = toy_outputs(&toy, now).brightness;
+        assert(current <= previous && previous - current <= 8);
+        previous = current;
+    }
+    assert(previous == 0);
 }
 
 static void test_recording_light_uses_the_mood_palette(void)
 {
     static const toy_ws2812_pixel_t palette[TOY_EMOTION_COUNT] = {
-        [TOY_ANXIOUS] = {90, 123, 166},
-        [TOY_HAPPY] = {232, 160, 176},
-        [TOY_CALM] = {169, 203, 176},
-        [TOY_TIRED] = {155, 138, 196},
+        [TOY_ANXIOUS] = {40, 125, 255},
+        [TOY_HAPPY] = {255, 105, 166},
+        [TOY_CALM] = {66, 216, 121},
+        [TOY_TIRED] = {161, 92, 255},
     };
     for (unsigned mood = 0; mood < TOY_EMOTION_COUNT; ++mood) {
         toy_t toy;
         toy_ws2812_pixel_t pixels[12];
         toy_init(&toy, 0);
         toy_emotion(&toy, (toy_emotion_t)mood, 10);
-        toy_set_recording(&toy, true, false, 20);
-        toy_set_recording(&toy, true, true, 40);
-        const bsp_outputs_t frame = toy_outputs(&toy, 1040);
+        const bsp_outputs_t idle = toy_outputs(&toy, 1010);
+        toy_set_recording(&toy, true, false, 1010);
+        toy_set_recording(&toy, true, true, 1030);
+        for (uint32_t now = 1030; now <= 2230; now += 20) {
+            toy_update_recording_light(&toy, 1536);
+        }
+        const bsp_outputs_t frame = toy_outputs(&toy, 2230);
+        assert(frame.red == idle.red && frame.green == idle.green && frame.blue == idle.blue);
         bsp_light_render(&frame, BSP_LIGHT_RING, 0, 12, pixels);
         for (unsigned pixel = 0; pixel < 12; ++pixel) {
             assert(pixels[pixel].red == palette[mood].red && pixels[pixel].green == palette[mood].green &&
@@ -1204,7 +1259,7 @@ static void test_guide_haptic_priority(void)
         } else if (now == 7980 || now == 13980 || now == 14700) {
             toy_emotion(&toy, now == 7980 ? TOY_ANXIOUS : now == 13980 ? TOY_CALM : TOY_TIRED, now);
         }
-        if (nose_click(&nose, now == 14320, now) == NOSE_SINGLE_CLICK) {
+        if (nose_gesture(&nose, now == 12720, now >= 12720 && now <= 14720, now) == NOSE_LONG_PRESS) {
             assert(now == 14720 && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_GUIDE);
             toy_stop(&toy, NULL, now, NULL);
             assert(toy.phase == TOY_IDLE && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_NONE);
@@ -1304,14 +1359,15 @@ static void test_three_round_guides(void)
 
         const uint32_t finished = start + completed_at;
         assert(reports == 3 && toy.phase == TOY_COMPLETE && toy_remaining(&toy, finished) == 3000);
-        assert(toy_outputs(&toy, finished).brightness == 20);
+        assert(toy_outputs(&toy, finished).brightness == 0);
         assert(toy_outputs(&toy, finished).motor == !variants[i].final_rest);
         assert(!toy_start_three_rounds(&toy, variants[i].preset, finished + 20));
         assert(!toy_step(&toy, &quiet, finished + 2999, &report));
         assert(toy.phase == TOY_COMPLETE && toy_remaining(&toy, finished + 2999) == 1);
         assert(!toy_step(&toy, &quiet, finished + 3000, &report));
         assert(toy.phase == TOY_IDLE && !toy.guide_finite && toy.count == 3);
-        assert(!toy_outputs(&toy, finished + 3000).motor);
+        const bsp_outputs_t idle = toy_outputs(&toy, finished + 3000);
+        assert(idle.brightness == 0 && !idle.motor);
         toy_start(&toy, finished + 3020);
         assert(toy.phase == TOY_CALIBRATE && !toy.guide_finite && toy.count == 0 && toy.guide_preset == TOY_GUIDE_426);
     }
@@ -1346,11 +1402,9 @@ static void test_stopping_three_round_guide(void)
 
 int main(void)
 {
-    test_nose();
-    test_nose_click_deadline();
-    test_nose_guide_gestures();
+    test_nose_gestures();
+    test_nose_hold_deadline();
     test_nose_mode_changes();
-    test_nose_external_guide_stop();
     test_breathing();
     test_stop_at_exhale_deadline();
     test_timestamped_sample_when_stopping();
@@ -1374,6 +1428,8 @@ int main(void)
     test_microphone_duration_at_window_end();
     test_breath_source_changes();
     test_emotion_sync_during_feed();
+    test_idle_emotion_breath_light();
+    test_idle_squeeze_light();
     test_emotion_profile();
     test_emotion_profile_during_guide_and_recording();
     test_mood_feedback_deferred_from_calibration();
@@ -1382,6 +1438,7 @@ int main(void)
     test_guide_haptic_priority();
     test_recording_feedback();
     test_recording_feedback_for_short_capture();
+    test_recording_light_smoothing();
     test_recording_light_uses_the_mood_palette();
     test_reminder_after_queued_haptics();
     test_standby();

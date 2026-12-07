@@ -33,6 +33,12 @@ typedef struct {
     bool motor;
 } bsp_outputs_t;
 
+typedef enum {
+    BSP_LIGHT_UNIFORM = 0,
+    BSP_LIGHT_RING = 1,
+    BSP_LIGHT_GRID = 2,
+} bsp_led_layout_t;
+
 typedef struct {
     bool mic_ready, button_ready, airflow_ready;
     bool airflow_raw, airflow_active, button_raw, button_down;
@@ -53,5 +59,10 @@ void bsp_set_standby(bool standby);
 bool bsp_mic_in_standby(void);
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms);
 void bsp_write_outputs(const bsp_outputs_t *output);
+uint8_t bsp_led_count(void);
+bsp_led_layout_t bsp_led_default_layout(void);
+uint8_t bsp_led_default_origin(void);
+// Serialize with output writes. The next frame uses the new layout.
+void bsp_led_set_layout(bsp_led_layout_t layout, uint8_t origin);
 bsp_diagnostics_t bsp_read_diagnostics(void);
 bsp_peripherals_t bsp_read_peripherals(void);

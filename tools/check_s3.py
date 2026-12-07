@@ -193,7 +193,7 @@ def diagnostics_text(data):
               if flags & 4 else "未就绪")
     airflow = (f"{'有气流' if flags & 32 else '静止'}（原始 {int(bool(flags & 16))}），累计跳变 {edges}"
                if flags & 8 else "未就绪")
-    return f"麦克风 {mic}\n  鼻键 GPIO1 {button}\n  气流 GPIO42 {airflow}"
+    return f"麦克风 {mic}\n  鼻键 GPIO2 {button}\n  气流 GPIO42 {airflow}"
 
 
 def mic_faults_text(data):
@@ -613,13 +613,13 @@ def main(argv=None):
     mode.add_argument("--guide-test", choices=GUIDE_TEST_PRESETS,
                       help="从待机启动引导，通过 BLE 通知验收阶段时序和震动指令")
     mode.add_argument("--nose-guide-test", action="store_true",
-                      help="按提示单击实物鼻键，验收持续十口和按键关闭，BLE 只读")
+                      help="按提示短按鼻键开始引导，十口后长按 2 秒退出，BLE 只读")
     mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
                       help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--nose-record-test", action="store_true",
-                      help="按提示双击鼻键开始、单击提前停录，通过 BLE 下载并校验 Ogg Opus")
+                      help="按提示长按鼻键 1 秒开始录音、长按 2 秒提前停录，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--input-test", action="store_true",
-                      help="按提示操作实物，验收 GPIO1 鼻键、GPIO42 气流和 INMP441 采样")
+                      help="按提示操作实物，验收 GPIO2 鼻键、GPIO42 气流和 INMP441 采样")
     mode.add_argument("--standby-test", action="store_true",
                       help=f"验收麦克风待机、呼吸唤醒、引导期间采样和停后 {EXPECTED_STANDBY_SECONDS} 秒待机")
     mode.add_argument("--breath-archive-check", action="store_true",

@@ -40,7 +40,7 @@ static uint8_t channel_level(uint8_t color, uint8_t brightness, unsigned weight)
     return (uint8_t)(((unsigned)color * brightness * weight + denominator / 2) / denominator);
 }
 
-void bsp_light_render(const bsp_outputs_t *output, bsp_light_layout_t layout, unsigned ring_origin,
+void bsp_light_render(const bsp_outputs_t *output, bsp_led_layout_t layout, unsigned ring_origin,
                       unsigned count, toy_ws2812_pixel_t *pixels)
 {
     for (unsigned i = 0; i < count; ++i) {
