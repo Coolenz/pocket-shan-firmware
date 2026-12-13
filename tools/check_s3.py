@@ -617,7 +617,7 @@ def main(argv=None):
     mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
                       help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--nose-record-test", action="store_true",
-                      help="按提示长按鼻键 1 秒开始录音、长按 2 秒提前停录，通过 BLE 下载并校验 Ogg Opus")
+                      help="长按鼻键 1 秒开始录音，按提示松开保存，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--input-test", action="store_true",
                       help="按提示操作实物，验收 GPIO2 鼻键、GPIO42 气流和 INMP441 采样")
     mode.add_argument("--standby-test", action="store_true",

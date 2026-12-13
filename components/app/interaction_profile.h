@@ -2,7 +2,7 @@
 
 #include "sdkconfig.h"
 
-// Keep the wired development board and its existing hardware checks on the legacy controls.
+// Board-specific lights, haptics and standby. Both boards use the same nose gestures.
 #ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
 enum { TOY_V7_CONTROLS = 1 };
 #else

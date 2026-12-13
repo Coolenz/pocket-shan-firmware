@@ -655,7 +655,7 @@ public final class MainActivity extends Activity implements Link.Listener, Recor
             add(box, new Art(this, 6, GREEN), 42, 42, 15, 0);
             TextView line = add(box, label("还没有声音手记", 16, INK, true), -2, 12);
             line.setGravity(Gravity.CENTER);
-            TextView sub = add(box, label("双击小山的鼻子开始录音，单击结束", 13, MUTED, false), -2, 7);
+            TextView sub = add(box, label("长按实体鼻键录音，松开保存", 13, MUTED, false), -2, 7);
             sub.setGravity(Gravity.CENTER);
             add(box, new View(this), 16, 0);
         }
@@ -1064,7 +1064,7 @@ public final class MainActivity extends Activity implements Link.Listener, Recor
                                         : reminder
                                                 ? "慢慢来，不着急"
                                                 : demo ? "手机演示中" : state.mock() ? "模拟固件" : "小山在听");
-        preview.setText(demo ? "演示模式   ·   退出" : live ? "轻点鼻子呼吸   ·   双击录音" : "先体验一下   →");
+        preview.setText(demo ? "演示模式   ·   退出" : live ? "实体鼻键单击呼吸   ·   长按录音" : "先体验一下   →");
         bear.show(rec ? WHITE : state.rgb, state.brightness, breath || rec);
         caption.setText(demo ? "演示中 · 仅手机" : live ? "轻点同步灯色" : "连接后同步灯色");
         for (int i = 0; i < 4; i++) {

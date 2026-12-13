@@ -9,30 +9,37 @@ static void check_tap_boundaries(void)
     const uint32_t start = UINT32_MAX - 300;
     nose_t nose = {0};
     assert(nose_gesture(&nose, true, true, start) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, start + 60) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, start + 400) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, true, true, start + 400) == NOSE_DOUBLE_PRESS);
-    assert(nose_gesture(&nose, false, false, start + 490) == NOSE_NO_GESTURE);
-
-    assert(nose_gesture(&nose, true, true, 1000) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, 1050) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, true, true, 1401) == NOSE_SHORT_PRESS);
-    assert(nose_gesture(&nose, false, false, 1500) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, true, true, 2000) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, 3100) == NOSE_NO_GESTURE);
-
-    // No stale tap after a simultaneous BLE change or an automatic recording stop.
-    assert(nose_gesture(&nose, true, false, 4000) == NOSE_NO_GESTURE);
-    assert(nose_set_mode(&nose, NOSE_GUIDING));
-    assert(nose_gesture(&nose, false, false, 4500) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, true, false, 5000) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, true, false, 5200) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, 5800) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, start + 999) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, start + 1000) == NOSE_LONG_PRESS);
+    nose.recording_held = true;
     assert(nose_set_mode(&nose, NOSE_RECORDING));
-    assert(nose_gesture(&nose, true, true, 6000) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 1800) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 1900) == NOSE_RECORD_RELEASE);
+    assert(nose_gesture(&nose, false, false, 1920) == NOSE_NO_GESTURE);
     assert(nose_set_mode(&nose, NOSE_IDLE));
-    assert(nose_gesture(&nose, false, false, 6050) == NOSE_NO_GESTURE);
-    assert(nose_gesture(&nose, false, false, 6500) == NOSE_NO_GESTURE);
+
+    // A pair of taps toggles the guide twice and never records.
+    assert(nose_gesture(&nose, true, true, 2000) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 2060) == NOSE_SHORT_PRESS);
+    assert(nose_set_mode(&nose, NOSE_GUIDING));
+    assert(nose_gesture(&nose, true, true, 2140) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, false, 2200) == NOSE_SHORT_PRESS);
+    assert(nose_set_mode(&nose, NOSE_IDLE));
+
+    // Failed start, then an unrelated remote recording.
+    assert(nose_gesture(&nose, true, true, 3000) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 4000) == NOSE_LONG_PRESS);
+    assert(nose_set_mode(&nose, NOSE_RECORDING));
+    assert(nose_gesture(&nose, false, false, 4100) == NOSE_NO_GESTURE);
+    assert(nose_set_mode(&nose, NOSE_IDLE));
+
+    // Automatic stop while held must consume the release.
+    assert(nose_gesture(&nose, true, true, 5000) == NOSE_NO_GESTURE);
+    assert(nose_gesture(&nose, false, true, 6000) == NOSE_LONG_PRESS);
+    nose.recording_held = true;
+    assert(nose_set_mode(&nose, NOSE_RECORDING));
+    assert(nose_set_mode(&nose, NOSE_IDLE));
+    assert(nose_gesture(&nose, false, false, 66000) == NOSE_NO_GESTURE);
 }
 
 static void check_guide(void)
@@ -40,7 +47,7 @@ static void check_guide(void)
     toy_t toy;
     const uint32_t start = UINT32_MAX - 5000;
     toy_init(&toy, start);
-    toy_start(&toy, start);
+    assert(toy_start_nose_guide(&toy, start));
     unsigned rounds = 0, valid = 0;
     for (uint32_t ms = 0; ms <= 26360; ms += 10) {
         const uint32_t now = start + ms;
@@ -130,6 +137,6 @@ int main(void)
     check_guide();
     check_lights_and_reminder();
     check_white_recording_light();
-    puts("V12 400 ms gestures, guide, acoustic counts, reminder, white recording light and wraparound passed");
+    puts("V12 hold-to-record and single taps, guide, acoustic counts, reminder, white recording light and wraparound passed");
     return 0;
 }

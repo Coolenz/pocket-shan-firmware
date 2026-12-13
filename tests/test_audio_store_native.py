@@ -36,9 +36,15 @@ class AudioStoreNativeTests(unittest.TestCase):
             mbed_objects = []
             for source in (mbedtls, mbedtls.with_name("platform_util.c")):
                 obj = output / (source.stem + ".o")
-                # Older MinGW lacks SecureZeroMemory. Compile the portable Mbed TLS zeroization path.
-                platform = ["-U_WIN32"] if os.name == "nt" and source.stem == "platform_util" else []
-                subprocess.run([compiler, "-std=c11", *mbed_flags, *platform, "-c", str(source), "-o", str(obj)], check=True)
+                # Modern MinGW requires _WIN32 in its headers and supplies SecureZeroMemory.
+                args = [compiler, "-std=c11", *mbed_flags, "-c", str(source), "-o", str(obj)]
+                if os.name == "nt" and source.stem == "platform_util":
+                    if subprocess.run(args, capture_output=True).returncode == 0:
+                        mbed_objects.append(str(obj))
+                        continue
+                    # Older MinGW may need Mbed TLS's portable zeroization path.
+                    args.insert(1, "-U_WIN32")
+                subprocess.run(args, check=True)
                 mbed_objects.append(str(obj))
             (output / "audio").mkdir()
             executable = output / "test_audio_store.exe"

@@ -114,6 +114,11 @@ esp_err_t audio_store_stop(void)
         assert(board_ms == 15480 && board_recording);
         board_recording = false;
     }
+    if (board_running && board_scenario == BOARD_HOLD_BOUNDARY && !TOY_V7_CONTROLS) {
+        assert(board_ms == 4200 && board_recording);
+        board_recording = false;
+    }
+    if (board_running && board_scenario == BOARD_SHORT_RECORD) assert(board_ms == 1040);
     ++record_stops;
     return ESP_OK;
 }
@@ -300,8 +305,8 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
     board_ms += 20;
     *wake += period;
     if (TOY_V7_CONTROLS) {
-        // Double tapping during a guide never changes mode. A single tap stops it.
-        const uint8_t expected_mode = tick >= 10520 && tick < 13420 ? MODE_GUIDE :
+        // Taps start and stop the guide immediately. A hold records until release.
+        const uint8_t expected_mode = tick >= 10180 && tick < 13280 ? MODE_GUIDE :
                                       tick >= 14300 && tick < 15500 ? MODE_RECORD : MODE_IDLE;
         assert(board_mode == expected_mode);
         if (board_ms == 5000 || board_ms == 10000 || board_ms == 20000 ||
@@ -335,7 +340,7 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
             *wake += period;
         }
         if (!board_starts_guiding) {
-            assert(board_recording == (tick >= hold_deadline + (board_skips_hold_deadline ? 20 : 0)));
+            assert(board_recording == (tick >= hold_deadline + (board_skips_hold_deadline ? 20 : 0) && tick < 4200));
         }
         if (board_ms == 4260) longjmp(board_done, 1);
     } else if (board_scenario == BOARD_FEED) {
@@ -400,7 +405,10 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
 {
     assert(board_running && now == board_ms);
     if (TOY_V7_CONTROLS) {
-        const uint32_t taps[] = {10100, 10800, 11000, 13000, 13900, 14300, 15400, 15600, 16000};
+        if ((now >= 13300 && now < 15480) || (now >= 16000 && now < 16240)) {
+            return (bsp_inputs_t){.nose_pressed = now == 13300 || now == 16000, .nose_down = true};
+        }
+        const uint32_t taps[] = {10100, 13200};
         for (size_t i = 0; i < sizeof(taps) / sizeof(*taps); ++i) {
             if (now - taps[i] < 80) {
                 return (bsp_inputs_t){.nose_pressed = now == taps[i], .nose_down = true};
@@ -468,11 +476,11 @@ void bsp_write_outputs(const bsp_outputs_t *outputs)
             if (board_ms == 15320) assert(outputs->brightness == 60);
         } else {
             assert(outputs->red == 66 && outputs->green == 216 && outputs->blue == 121);
-            if (board_ms < 12520 || board_ms >= 13420) {
+            if (board_ms < 12180 || board_ms >= 13280) {
                 assert(outputs->brightness == (pocket_mic_standby ? 5 : 20));
             }
         }
-        const uint32_t pulses[] = {12520, 13420, 13600, 14320, 15500, 15680};
+        const uint32_t pulses[] = {12180, 13280, 13460, 14320, 15500, 15680};
         bool motor = false;
         for (size_t i = 0; i < sizeof(pulses) / sizeof(*pulses); ++i) {
             motor |= board_ms - pulses[i] < 100;
@@ -928,7 +936,7 @@ static void check_emotion_during_disconnected_guide(void)
     }
     assert(breath.count == 1 && breath.completed_at == 14000 && breath.preset == TOY_GUIDE_426);
     ++current_session;
-    assert(toy.phase == TOY_INHALE && toy.emotion == TOY_HAPPY && !toy.guide_finite);
+    assert(toy.phase == TOY_INHALE && toy.emotion == TOY_HAPPY && toy.guide_mode == GUIDE_CONTINUOUS);
     const bsp_outputs_t after = toy_outputs(&toy, 16020);
     assert(after.red == changed.red && after.green == changed.green && after.blue == changed.blue);
 }
@@ -1262,14 +1270,14 @@ static void check_led_settings_commands(void)
     led_pixels = 9;
     ++current_session;
     initialize_led_settings();
-    assert(led_wire[2] == 0 && led_applied.scale == 100);
+    assert(led_wire[2] == 4 && led_applied.scale == 100);
 
     const led_settings_t adjusted = {BSP_LIGHT_RING, 45, 55, 6};
     check_led_command(&toy, LED_PREVIEW, 1, adjusted, LED_OK);
-    assert(led_wire[2] == 1 && led_applied.scale == 45 && led_save_attempts == 0);
+    assert(led_wire[2] == 5 && led_applied.scale == 45 && led_save_attempts == 0);
     ++current_session;
     discard_disconnected_led_preview();
-    assert(led_wire[2] == 0 && read_u32(led_wire + 4) == 0 && led_applied.scale == 100);
+    assert(led_wire[2] == 4 && read_u32(led_wire + 4) == 0 && led_applied.scale == 100);
 
     check_led_command(&toy, LED_PREVIEW, 2, (led_settings_t){BSP_LIGHT_RING, 101, 55, 6}, LED_INVALID);
     archive_write_busy = true;
@@ -1282,19 +1290,19 @@ static void check_led_settings_commands(void)
 
     led_save_result = ESP_FAIL;
     check_led_command(&toy, LED_SAVE, 5, adjusted, LED_STORAGE_ERROR);
-    assert(led_wire[2] == 0 && !led_nvs_present && led_applied.scale == 100);
+    assert(led_wire[2] == 4 && !led_nvs_present && led_applied.scale == 100);
     led_save_result = ESP_OK;
     check_led_command(&toy, LED_SAVE, 6, adjusted, LED_OK);
-    assert(led_wire[2] == 2 && led_nvs_present && led_applied.scale == 45 && led_save_attempts == 2);
+    assert(led_wire[2] == 6 && led_nvs_present && led_applied.scale == 45 && led_save_attempts == 2);
     check_led_command(&toy, LED_SAVE, 7, adjusted, LED_OK);
     assert(led_save_attempts == 2);
 
     check_led_command(&toy, LED_DEFAULTS, 8, (led_settings_t){0}, LED_OK);
-    assert(led_wire[2] == 3 && led_applied.scale == 100);
+    assert(led_wire[2] == 7 && led_applied.scale == 100);
     check_led_command(&toy, LED_REVERT, 9, (led_settings_t){0}, LED_OK);
-    assert(led_wire[2] == 2 && led_applied.scale == 45);
+    assert(led_wire[2] == 6 && led_applied.scale == 45);
     initialize_led_settings();
-    assert(led_wire[2] == 2 && read_u32(led_wire + 4) == 0 && led_applied.scale == 45);
+    assert(led_wire[2] == 6 && read_u32(led_wire + 4) == 0 && led_applied.scale == 45);
     led_pixels = 0;
 }
 
@@ -1471,8 +1479,8 @@ static void check_nose_hold_at_deadline(bool starts_guiding, bool late_poll)
     assert(board_ms == 4260 && !queued && board_breath_reports == 0 && board_observations == 0);
     assert(board_guide_started_at == (starts_guiding ? 0 : UINT32_MAX));
     assert(board_guide_stopped_at == (starts_guiding ? stop_at : UINT32_MAX));
-    assert(board_recording == !starts_guiding && board_mode == (starts_guiding ? MODE_IDLE : MODE_RECORD));
-    assert(record_starts == previous_starts + !starts_guiding && record_stops == previous_stops);
+    assert(!board_recording && board_mode == MODE_IDLE);
+    assert(record_starts == previous_starts + !starts_guiding && record_stops == previous_stops + !starts_guiding);
     board_running = false;
 }
 
@@ -1554,7 +1562,7 @@ int main(void)
         assert(record_starts == 1 && available_record_starts == 1 && record_stops == 1);
         assert(delete_checks == 1 && clip_delete.state == CLIP_DELETE_DONE);
         assert(board_led_standby_changes == 3 && pocket_idle_statuses == 3);
-        puts("V12 app loop passed: wake, guide, double tap, stop, recording, delete confirmation");
+        puts("V12 app loop passed: wake, tap guide on/off, hold to record, release to stop, delete confirmation");
         return 0;
     }
     toy_t toy;
