@@ -9,6 +9,24 @@ menu "Zhihu board"
 
     if !TOY_BSP_USE_MOCK
 
+        config TOY_BSP_POCKET_SHAN_V12
+            bool "Use Pocket-shan V12 board wiring"
+            default n
+            select TOY_BSP_MIC_AIRFLOW
+            help
+                Select the V12 PDM microphone on GPIO1/GPIO2, five LEDs on GPIO10,
+                active-low SW4 on GPIO41, and DRV2605L on GPIO17/GPIO18/GPIO38.
+                Boot and reset remain dedicated. No digital airflow input is used.
+
+        config TOY_BSP_V12_ERM_MV
+            int "V12 ERM motor drive in mV (0 disables vibration)"
+            depends on TOY_BSP_POCKET_SHAN_V12
+            range 0 3000
+            default 3000
+            help
+                Use a 3 V ERM motor at J2. Set to zero if the actuator is absent
+                or its type or voltage is unknown. This profile does not drive LRAs.
+
         config TOY_BSP_REQUIRE_MIC_ON_STARTUP
             bool "Require microphone DMA progress at startup"
             default y
@@ -33,8 +51,9 @@ menu "Zhihu board"
                 and the configured digital airflow input have priority.
 
         config TOY_BSP_DISABLE_AIRFLOW_DO
-            bool "Disable digital airflow input for microphone-only trials"
+            bool "Disable digital airflow input for microphone-only trials" if !TOY_BSP_POCKET_SHAN_V12
             depends on TOY_BSP_MIC_AIRFLOW
+            default y if TOY_BSP_POCKET_SHAN_V12
             default n
             help
                 Disable the digital airflow input explicitly when testing the microphone
@@ -42,6 +61,7 @@ menu "Zhihu board"
 
         choice TOY_BSP_BUTTON_POLARITY
             prompt "Nose button polarity"
+            depends on !TOY_BSP_POCKET_SHAN_V12
             default TOY_BSP_BUTTON_POLARITY_AUTO
 
             config TOY_BSP_BUTTON_POLARITY_AUTO
@@ -66,8 +86,9 @@ menu "Zhihu board"
         endchoice
 
         config TOY_BSP_LED_GPIO
-            int "WS2812B data GPIO (-1 disables the ring)"
+            int "WS2812B data GPIO (-1 disables the ring)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 48
+            default 10 if TOY_BSP_POCKET_SHAN_V12
             default 41
             help
                 The default board connects the belly LED strip DIN to GPIO41.
@@ -81,15 +102,17 @@ menu "Zhihu board"
 
             config TOY_BSP_LED_LAYOUT_GRID
                 bool "3 x 3 board in row or serpentine order"
+                depends on !TOY_BSP_POCKET_SHAN_V12
 
             config TOY_BSP_LED_LAYOUT_UNIFORM
                 bool "Uniform color across all LEDs"
         endchoice
 
         config TOY_BSP_LED_COUNT
-            int "WS2812B LED count"
+            int "WS2812B LED count" if !TOY_BSP_POCKET_SHAN_V12
             range 9 9 if TOY_BSP_LED_LAYOUT_GRID
             range 1 32 if !TOY_BSP_LED_LAYOUT_GRID
+            default 5 if TOY_BSP_POCKET_SHAN_V12
             default 9
 
         config TOY_BSP_LED_RING_ORIGIN
@@ -102,12 +125,13 @@ menu "Zhihu board"
                 center is computed from the LED count. Indices wrap around the ring.
 
         config TOY_BSP_VIBRATION_GPIO
-            int "Vibration switch control GPIO (-1 disables vibration)"
+            int "Vibration switch control GPIO (-1 disables vibration)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 48
             default -1
 
         config TOY_BSP_VIBRATION_ACTIVE_HIGH
             bool "Vibration switch uses an active-high control signal"
+            depends on !TOY_BSP_POCKET_SHAN_V12
             default y
 
         config TOY_BSP_FSR_GPIO

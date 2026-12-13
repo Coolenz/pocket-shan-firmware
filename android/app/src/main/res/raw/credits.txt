@@ -1,0 +1,6 @@
+口袋山 · 离线中文语音
+Vosk Android 0.3.75 & vosk-model-small-cn-0.22 © Alpha Cephei, Apache License 2.0
+https://alphacephei.com/vosk/models
+Java Native Access 5.18.1 © JNA contributors, Apache License 2.0
+https://github.com/java-native-access/jna
+License text bundled as assets/LICENSE-2.0.txt

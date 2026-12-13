@@ -36,6 +36,7 @@ typedef struct {
 } toy_i2s_mic_airflow_metrics_t;
 
 esp_err_t toy_i2s_mic_init(int sd, int ws, int sck, uint32_t sample_rate);
+esp_err_t toy_i2s_mic_init_pdm(int data, int clk, uint32_t sample_rate);
 void toy_i2s_mic_set_standby(bool standby);
 bool toy_i2s_mic_in_standby(void);
 toy_i2s_mic_stats_t toy_i2s_mic_stats(void);

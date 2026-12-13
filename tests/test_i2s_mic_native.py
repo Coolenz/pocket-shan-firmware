@@ -27,7 +27,7 @@ class I2sMicNativeTests(unittest.TestCase):
                  str(fixture / "test_i2s_mic.c"), str(driver / "toy_i2s_mic.c"), "-o", str(executable)],
                 check=True,
             )
-            for arguments in ([], ["enable"], ["callback"], ["task"], ["clock-retry"]):
+            for arguments in ([], ["enable"], ["callback"], ["task"], ["clock-retry"], ["pdm"]):
                 with self.subTest(arguments=arguments):
                     subprocess.run([str(executable), *arguments], check=True, timeout=10)
 

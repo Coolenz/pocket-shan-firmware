@@ -36,11 +36,20 @@ class AppLogicNativeTests(unittest.TestCase):
             "toy_logic_test.c",
             ("toy.c", "nose.c", bsp / "bsp_light.c"),
             includes=(bsp, bsp / "include", self.components / "drivers" / "toy_ws2812" / "include",
-                      self.tests / "mock_mic_native" / "stubs", self.tests / "light_native" / "stubs"),
+                      self.tests / "mock_mic_native" / "stubs", self.tests / "light_native" / "stubs",
+                      self.tests / "app_control_native" / "stubs"),
         )
 
     def test_recording_delete_confirmation(self):
         self.run_fixture("clip_delete_test.c", ("clip_delete.c",))
+
+    def test_v12_nose_lights_and_timing(self):
+        self.run_fixture(
+            "v12_interaction_test.c", ("toy.c", "nose.c"),
+            includes=(self.components / "bsp" / "include", self.tests / "app_control_native" / "stubs",
+                      self.tests / "i2s_mic_native" / "stubs"),
+            options=("-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1",),
+        )
 
     def test_app_control_and_startup(self):
         require_microphone = "-DCONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP=1"
@@ -48,6 +57,7 @@ class AppLogicNativeTests(unittest.TestCase):
             "required": (require_microphone,),
             "opt_out": (),
             "mock": (require_microphone, "-DCONFIG_TOY_BSP_USE_MOCK=1"),
+            "pocket_v12": (require_microphone, "-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1"),
         }
         for name, options in profiles.items():
             with self.subTest(profile=name):

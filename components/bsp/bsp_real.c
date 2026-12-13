@@ -16,11 +16,22 @@
 #include "toy_battery.h"
 #include "toy_gpio_input.h"
 #include "toy_i2s_mic.h"
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+#include "toy_drv2605l.h"
+#else
 #include "toy_vibration.h"
+#endif
 
 enum {
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    MIC_SD = 1, MIC_SCK = 2,
+    BUTTON_POWER = -1, BUTTON_OUT = 41, BUTTON_DEBOUNCE_MS = 20, BUTTON_PULL_UP = 1,
+    HAPTIC_SDA = 17, HAPTIC_SCL = 18, HAPTIC_ENABLE = 38,
+#else
     MIC_SD = 4, MIC_SCK = 5, MIC_WS = 6,
-    AIRFLOW_DO = 42, BUTTON_POWER = 1, BUTTON_OUT = 2,
+    BUTTON_POWER = 1, BUTTON_OUT = 2, BUTTON_DEBOUNCE_MS = 35, BUTTON_PULL_UP = 0,
+#endif
+    AIRFLOW_DO = 42,
     BATTERY_SAMPLE_PERIOD_MS = 1000,
 #ifdef CONFIG_TOY_BSP_MIC_AIRFLOW
     MIC_AIRFLOW_MAX_AGE_MS = 80,
@@ -30,7 +41,13 @@ enum {
 static const char *TAG = "bsp";
 static toy_gpio_input_t button, airflow;
 static toy_ws2812_t ring;
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+static toy_drv2605l_t vibration;
+static bool motor_standby;
+#else
 static toy_vibration_t vibration;
+static bool motor_write_failed;
+#endif
 static toy_fsr_t fsr;
 static bsp_fsr_state_t fsr_state;
 static toy_battery_t battery;
@@ -39,10 +56,12 @@ static uint32_t battery_sample_at;
 static bool battery_ready, battery_sampled;
 static bsp_peripherals_t peripherals = {.battery_mv = BSP_BATTERY_MV_UNAVAILABLE};
 static bsp_outputs_t applied_light;
-static bool led_layout_dirty, led_write_failed, motor_write_failed;
+static bool led_layout_dirty, led_write_failed;
 static bool mic_ready;
 static uint16_t button_presses, airflow_edges;
-#if defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_HIGH)
+#if defined(CONFIG_TOY_BSP_POCKET_SHAN_V12)
+static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_ACTIVE_LOW;
+#elif defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_HIGH)
 static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_ACTIVE_HIGH;
 #elif defined(CONFIG_TOY_BSP_BUTTON_ACTIVE_LOW)
 static const toy_gpio_input_polarity_t button_polarity = TOY_GPIO_ACTIVE_LOW;
@@ -77,9 +96,17 @@ static uint8_t led_ring_origin = LED_DEFAULT_ORIGIN;
 
 static bool optional_gpio_available(int pin)
 {
-    // The wired inputs, microphone, native USB, and UART0 logs already use these pins.
+    if (pin == BUTTON_POWER || pin == BUTTON_OUT) {
+        return false;
+    }
+    // Reserve board signals, native USB, and the pins used by UART0 logs.
     switch (pin) {
-    case MIC_SD: case MIC_SCK: case MIC_WS: case AIRFLOW_DO: case BUTTON_POWER: case BUTTON_OUT:
+    case MIC_SD: case MIC_SCK:
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    case 0: case HAPTIC_SDA: case HAPTIC_SCL: case HAPTIC_ENABLE:
+#else
+    case MIC_WS: case AIRFLOW_DO:
+#endif
     case 19: case 20: case 43: case 44:
         return false;
     default: break;
@@ -137,23 +164,52 @@ static void init_analog_peripherals(void)
     }
 }
 
-static void init_optional_peripherals(void)
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+static void init_vibration(void)
 {
-    const int ring_gpio = CONFIG_TOY_BSP_LED_GPIO;
+    if (CONFIG_TOY_BSP_V12_ERM_MV == 0) {
+        return;
+    }
+    // U5 has its own bus, with external pull-ups to the MCU supply.
+    const i2c_master_bus_config_t config = {
+        .i2c_port = -1, .sda_io_num = HAPTIC_SDA, .scl_io_num = HAPTIC_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
+    };
+    i2c_master_bus_handle_t bus;
+    esp_err_t result = i2c_new_master_bus(&config, &bus);
+    if (result == ESP_OK) {
+        result = toy_drv2605l_init(&vibration, bus, HAPTIC_ENABLE, CONFIG_TOY_BSP_V12_ERM_MV);
+        if (result != ESP_OK) {
+            i2c_del_master_bus(bus);
+        }
+    }
+    peripherals.motor_ready = result == ESP_OK;
+    if (!peripherals.motor_ready) {
+        ESP_LOGW(TAG, "DRV2605L unavailable: %s", esp_err_to_name(result));
+    }
+}
+
+static void set_vibration(bool on)
+{
+    if (!peripherals.motor_ready) {
+        return;
+    }
+    const esp_err_t result = toy_drv2605l_set(&vibration, on && !motor_standby);
+    peripherals.motor_active = result == ESP_OK && on && !motor_standby;
+    if (result != ESP_OK) {
+        peripherals.motor_ready = false;
+        ESP_LOGW(TAG, "DRV2605L disabled until restart: %s", esp_err_to_name(result));
+    }
+}
+#else
+static void init_vibration(void)
+{
     const int motor_gpio = CONFIG_TOY_BSP_VIBRATION_GPIO;
 #ifdef CONFIG_TOY_BSP_VIBRATION_ACTIVE_HIGH
     const bool motor_active_high = true;
 #else
     const bool motor_active_high = false;
 #endif
-    if (ring_gpio >= 0) {
-        const esp_err_t result = optional_gpio_available(ring_gpio) ?
-            toy_ws2812_init(&ring, ring_gpio, CONFIG_TOY_BSP_LED_COUNT) : ESP_ERR_INVALID_ARG;
-        peripherals.led_ready = result == ESP_OK;
-        if (!peripherals.led_ready) {
-            ESP_LOGW(TAG, "LED ring GPIO%d unavailable: %s", ring_gpio, esp_err_to_name(result));
-        }
-    }
     if (motor_gpio >= 0) {
         const esp_err_t result = optional_gpio_available(motor_gpio) ?
             toy_vibration_init(&vibration, motor_gpio, motor_active_high) : ESP_ERR_INVALID_ARG;
@@ -162,6 +218,34 @@ static void init_optional_peripherals(void)
             ESP_LOGW(TAG, "Vibration GPIO%d unavailable: %s", motor_gpio, esp_err_to_name(result));
         }
     }
+}
+
+static void set_vibration(bool on)
+{
+    if (peripherals.motor_ready && on != peripherals.motor_active) {
+        const esp_err_t result = toy_vibration_set(&vibration, on);
+        if (result == ESP_OK) {
+            peripherals.motor_active = on;
+        } else if (!motor_write_failed) {
+            ESP_LOGW(TAG, "Vibration output failed: %s", esp_err_to_name(result));
+        }
+        motor_write_failed = result != ESP_OK;
+    }
+}
+#endif
+
+static void init_optional_peripherals(void)
+{
+    const int ring_gpio = CONFIG_TOY_BSP_LED_GPIO;
+    if (ring_gpio >= 0) {
+        const esp_err_t result = optional_gpio_available(ring_gpio) ?
+            toy_ws2812_init(&ring, ring_gpio, CONFIG_TOY_BSP_LED_COUNT) : ESP_ERR_INVALID_ARG;
+        peripherals.led_ready = result == ESP_OK;
+        if (!peripherals.led_ready) {
+            ESP_LOGW(TAG, "LED ring GPIO%d unavailable: %s", ring_gpio, esp_err_to_name(result));
+        }
+    }
+    init_vibration();
     const int pressure_sda = CONFIG_TOY_BSP_SDP31_SDA;
     const int pressure_scl = CONFIG_TOY_BSP_SDP31_SCL;
 #ifdef CONFIG_TOY_BSP_SDP31_INVERT
@@ -184,20 +268,27 @@ static void init_optional_peripherals(void)
 esp_err_t bsp_init(void)
 {
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
-    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, false, 35, button_polarity),
+    ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, BUTTON_PULL_UP,
+                                            BUTTON_DEBOUNCE_MS, button_polarity),
                         TAG, "Button input init failed");
     if (digital_airflow) {
         ESP_RETURN_ON_ERROR(toy_gpio_input_init(&airflow, AIRFLOW_DO, true, 20, airflow_polarity), TAG, "Airflow input init failed");
     }
 
-    ESP_RETURN_ON_ERROR(gpio_set_level(BUTTON_POWER, 1), TAG, "Button power latch failed");
-    ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_DEFAULT), TAG, "Button power drive failed");
-    ESP_RETURN_ON_ERROR(gpio_set_direction(BUTTON_POWER, GPIO_MODE_OUTPUT), TAG, "Button power init failed");
+    if (BUTTON_POWER >= 0) {
+        ESP_RETURN_ON_ERROR(gpio_set_level(BUTTON_POWER, 1), TAG, "Button power latch failed");
+        ESP_RETURN_ON_ERROR(gpio_set_drive_capability(BUTTON_POWER, GPIO_DRIVE_CAP_DEFAULT), TAG, "Button power drive failed");
+        ESP_RETURN_ON_ERROR(gpio_set_direction(BUTTON_POWER, GPIO_MODE_OUTPUT), TAG, "Button power init failed");
+    }
 
     // Let the modules settle before runtime sampling begins; idle confirmation never blocks startup.
     vTaskDelay(pdMS_TO_TICKS(700));
 
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    const esp_err_t result = toy_i2s_mic_init_pdm(MIC_SD, MIC_SCK, BSP_MIC_SAMPLE_RATE);
+#else
     const esp_err_t result = toy_i2s_mic_init(MIC_SD, MIC_WS, MIC_SCK, BSP_MIC_SAMPLE_RATE);
+#endif
     mic_ready = result == ESP_OK;
     if (!mic_ready) {
         ESP_LOGW(TAG, "I2S microphone unavailable: %s", esp_err_to_name(result));
@@ -215,6 +306,12 @@ esp_err_t bsp_init(void)
 
 void bsp_set_standby(bool standby)
 {
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    motor_standby = standby;
+    if (standby) {
+        set_vibration(false);
+    }
+#endif
     if (!standby) {
         bsp_power_set_standby(false);
     }
@@ -289,15 +386,7 @@ bsp_diagnostics_t bsp_read_diagnostics(void)
 
 void bsp_write_outputs(const bsp_outputs_t *output)
 {
-    if (peripherals.motor_ready && output->motor != peripherals.motor_active) {
-        const esp_err_t result = toy_vibration_set(&vibration, output->motor);
-        if (result == ESP_OK) {
-            peripherals.motor_active = output->motor;
-        } else if (!motor_write_failed) {
-            ESP_LOGW(TAG, "Vibration output failed: %s", esp_err_to_name(result));
-        }
-        motor_write_failed = result != ESP_OK;
-    }
+    set_vibration(output->motor);
     if (peripherals.led_ready && (led_layout_dirty || output->red != applied_light.red ||
                                   output->green != applied_light.green ||
                                   output->blue != applied_light.blue || output->brightness != applied_light.brightness ||

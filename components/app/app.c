@@ -19,6 +19,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "interaction_profile.h"
 #include "led_settings.h"
 #include "nose.h"
 #include "sdkconfig.h"
@@ -915,7 +916,8 @@ static void run_toy(void *arg)
         last_airflow = input.airflow_active;
         nose_gesture_t gesture = NOSE_NO_GESTURE;
         if (delete_was_waiting || clip_delete.state == CLIP_DELETE_WAITING) {
-            nose.pending = false;
+            // Clear both a held edge and a released tap awaiting double-click disambiguation.
+            nose = (nose_t){.mode = nose.mode};
             const bool idle = toy.phase == TOY_IDLE && !toy.recording;
             if (clip_delete_confirm(&clip_delete, now, connectivity_ble_control_session(), idle, input.nose_down)) {
                 clip_delete_result = audio_store_delete(clip_delete.id);
@@ -930,7 +932,8 @@ static void run_toy(void *arg)
             gesture = nose_gesture(&nose, input.nose_pressed && !nose_mode_changed, input.nose_down, now);
         }
         publish_clip_delete();
-        if (gesture == NOSE_LONG_PRESS) {
+        if (gesture == NOSE_LONG_PRESS || gesture == NOSE_DOUBLE_PRESS ||
+            (TOY_V7_CONTROLS && gesture == NOSE_SHORT_PRESS && nose.mode != NOSE_IDLE)) {
             if (toy.recording) {
                 stop_recording();
             } else if (toy.phase != TOY_IDLE) {
@@ -965,13 +968,13 @@ static void run_toy(void *arg)
         const bool mic_changed = mic_standby != last_mic_standby;
         const uint32_t telemetry_ms = mic_standby ? 1000 : 200;
         last_mic_standby = mic_standby;
-        if (toy.capturing) {
+        if (toy.capturing && !TOY_V7_CONTROLS) {
             toy_update_recording_light(&toy, audio.capture_level);
         }
         bsp_outputs_t output = toy_outputs(&toy, now);
         if (standby) {
-            output.brightness = 0;
-            output.halo = 0;
+            output.brightness = TOY_V7_CONTROLS ? 5 : 0;
+            if (!TOY_V7_CONTROLS) output.halo = 0;
         }
         if (bsp_led_count()) {
             led_settings_render(&led_state.active, &output);

@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 
 #include "driver/gpio.h"
+#include "driver/i2s_pdm.h"
 #include "driver/i2s_std.h"
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -28,7 +29,11 @@ enum {
 static const char *TAG = "toy_i2s_mic";
 static i2s_chan_handle_t rx;
 static uint32_t sample_rate_hz;
-static int32_t frames[2 * READ_FRAMES];
+static bool pdm_input;
+static union {
+    int32_t stereo_words[2 * READ_FRAMES];
+    int16_t mono_samples[READ_FRAMES];
+} frames;
 static toy_i2s_mic_stats_t stats;
 
 static _Atomic uint32_t dma_overruns;
@@ -78,10 +83,16 @@ static uint32_t airflow_amplitude(int32_t value)
     return (uint32_t)(value < 0 ? -value : value) / AIRFLOW_FILTER_SCALE;
 }
 
-static void sample_airflow_metrics(const int32_t *samples, size_t count, uint64_t batch_end_us)
+static int32_t left_sample(size_t index)
+{
+    // Normalize to a signed, left-aligned sample for the shared PCM24 writer and meters.
+    return pdm_input ? (int32_t)frames.mono_samples[index] * 65536 : frames.stereo_words[2 * index];
+}
+
+static void sample_airflow_metrics(size_t first, size_t count, uint64_t batch_end_us)
 {
     for (size_t i = 0; i < count; ++i) {
-        const int32_t level = (samples[2 * i] >> 16) * AIRFLOW_FILTER_SCALE;
+        const int32_t level = (left_sample(first + i) >> 16) * AIRFLOW_FILTER_SCALE;
         if (!airflow.seeded) {
             airflow.low_filter = level;
             airflow.dc_filter = level;
@@ -124,28 +135,38 @@ static bool IRAM_ATTR on_dma_overrun(i2s_chan_handle_t channel, i2s_event_data_t
     return false;
 }
 
-esp_err_t toy_i2s_mic_init(int sd, int ws, int sck, uint32_t sample_rate)
+static esp_err_t init_microphone(int data, int ws, int clk, uint32_t sample_rate, bool pdm)
 {
     if (rx) {
         return ESP_ERR_INVALID_STATE;
     }
-    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    i2s_chan_config_t channel = I2S_CHANNEL_DEFAULT_CONFIG(pdm ? I2S_NUM_0 : I2S_NUM_AUTO, I2S_ROLE_MASTER);
     channel.dma_frame_num = DMA_FRAMES;
     esp_err_t err = i2s_new_channel(&channel, NULL, &rx);
     if (err != ESP_OK) {
         return err;
     }
 
-    const i2s_std_config_t config = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED, .bclk = sck, .ws = ws, .dout = I2S_GPIO_UNUSED, .din = sd,
-        },
-    };
-    err = i2s_channel_init_std_mode(rx, &config);
+    if (pdm) {
+        const i2s_pdm_rx_config_t config = {
+            .clk_cfg = I2S_PDM_RX_CLK_DEFAULT_CONFIG(sample_rate),
+            // The default mono slot is the left slot selected by the grounded L/R pin.
+            .slot_cfg = I2S_PDM_RX_SLOT_PCM_FMT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+            .gpio_cfg = { .clk = clk, .din = data },
+        };
+        err = i2s_channel_init_pdm_rx_mode(rx, &config);
+    } else {
+        const i2s_std_config_t config = {
+            .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
+            .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
+            .gpio_cfg = {
+                .mclk = I2S_GPIO_UNUSED, .bclk = clk, .ws = ws, .dout = I2S_GPIO_UNUSED, .din = data,
+            },
+        };
+        err = i2s_channel_init_std_mode(rx, &config);
+    }
     if (err == ESP_OK) {
-        err = gpio_set_pull_mode(sd, GPIO_PULLDOWN_ONLY);
+        err = gpio_set_pull_mode(data, GPIO_PULLDOWN_ONLY);
     }
     if (err == ESP_OK) {
         capture_lock = xSemaphoreCreateMutexStatic(&capture_lock_storage);
@@ -164,6 +185,8 @@ esp_err_t toy_i2s_mic_init(int sd, int ws, int sck, uint32_t sample_rate)
     }
     if (err == ESP_OK) {
         sample_rate_hz = sample_rate;
+        pdm_input = pdm;
+        warmup_frames = pdm ? DMA_FRAMES : 0;
         TaskHandle_t task = xTaskCreateStatic(sample_task, "mic_rx", SAMPLER_STACK_BYTES, NULL, SAMPLER_PRIORITY,
                                               sampler_stack, &sampler_task_storage);
         if (task) {
@@ -191,6 +214,16 @@ esp_err_t toy_i2s_mic_init(int sd, int ws, int sck, uint32_t sample_rate)
     return err;
 }
 
+esp_err_t toy_i2s_mic_init(int sd, int ws, int sck, uint32_t sample_rate)
+{
+    return init_microphone(sd, ws, sck, sample_rate, false);
+}
+
+esp_err_t toy_i2s_mic_init_pdm(int data, int clk, uint32_t sample_rate)
+{
+    return init_microphone(data, I2S_GPIO_UNUSED, clk, sample_rate, true);
+}
+
 // The capture lock also serializes clock transitions with the nonblocking DMA read.
 static esp_err_t set_clock(bool running)
 {
@@ -200,7 +233,7 @@ static esp_err_t set_clock(bool running)
     const esp_err_t result = running ? i2s_channel_enable(rx) : i2s_channel_disable(rx);
     if (result == ESP_OK) {
         clock_running = running;
-        // One DMA block covers the INMP441's 2^14 SCK cycles of standby recovery.
+        // Discard the first block after resume. This covers the INMP441's 2^14 SCK cycles of recovery.
         warmup_frames = running ? DMA_FRAMES : 0;
         if (airflow.enabled) {
             reset_airflow_metrics(atomic_load_explicit(&dma_overruns, memory_order_relaxed));
@@ -324,7 +357,7 @@ esp_err_t toy_i2s_mic_record_end(void)
     return result;
 }
 
-static void capture_frames(const int32_t *samples, size_t count)
+static void capture_frames(size_t first, size_t count)
 {
     if (!capture_remaining) {
         return;
@@ -337,9 +370,9 @@ static void capture_frames(const int32_t *samples, size_t count)
         return;
     }
 
-    // INMP441 sends 24 valid bits followed by eight unused clocks in the left slot.
+    // The Philips I²S input has 24 native bits, and PDM-to-PCM has 16 bits plus a zero low byte.
     for (size_t i = 0; i < take; ++i) {
-        const uint32_t sample = (uint32_t)samples[2 * i] >> 8;
+        const uint32_t sample = (uint32_t)left_sample(first + i) >> 8;
         uint8_t *pcm = capture_block + i * TOY_I2S_MIC_PCM_BYTES;
         pcm[0] = sample;
         pcm[1] = sample >> 8;
@@ -357,11 +390,12 @@ static void capture_frames(const int32_t *samples, size_t count)
 static size_t drain_dma(void)
 {
     size_t got = 0;
+    const size_t frame_bytes = pdm_input ? sizeof(frames.mono_samples[0]) : 2 * sizeof(frames.stereo_words[0]);
+    const size_t read_bytes = READ_FRAMES * frame_bytes;
     // A nonblocking read may return a partial DMA buffer and ESP_ERR_TIMEOUT.
-    const esp_err_t result = i2s_channel_read(rx, frames, sizeof(frames), &got, 0);
+    const esp_err_t result = i2s_channel_read(rx, &frames, read_bytes, &got, 0);
     check_capture_dma();
-    if ((result != ESP_OK && result != ESP_ERR_TIMEOUT) || got > sizeof(frames) ||
-        got % (2 * sizeof(frames[0])) != 0) {
+    if ((result != ESP_OK && result != ESP_ERR_TIMEOUT) || got > read_bytes || got % frame_bytes != 0) {
         ++stats.read_errors;
         if (airflow.enabled) {
             reset_airflow_metrics(atomic_load_explicit(&dma_overruns, memory_order_relaxed));
@@ -371,14 +405,13 @@ static size_t drain_dma(void)
         }
         return 0;
     }
-    const size_t read_frames = got / (2 * sizeof(frames[0]));
+    const size_t read_frames = got / frame_bytes;
     const uint64_t batch_end_us = airflow.enabled && read_frames ? (uint64_t)esp_timer_get_time() : 0;
     const size_t skip = read_frames < warmup_frames ? read_frames : warmup_frames;
     warmup_frames -= skip;
-    const int32_t *samples = frames + 2 * skip;
     const size_t count = read_frames - skip;
     if (count != 0) {
-        capture_frames(samples, count);
+        capture_frames(skip, count);
     }
     if (airflow.enabled) {
         const uint32_t dma_epoch = atomic_load_explicit(&dma_overruns, memory_order_relaxed);
@@ -386,12 +419,12 @@ static size_t drain_dma(void)
             // Discard the batch in which the DMA stream may have jumped.
             reset_airflow_metrics(dma_epoch);
         } else {
-            sample_airflow_metrics(samples, count, batch_end_us);
+            sample_airflow_metrics(skip, count, batch_end_us);
         }
     }
     stats.samples += count;
     for (size_t i = 0; i < count; ++i) {
-        const int32_t sample = samples[2 * i];  // Left slot, selected by L/R tied low.
+        const int32_t sample = left_sample(skip + i);
         stats.nonzero += ((uint32_t)sample >> 8) != 0;
         const int32_t pcm16 = sample >> 16;
         const uint16_t amplitude = pcm16 < 0 ? -pcm16 : pcm16;
@@ -399,7 +432,7 @@ static size_t drain_dma(void)
             stats.peak = amplitude;
         }
     }
-    return got;
+    return read_frames;
 }
 
 static void sample_task(void *arg)
@@ -418,9 +451,9 @@ static void sample_task(void *arg)
             const TickType_t ticks = remaining_us > 0 ? pdMS_TO_TICKS((remaining_us + 999) / 1000) : 0;
             wait = ticks > 0 ? ticks : 1;
         }
-        const size_t got = running ? drain_dma() : 0;
+        const size_t read_frames = running ? drain_dma() : 0;
         xSemaphoreGive(capture_lock);
-        if (got < sizeof(frames)) {
+        if (read_frames < READ_FRAMES) {
             // IDF invokes on_recv before enqueueing the DMA buffer. An unpinned worker may wake
             // before it is available, so keep a bounded wait while the clock runs.
             ulTaskNotifyTake(pdTRUE, wait);

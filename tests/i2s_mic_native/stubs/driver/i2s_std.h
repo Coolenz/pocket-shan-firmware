@@ -8,7 +8,7 @@
 
 typedef struct mic_test_channel *i2s_chan_handle_t;
 typedef struct { size_t size; } i2s_event_data_t;
-typedef struct { unsigned dma_frame_num; } i2s_chan_config_t;
+typedef struct { int port; unsigned dma_frame_num; } i2s_chan_config_t;
 typedef struct {
     struct { uint32_t sample_rate; } clk_cfg;
     struct { unsigned data_width, mode; bool philips; } slot_cfg;
@@ -19,12 +19,13 @@ typedef struct {
     bool (*on_recv_q_ovf)(i2s_chan_handle_t, i2s_event_data_t *, void *);
 } i2s_event_callbacks_t;
 
-#define I2S_NUM_AUTO 0
+#define I2S_NUM_AUTO (-1)
+#define I2S_NUM_0 0
 #define I2S_ROLE_MASTER 0
 #define I2S_GPIO_UNUSED (-1)
 #define I2S_DATA_BIT_WIDTH_32BIT 32
 #define I2S_SLOT_MODE_STEREO 2
-#define I2S_CHANNEL_DEFAULT_CONFIG(port, mode) ((i2s_chan_config_t){0})
+#define I2S_CHANNEL_DEFAULT_CONFIG(number, mode) ((i2s_chan_config_t){.port = (number)})
 #define I2S_STD_CLK_DEFAULT_CONFIG(rate) {rate}
 #define I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(width, slot) {width, slot, true}
 

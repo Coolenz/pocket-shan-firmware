@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "driver/i2s_pdm.h"
 #include "driver/i2s_std.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
@@ -24,14 +25,16 @@ static unsigned notifications;
 static bool in_worker, in_isr;
 static enum init_failure init_failure;
 static unsigned disables, channel_deletes, reads;
-static bool clock_retry_test;
+static bool clock_retry_test, pdm_test;
 static unsigned enable_attempts, disable_attempts, fail_enables, fail_disables;
 static bool fifo_full, fifo_short_send, fifo_reader_waiting, fail_read, misalign_read;
 static size_t available_frames, next_frame;
 static uint64_t clock_us;
 static int32_t dma_words[2 * BURST_FRAMES];
+static int16_t dma_pdm[BURST_FRAMES];
 static jmp_buf stopped;
 static void run_board_step(TickType_t ticks);
+static void run_pdm_step(void);
 
 int64_t esp_timer_get_time(void)
 {
@@ -53,24 +56,35 @@ void mic_test_warn(const char *tag, const char *format, ...)
 
 esp_err_t gpio_set_pull_mode(int pin, int mode)
 {
-    assert(pin == 4 && mode == GPIO_PULLDOWN_ONLY);
+    assert(pin == (pdm_test ? 8 : 4) && mode == GPIO_PULLDOWN_ONLY);
     return ESP_OK;
 }
 
 esp_err_t i2s_new_channel(const i2s_chan_config_t *config, i2s_chan_handle_t *tx, i2s_chan_handle_t *rx)
 {
     assert(config->dma_frame_num == DMA_FRAMES && tx == NULL);
+    assert(config->port == (pdm_test ? I2S_NUM_0 : I2S_NUM_AUTO));
     *rx = &channel;
     return ESP_OK;
 }
 
 esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t handle, const i2s_std_config_t *config)
 {
-    assert(handle == &channel);
+    assert(!pdm_test && handle == &channel);
     assert(config->clk_cfg.sample_rate == 48000);
     assert(config->slot_cfg.philips && config->slot_cfg.data_width == 32 &&
            config->slot_cfg.mode == I2S_SLOT_MODE_STEREO);
     assert(config->gpio_cfg.din == 4 && config->gpio_cfg.bclk == 5 && config->gpio_cfg.ws == 6);
+    return ESP_OK;
+}
+
+esp_err_t i2s_channel_init_pdm_rx_mode(i2s_chan_handle_t handle, const i2s_pdm_rx_config_t *config)
+{
+    assert(pdm_test && handle == &channel);
+    assert(config->clk_cfg.sample_rate == 48000 && config->clk_cfg.downsampling == I2S_PDM_DSR_8S);
+    assert(config->slot_cfg.data_width == 16 && config->slot_cfg.mode == I2S_SLOT_MODE_MONO);
+    assert(config->slot_cfg.mask == I2S_PDM_SLOT_LEFT);
+    assert(config->gpio_cfg.din == 8 && config->gpio_cfg.clk == 9);
     return ESP_OK;
 }
 
@@ -129,11 +143,16 @@ esp_err_t i2s_channel_read(i2s_chan_handle_t handle, void *output, size_t size, 
         fail_read = false;
         return ESP_FAIL;
     }
-    const size_t stride = 2 * sizeof(dma_words[0]);
+    const size_t stride = pdm_test ? sizeof(dma_pdm[0]) : 2 * sizeof(dma_words[0]);
     const size_t capacity = size / stride;
     const size_t samples = available_frames < capacity ? available_frames : capacity;
     *read = samples * stride;
-    memcpy(output, dma_words + 2 * next_frame, *read);
+    if (pdm_test) {
+        assert(capacity == 3 * DMA_FRAMES);
+        memcpy(output, dma_pdm + next_frame, *read);
+    } else {
+        memcpy(output, dma_words + 2 * next_frame, *read);
+    }
     available_frames -= samples;
     next_frame += samples;
     ++reads;
@@ -259,7 +278,11 @@ uint32_t ulTaskNotifyTake(BaseType_t clear, TickType_t ticks)
     }
     if (!notifications) {
         in_worker = false;
-        run_board_step(ticks);
+        if (pdm_test) {
+            run_pdm_step();
+        } else {
+            run_board_step(ticks);
+        }
         in_worker = true;
         // A finite active wait can expire without a notification. Standby cannot.
         assert(ticks != portMAX_DELAY || notifications > 0);
@@ -317,6 +340,49 @@ static toy_i2s_mic_airflow_metrics_t expect_airflow_window(uint32_t sequence, bo
     assert(metrics.sequence == sequence && metrics.available == available);
     if (!available) assert(metrics.low == 0 && metrics.total == 0);
     return metrics;
+}
+
+static void receive_mono_pdm(const int16_t *pattern, size_t pattern_count, size_t count)
+{
+    assert(!available_frames && count <= BURST_FRAMES);
+    for (size_t i = 0; i < count; ++i) {
+        dma_pdm[i] = pattern[i % pattern_count];
+    }
+    clock_us += count * UINT64_C(1000000) / 48000;
+    next_frame = 0;
+    available_frames = count;
+}
+
+static void run_pdm_step(void)
+{
+    const int16_t stabilization[] = { 23 };
+    const int16_t signed_samples[] = { 0x1234, -2, INT16_MIN, INT16_MAX };
+    const uint8_t expected[] = {
+        0x00, 0x34, 0x12, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x80, 0x00, 0xff, 0x7f,
+    };
+    switch (next_step++) {
+    case 0:
+        assert(toy_i2s_mic_record_begin(4) == ESP_OK);
+        toy_i2s_mic_enable_airflow_metrics();
+        receive_mono_pdm(stabilization, 1, DMA_FRAMES);
+        break;
+    case 1:
+        assert(toy_i2s_mic_stats().samples == 0);
+        receive_mono_pdm(signed_samples, 4, 2 * DMA_FRAMES);
+        break;
+    case 2: {
+        uint8_t bytes[sizeof(expected)];
+        assert(toy_i2s_mic_record_read(bytes, 4, 0) == 4);
+        assert(memcmp(bytes, expected, sizeof(bytes)) == 0);
+        assert(toy_i2s_mic_record_end() == ESP_OK);
+        const toy_i2s_mic_stats_t stats = toy_i2s_mic_stats();
+        assert(stats.samples == 2 * DMA_FRAMES && stats.nonzero == stats.samples && stats.peak == 32768);
+        assert(expect_airflow_window(1, true).total > 0);
+        longjmp(stopped, 1);
+    }
+    default:
+        assert(false);
+    }
 }
 
 static void receive_airflow_tone(size_t period, size_t frames)
@@ -655,7 +721,8 @@ int main(int argc, char *argv[])
 {
     assert(argc < 3);
     clock_retry_test = argc == 2 && strcmp(argv[1], "clock-retry") == 0;
-    if (argc == 2 && !clock_retry_test) {
+    pdm_test = argc == 2 && strcmp(argv[1], "pdm") == 0;
+    if (argc == 2 && !clock_retry_test && !pdm_test) {
         if (strcmp(argv[1], "enable") == 0) init_failure = CLOCK_FAILURE;
         else if (strcmp(argv[1], "callback") == 0) init_failure = CALLBACK_FAILURE;
         else {
@@ -673,14 +740,17 @@ int main(int argc, char *argv[])
     }
 
     assert(toy_i2s_mic_record_begin(1) == ESP_ERR_INVALID_STATE);
-    assert(toy_i2s_mic_init(4, 6, 5, 48000) == ESP_OK);
+    assert((pdm_test ? toy_i2s_mic_init_pdm(8, 9, 48000) : toy_i2s_mic_init(4, 6, 5, 48000)) == ESP_OK);
     assert(worker && channel.running);
     if (setjmp(stopped) == 0) {
         in_worker = true;
         worker->entry(worker->arg);
         assert(false);
     }
-    if (clock_retry_test) {
+    if (pdm_test) {
+        assert(next_step == 3);
+        puts("PDM mono input, signed PCM16 in the PCM24 transport, and airflow metrics passed");
+    } else if (clock_retry_test) {
         assert(next_step == 12);
         puts("I2S standby and resume retry after failures, with bounded wakeups and uninterrupted recording");
     } else {

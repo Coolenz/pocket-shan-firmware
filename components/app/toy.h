@@ -37,6 +37,7 @@ typedef struct {
     uint32_t activity_at;
     uint32_t count;
     uint8_t calibration_brightness;
+    toy_rgb_t calibration_color;
     int32_t calibration_sum;
     uint16_t calibration_count;
     uint32_t calibration_sample_ms;
@@ -67,6 +68,7 @@ typedef struct {
     bool feed_waiting;
     uint32_t feed_wait_at;
     bool recording, capturing;
+    uint32_t capture_started_at;
     toy_rgb_t recording_color;
     uint16_t recording_brightness_q8;
     uint32_t recording_level_q8;

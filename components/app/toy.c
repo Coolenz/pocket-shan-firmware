@@ -1,11 +1,12 @@
 #include "toy.h"
+#include "interaction_profile.h"
 
 #include <limits.h>
 #include <stddef.h>
 #include <string.h>
 
 enum { FLOW_THRESHOLD_PA = 20, FLOW_VALID_MS = 500, FLOW_SAMPLE_GAP_MS = 80,
-       FEED_TIMEOUT_MS = 15000, STANDBY_MS = 60000,
+       FEED_TIMEOUT_MS = 15000, STANDBY_MS = TOY_V7_CONTROLS ? 10000 : 60000,
        GUIDE_CALIBRATION_MS = 2000, GUIDE_INHALE_MS = 4000,
        GUIDE_FINITE_ROUNDS = 3, GUIDE_COMPLETE_MS = 3000 };
 enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
@@ -13,10 +14,11 @@ enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
        MIC_AIRFLOW_LOW_PERCENT = 30, MIC_AIRFLOW_WINDOW_MS = 20, MIC_AIRFLOW_FRESH_MS = 60,
        MIC_AIRFLOW_SETTLE_MS = 240 };
 enum { HAPTIC_SHORT_MS = 100, HAPTIC_LONG_MS = 200, HAPTIC_GAP_MS = 80 };
-enum { REMINDER_ON_MS = 500, REMINDER_PERIOD_MS = 2 * REMINDER_ON_MS,
-       REMINDER_DURATION_MS = 4 * REMINDER_PERIOD_MS };
+enum { REMINDER_ON_MS = TOY_V7_CONTROLS ? 2000 : 500, REMINDER_PERIOD_MS = 2 * REMINDER_ON_MS,
+       REMINDER_DURATION_MS = 4000 };
 enum { BREATH_LIGHT_RISE_MS = 1000, BREATH_LIGHT_PERIOD_MS = 2 * BREATH_LIGHT_RISE_MS };
-enum { GUIDE_LIGHT_MIN = 0, LIGHT_MAX = 100 };
+enum { GUIDE_LIGHT_MIN = TOY_V7_CONTROLS ? 20 : 0, LIGHT_MAX = 100,
+       POCKET_IDLE_LIGHT = 20, POCKET_RECORD_MAX = 60 };
 enum { SQUEEZE_LIGHT_LEVEL = 20, SQUEEZE_RELEASE_MS = 2000 };
 enum { RECORD_LEVEL_QUIET = 104, RECORD_LEVEL_MAX = 1536, RECORD_FILTER_SCALE = 256,
        RECORD_LIGHT_RISE_DIVISOR = 8, RECORD_LIGHT_FALL_DIVISOR = 12 };
@@ -70,11 +72,11 @@ static uint32_t squeeze_release_age(const toy_t *toy, uint32_t now)
     return min_u32(now - toy->release_at, SQUEEZE_RELEASE_MS);
 }
 
-static uint8_t breath_light(uint32_t elapsed, uint8_t minimum)
+static uint8_t breath_light(uint32_t elapsed, uint8_t minimum, uint8_t maximum)
 {
     const uint32_t pulse = elapsed % BREATH_LIGHT_PERIOD_MS;
     const uint32_t rise = pulse <= BREATH_LIGHT_RISE_MS ? pulse : BREATH_LIGHT_PERIOD_MS - pulse;
-    return blend(minimum, LIGHT_MAX, rise, BREATH_LIGHT_RISE_MS);
+    return blend(minimum, maximum, rise, BREATH_LIGHT_RISE_MS);
 }
 
 static bool reminder_active(const toy_t *toy, uint32_t now)
@@ -201,6 +203,7 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, bool finite, uint
     toy->mic_airflow_threshold = 0;
     toy->mic_airflow_calibrated = false;
     toy->calibration_brightness = brightness(toy, now);
+    toy->calibration_color = toy_light_color(toy, now);
     toy->emotion_pulse = false;
     toy->squeeze_light_suppressed = false;
     toy->reminder = false;
@@ -269,7 +272,7 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
     toy->emotion = emotion;
     toy->valence = valence;
     toy->arousal = arousal;
-    if ((emotion_changed || light_changed) && toy->phase == TOY_IDLE && !toy->recording &&
+    if (!TOY_V7_CONTROLS && (emotion_changed || light_changed) && toy->phase == TOY_IDLE && !toy->recording &&
         !toy->feed_waiting && !reminder_active(toy, now)) {
         toy->emotion_pulse = true;
         toy->emotion_pulse_at = now;
@@ -333,6 +336,7 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
     }
     toy->capturing = capturing;
     if (capturing) {
+        toy->capture_started_at = now;
         toy->recording_level_q8 = 0;
         toy->recording_brightness_q8 = 0;
         clear_haptics(toy);
@@ -670,8 +674,11 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
             const uint32_t pulse = (now - toy->feed_wait_at) % 2000;
             return blend(20, 12, pulse <= 1000 ? pulse : 2000 - pulse, 1000);
         }
+        if (TOY_V7_CONTROLS) {
+            return POCKET_IDLE_LIGHT;
+        }
         if (toy->emotion_pulse && now - toy->emotion_pulse_at < BREATH_LIGHT_PERIOD_MS) {
-            return breath_light(now - toy->emotion_pulse_at, GUIDE_LIGHT_MIN);
+            return breath_light(now - toy->emotion_pulse_at, GUIDE_LIGHT_MIN, LIGHT_MAX);
         }
         if (toy->squeeze_light_suppressed) {
             return 0;
@@ -695,6 +702,10 @@ bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)
 {
     const bool motor = motor_on(toy);
     if (toy->capturing) {
+        if (TOY_V7_CONTROLS) {
+            const uint8_t light = breath_light(now - toy->capture_started_at, POCKET_IDLE_LIGHT, POCKET_RECORD_MAX);
+            return (bsp_outputs_t){255, 255, 255, light, 100, motor};
+        }
         const toy_rgb_t color = toy->recording_color;
         const uint8_t light = (toy->recording_brightness_q8 + RECORD_FILTER_SCALE / 2) / RECORD_FILTER_SCALE;
         return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2], light, 100, motor};
@@ -702,7 +713,8 @@ bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)
     const uint32_t release_age = squeeze_release_age(toy, now);
     const uint8_t grip = toy->squeeze ? toy->squeeze :
         blend(toy->release_squeeze, 0, release_age, SQUEEZE_RELEASE_MS);
-    const toy_rgb_t color = toy_light_color(toy, now);
+    const toy_rgb_t color = TOY_V7_CONTROLS && toy->phase == TOY_CALIBRATE ?
+        toy->calibration_color : toy_light_color(toy, now);
     const uint8_t halo = blend(30, 100, grip, 100);
     return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2], brightness(toy, now), halo, motor};
 }

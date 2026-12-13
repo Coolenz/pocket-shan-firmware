@@ -1,0 +1,11 @@
+<resources>
+    <style name="PocketBase" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F8F7F2</item>
+        <item name="android:colorAccent">#196C5D</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F8F7F2</item>
+        <item name="android:navigationBarColor">#173F37</item>
+    </style>
+    <style name="Pocket" parent="PocketBase" />
+</resources>

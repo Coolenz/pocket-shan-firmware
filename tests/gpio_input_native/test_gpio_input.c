@@ -16,7 +16,7 @@ esp_err_t gpio_config(const gpio_config_t *config)
 
 int gpio_get_level(int pin)
 {
-    assert(pin == 9 || pin == 13);
+    assert(pin == 9 || pin == 13 || pin == 41);
     return gpio_level[pin];
 }
 
@@ -48,6 +48,31 @@ static void test_nose_bounce_and_release(void)
     set_level(&button, 0, 260, false);
     set_level(&button, 0, 295, true);
     assert(!toy_gpio_input_active(&button));
+}
+
+static void test_sw4_active_low_double_tap(void)
+{
+    toy_gpio_input_t button = {0};
+    assert(toy_gpio_input_init(&button, 41, true, 20, TOY_GPIO_ACTIVE_LOW) == ESP_OK);
+    assert(last_config.pin_bit_mask == (UINT64_C(1) << 41));
+    assert(last_config.pull_up_en == GPIO_PULLUP_ENABLE && last_config.pull_down_en == GPIO_PULLDOWN_DISABLE);
+    for (unsigned now = 0; now < 100; now += 20) {
+        set_level(&button, 0, now, false);  // Held during boot cannot confirm deletion.
+        assert(!toy_gpio_input_active(&button));
+    }
+    for (unsigned start = 100; start <= 300; start += 200) {
+        set_level(&button, 1, start, false);
+        set_level(&button, 1, start + 20, false);
+        assert(button.ready && !toy_gpio_input_active(&button));
+        set_level(&button, 0, start + 40, false);
+        set_level(&button, 1, start + 45, false);
+        set_level(&button, 0, start + 50, false);
+        set_level(&button, 0, start + 70, true);
+        assert(toy_gpio_input_active(&button));
+        set_level(&button, 1, start + 100, false);
+        set_level(&button, 1, start + 120, true);
+        assert(!toy_gpio_input_active(&button));
+    }
 }
 
 static void test_airflow_with_inverted_polarity_and_clock_wrap(void)
@@ -173,6 +198,7 @@ static void test_runtime_gap_preserves_stable_level(int pin, bool active, uint16
 int main(void)
 {
     test_nose_bounce_and_release();
+    test_sw4_active_low_double_tap();
     test_airflow_with_inverted_polarity_and_clock_wrap();
     test_startup_learns_inputs_independently();
     test_fixed_polarity_ignores_held_boot_input(TOY_GPIO_ACTIVE_HIGH);
