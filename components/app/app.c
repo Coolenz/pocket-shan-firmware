@@ -452,7 +452,8 @@ static void publish_led_settings(uint32_t token, uint8_t result)
         return;
     }
     const led_settings_t *active = &led_state.active;
-    const uint8_t flags = (led_state.preview_session ? 1u : 0u) | (led_state.stored ? 2u : 0u);
+    // 0015 bit 2 advertises hold-to-record independently of the lamp layout.
+    const uint8_t flags = 4u | (led_state.preview_session ? 1u : 0u) | (led_state.stored ? 2u : 0u);
     uint8_t packet[WIRE_LED_SETTINGS_LEN] = {WIRE_VERSION, count, flags, result};
     write_u32(packet + 4, token);
     packet[8] = active->layout;
@@ -646,7 +647,7 @@ static void publish_guide(const toy_t *toy)
     static uint8_t previous[3];
     const bool running = guide_active(toy);
     const uint8_t mask = ((1u << TOY_GUIDE_COUNT) - 1) | WIRE_GUIDE_FINITE_SUPPORTED |
-                         (running && toy->guide_finite ? WIRE_GUIDE_FINITE_RUNNING : 0);
+                         (running && toy->guide_mode == GUIDE_THREE_ROUNDS ? WIRE_GUIDE_FINITE_RUNNING : 0);
     const uint8_t packet[sizeof(previous)] = {WIRE_VERSION, mask, running ? toy->guide_preset : UINT8_MAX};
     if (memcmp(previous, packet, sizeof(packet)) != 0) {
         memcpy(previous, packet, sizeof(packet));
@@ -916,7 +917,7 @@ static void run_toy(void *arg)
         last_airflow = input.airflow_active;
         nose_gesture_t gesture = NOSE_NO_GESTURE;
         if (delete_was_waiting || clip_delete.state == CLIP_DELETE_WAITING) {
-            // Clear both a held edge and a released tap awaiting double-click disambiguation.
+            // The delete confirmation exclusively owns the button.
             nose = (nose_t){.mode = nose.mode};
             const bool idle = toy.phase == TOY_IDLE && !toy.recording;
             if (clip_delete_confirm(&clip_delete, now, connectivity_ble_control_session(), idle, input.nose_down)) {
@@ -932,17 +933,17 @@ static void run_toy(void *arg)
             gesture = nose_gesture(&nose, input.nose_pressed && !nose_mode_changed, input.nose_down, now);
         }
         publish_clip_delete();
-        if (gesture == NOSE_LONG_PRESS || gesture == NOSE_DOUBLE_PRESS ||
-            (TOY_V7_CONTROLS && gesture == NOSE_SHORT_PRESS && nose.mode != NOSE_IDLE)) {
-            if (toy.recording) {
-                stop_recording();
-            } else if (toy.phase != TOY_IDLE) {
+        if (gesture == NOSE_RECORD_RELEASE) {
+            stop_recording();
+        } else if (gesture == NOSE_SHORT_PRESS || gesture == NOSE_LONG_PRESS) {
+            if (toy.phase != TOY_IDLE) {
                 stop_guide(&toy, now, &poll, &stopped);
-            } else {
+            } else if (gesture == NOSE_LONG_PRESS) {
                 start_recording(&toy, 0, now, may_start);
+                nose.recording_held = toy.recording;
+            } else if (may_start) {
+                toy_start_nose_guide(&toy, now);
             }
-        } else if (gesture == NOSE_SHORT_PRESS && may_start) {
-            toy_start(&toy, now);
         }
         nose_set_mode(&nose, nose_mode(&toy));
         // Complete a physical recording gesture before applying a queued feed result in this tick.

@@ -8,7 +8,7 @@
 enum { FLOW_THRESHOLD_PA = 20, FLOW_VALID_MS = 500, FLOW_SAMPLE_GAP_MS = 80,
        FEED_TIMEOUT_MS = 15000, STANDBY_MS = TOY_V7_CONTROLS ? 10000 : 60000,
        GUIDE_CALIBRATION_MS = 2000, GUIDE_INHALE_MS = 4000,
-       GUIDE_FINITE_ROUNDS = 3, GUIDE_COMPLETE_MS = 3000 };
+       GUIDE_FINITE_ROUNDS = 3, GUIDE_NOSE_ROUNDS = 25, GUIDE_COMPLETE_MS = 3000 };
 enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
        MIC_AIRFLOW_MIN_THRESHOLD = 80, MIC_AIRFLOW_BASELINE_GAIN = 3, MIC_AIRFLOW_MARGIN = 24,
        MIC_AIRFLOW_LOW_PERCENT = 30, MIC_AIRFLOW_WINDOW_MS = 20, MIC_AIRFLOW_FRESH_MS = 60,
@@ -185,13 +185,13 @@ static void enter(toy_t *toy, toy_phase_t phase, uint32_t at, uint32_t now)
     }
 }
 
-static bool start_guide(toy_t *toy, toy_guide_preset_t preset, bool finite, uint32_t now)
+static bool start_guide(toy_t *toy, toy_guide_preset_t preset, toy_guide_mode_t mode, uint32_t now)
 {
     if ((unsigned)preset >= TOY_GUIDE_COUNT || toy->phase != TOY_IDLE || toy->recording) {
         return false;
     }
     toy->guide_preset = preset;
-    toy->guide_finite = finite;
+    toy->guide_mode = mode;
     toy->count = 0;
     toy->pressure_valid = false;
     toy->peak_valid = false;
@@ -215,12 +215,18 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, bool finite, uint
 
 bool toy_start_preset(toy_t *toy, toy_guide_preset_t preset, uint32_t now)
 {
-    return start_guide(toy, preset, false, now);
+    return start_guide(toy, preset, GUIDE_CONTINUOUS, now);
 }
 
 bool toy_start_three_rounds(toy_t *toy, toy_guide_preset_t preset, uint32_t now)
 {
-    return start_guide(toy, preset, true, now);
+    return start_guide(toy, preset, GUIDE_THREE_ROUNDS, now);
+}
+
+bool toy_start_nose_guide(toy_t *toy, uint32_t now)
+{
+    // 25 complete 4-2-6 cycles after the initial two-second calibration.
+    return start_guide(toy, TOY_GUIDE_426, GUIDE_NOSE, now);
 }
 
 void toy_start(toy_t *toy, uint32_t now)
@@ -488,7 +494,7 @@ static void sample_exhale_window(toy_t *toy, const bsp_inputs_t *input, uint32_t
 
 static void return_to_idle(toy_t *toy, uint32_t now)
 {
-    toy->guide_finite = false;
+    toy->guide_mode = GUIDE_CONTINUOUS;
     toy->reminder = false;
     toy->pressure_valid = false;
     toy->peak_valid = false;
@@ -532,7 +538,7 @@ bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
 
 static void step_after_breath(toy_t *toy, uint32_t end, uint32_t now)
 {
-    if (toy->guide_finite && toy->count >= GUIDE_FINITE_ROUNDS) {
+    if (toy->guide_mode == GUIDE_THREE_ROUNDS && toy->count >= GUIDE_FINITE_ROUNDS) {
         // Give the completion display its full interval even if the phase poll was late.
         enter(toy, TOY_COMPLETE, now, now);
     } else {
@@ -570,6 +576,10 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
         enter(toy, TOY_EXHALE, end, now);
         break;
     case TOY_EXHALE:
+        if (toy->guide_mode == GUIDE_NOSE && toy->count + 1 == GUIDE_NOSE_ROUNDS) {
+            // This tick already sampled airflow. Settle the final breath and give the usual two stop pulses.
+            return toy_stop(toy, NULL, now, breath);
+        }
         complete_exhale(toy, breath);
         haptic(toy, now, HAPTIC_SHORT_MS, false);
         if (guide_timing[toy->guide_preset].rest_ms) {

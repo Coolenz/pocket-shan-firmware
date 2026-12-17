@@ -31,7 +31,9 @@ static void test_nose_hold_deadline(void)
             assert(nose_gesture(&nose, true, true, first) == NOSE_NO_GESTURE);
             assert(nose_gesture(&nose, false, true, first + deadline - 20) == NOSE_NO_GESTURE);
             assert(nose_gesture(&nose, false, false, first + duration) ==
-                   (duration < deadline ? NOSE_SHORT_PRESS : NOSE_LONG_PRESS));
+                   (modes[i] == NOSE_RECORDING ? NOSE_NO_GESTURE :
+                    duration < deadline ? NOSE_SHORT_PRESS :
+                    modes[i] == NOSE_IDLE ? NOSE_NO_GESTURE : NOSE_LONG_PRESS));
         }
     }
 }
@@ -187,6 +189,42 @@ static void test_timestamped_sample_when_stopping(void)
         }
         assert(toy.phase == TOY_IDLE && toy.haptic_count == 4);
     }
+}
+
+static void test_five_minute_nose_guide(void)
+{
+    const uint32_t start = UINT32_MAX - 90000;
+    const bsp_inputs_t quiet = {0};
+    toy_t toy;
+    toy_breath_t report;
+    toy_init(&toy, start);
+    assert(toy_start_nose_guide(&toy, start));
+    unsigned reports = 0;
+    for (uint32_t elapsed = 0; elapsed <= 302300; elapsed += 20) {
+        const uint32_t now = start + elapsed;
+        if (toy_step(&toy, &quiet, now, &report)) {
+            ++reports;
+            assert(report.count == reports && !report.valid);
+            assert(elapsed == 2000 + 12000 * reports && report.completed_at == now);
+        }
+        if (elapsed < 302000) {
+            assert(toy.phase != TOY_IDLE && toy.guide_mode == GUIDE_NOSE);
+        } else {
+            assert(toy.phase == TOY_IDLE && reports == 25 && toy.count == 25);
+            const uint32_t stop_ms = elapsed - 302000;
+            assert(toy_outputs(&toy, now).motor == (stop_ms < 100 || (stop_ms >= 180 && stop_ms < 280)));
+        }
+    }
+    // A fresh press starts at zero. A manual stop cancels only that session.
+    assert(toy_start_nose_guide(&toy, start + 303000) && toy.count == 0);
+    assert(!toy_stop(&toy, &quiet, start + 304000, &report));
+    assert(toy.phase == TOY_IDLE && toy.count == 0);
+    assert(toy_start_preset(&toy, TOY_GUIDE_426, start + 305000));
+    assert(!toy_start_nose_guide(&toy, start + 305020));
+    for (uint32_t elapsed = 0; elapsed <= 302000; elapsed += 20) {
+        toy_step(&toy, &quiet, start + 305000 + elapsed, &report);
+    }
+    assert(toy.count == 25 && toy.phase == TOY_INHALE);
 }
 
 static void test_breath_count_beyond_legacy_limit(void)
@@ -1365,11 +1403,11 @@ static void test_three_round_guides(void)
         assert(!toy_step(&toy, &quiet, finished + 2999, &report));
         assert(toy.phase == TOY_COMPLETE && toy_remaining(&toy, finished + 2999) == 1);
         assert(!toy_step(&toy, &quiet, finished + 3000, &report));
-        assert(toy.phase == TOY_IDLE && !toy.guide_finite && toy.count == 3);
+        assert(toy.phase == TOY_IDLE && toy.guide_mode == GUIDE_CONTINUOUS && toy.count == 3);
         const bsp_outputs_t idle = toy_outputs(&toy, finished + 3000);
         assert(idle.brightness == 0 && !idle.motor);
         toy_start(&toy, finished + 3020);
-        assert(toy.phase == TOY_CALIBRATE && !toy.guide_finite && toy.count == 0 && toy.guide_preset == TOY_GUIDE_426);
+        assert(toy.phase == TOY_CALIBRATE && toy.guide_mode == GUIDE_CONTINUOUS && toy.count == 0 && toy.guide_preset == TOY_GUIDE_426);
     }
 }
 
@@ -1384,7 +1422,7 @@ static void test_stopping_three_round_guide(void)
         assert(toy_step(&toy, &quiet, now, &report) == (now == 14000 || now == 26000));
     }
     assert(toy_stop(&toy, &quiet, 38000, &report));
-    assert(report.count == 3 && report.completed_at == 38000 && toy.phase == TOY_IDLE && !toy.guide_finite);
+    assert(report.count == 3 && report.completed_at == 38000 && toy.phase == TOY_IDLE && toy.guide_mode == GUIDE_CONTINUOUS);
     assert(!toy_step(&toy, &quiet, 41000, &report) && toy.count == 3);
 
     assert(toy_start_three_rounds(&toy, TOY_GUIDE_46, 50000));
@@ -1396,7 +1434,7 @@ static void test_stopping_three_round_guide(void)
     assert(report.count == 3 && report.completed_at == 82000 && toy_remaining(&toy, 82020) == 3000);
     const uint8_t final_feedback = toy.haptic_count;
     assert(!toy_stop(&toy, &quiet, 82040, &report));
-    assert(toy.phase == TOY_IDLE && !toy.guide_finite && toy.haptic_count == final_feedback);
+    assert(toy.phase == TOY_IDLE && toy.guide_mode == GUIDE_CONTINUOUS && toy.haptic_count == final_feedback);
     assert(!toy_step(&toy, &quiet, 82200, &report) && !toy_outputs(&toy, 82200).motor);
 }
 
@@ -1408,6 +1446,7 @@ int main(void)
     test_breathing();
     test_stop_at_exhale_deadline();
     test_timestamped_sample_when_stopping();
+    test_five_minute_nose_guide();
     test_breath_count_beyond_legacy_limit();
     test_long_exhale_guide();
     test_box_guide();
