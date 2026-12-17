@@ -8,7 +8,7 @@
 enum { FLOW_THRESHOLD_PA = 20, FLOW_VALID_MS = 500, FLOW_SAMPLE_GAP_MS = 80,
        FEED_TIMEOUT_MS = 15000, STANDBY_MS = TOY_V7_CONTROLS ? 10000 : 60000,
        GUIDE_CALIBRATION_MS = 2000, GUIDE_INHALE_MS = 4000,
-       GUIDE_FINITE_ROUNDS = 3, GUIDE_NOSE_ROUNDS = 25, GUIDE_COMPLETE_MS = 3000 };
+       GUIDE_FINITE_ROUNDS = 3, GUIDE_NOSE_MS = 90000, GUIDE_COMPLETE_MS = 3000 };
 enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
        MIC_AIRFLOW_MIN_THRESHOLD = 80, MIC_AIRFLOW_BASELINE_GAIN = 3, MIC_AIRFLOW_MARGIN = 24,
        MIC_AIRFLOW_LOW_PERCENT = 30, MIC_AIRFLOW_WINDOW_MS = 20, MIC_AIRFLOW_FRESH_MS = 60,
@@ -47,10 +47,10 @@ static uint16_t phase_duration(const toy_t *toy)
 {
     switch (toy->phase) {
     case TOY_CALIBRATE: return GUIDE_CALIBRATION_MS;
-    case TOY_INHALE: return GUIDE_INHALE_MS;
-    case TOY_HOLD: return guide_timing[toy->guide_preset].hold_ms;
-    case TOY_EXHALE: return guide_timing[toy->guide_preset].exhale_ms;
-    case TOY_REST: return guide_timing[toy->guide_preset].rest_ms;
+    case TOY_INHALE: return toy->inhale_ms;
+    case TOY_HOLD: return toy->hold_ms;
+    case TOY_EXHALE: return toy->exhale_ms;
+    case TOY_REST: return toy->rest_ms;
     case TOY_COMPLETE: return GUIDE_COMPLETE_MS;
     case TOY_IDLE: return 0;
     }
@@ -65,6 +65,15 @@ static uint32_t min_u32(uint32_t a, uint32_t b)
 static uint8_t blend(uint8_t from, uint8_t to, uint32_t amount, uint32_t duration)
 {
     return (from * (duration - amount) + to * amount) / duration;
+}
+
+static uint8_t guide_light(uint8_t from, uint8_t to, uint32_t age, uint32_t duration)
+{
+    if (!TOY_V7_CONTROLS) return blend(from, to, age, duration);
+    // Smoothstep in Q10. Ease into and out of each turn without overshooting either limit.
+    const uint32_t t = age * 1024 / duration;
+    const uint32_t weight = t * t * (3072 - 2 * t) >> 20;
+    return (from * (1024 - weight) + to * weight + 512) / 1024;
 }
 
 static uint32_t squeeze_release_age(const toy_t *toy, uint32_t now)
@@ -91,6 +100,7 @@ static bool same_color(toy_rgb_t first, toy_rgb_t second)
 
 static toy_rgb_t light_color_target(toy_emotion_t emotion, toy_rgb_t color)
 {
+    if (TOY_V7_CONTROLS) return color;
     // Keep the PRD RGB on the wire. Tune the matching palette color for the LEDs.
     return same_color(color, emotion_defaults[emotion].color) ? emotion_defaults[emotion].light : color;
 }
@@ -142,7 +152,7 @@ static void clear_haptics(toy_t *toy)
 {
     toy->haptic_head = 0;
     toy->haptic_count = 0;
-    if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_GUIDE) {
+    if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_COALESCED) {
         toy->pending_mood_haptic = TOY_MOOD_HAPTIC_NONE;
     }
 }
@@ -164,9 +174,21 @@ static void play_pending_mood_haptic(toy_t *toy, uint32_t now)
 void toy_init(toy_t *toy, uint32_t now)
 {
     *toy = (toy_t){ .guide_preset = TOY_GUIDE_426, .emotion = TOY_CALM,
+                    .settings.preferences = {POCKET_IDLE_LIGHT, 5, GUIDE_LIGHT_MIN, LIGHT_MAX, 4, 2, 6},
+                    .inhale_ms = GUIDE_INHALE_MS, .hold_ms = 2000, .exhale_ms = 6000,
                     .valence = emotion_defaults[TOY_CALM].valence, .arousal = emotion_defaults[TOY_CALM].arousal,
                     .color_from = emotion_defaults[TOY_CALM].light, .color_target = emotion_defaults[TOY_CALM].color,
                     .color_at = now, .phase_at = now, .activity_at = now };
+    for (unsigned i = 0; i < TOY_EMOTION_COUNT; ++i) {
+        toy->settings.palette[i] = emotion_defaults[i].light;
+    }
+    if (TOY_V7_CONTROLS) toy->color_target = toy->color_from;
+}
+
+bool toy_preferences_valid(const toy_preferences_t *p)
+{
+    return p->normal <= 100 && p->standby <= 100 && p->minimum < p->maximum && p->maximum <= 100 &&
+           p->inhale_s >= 1 && p->inhale_s <= 30 && p->hold_s <= 30 && p->exhale_s >= 1 && p->exhale_s <= 30;
 }
 
 static void enter(toy_t *toy, toy_phase_t phase, uint32_t at, uint32_t now)
@@ -175,7 +197,7 @@ static void enter(toy_t *toy, toy_phase_t phase, uint32_t at, uint32_t now)
     toy->phase_at = at;
     toy->flow_source = TOY_FLOW_NONE;
     toy->mic_airflow_active = false;
-    if (phase == TOY_INHALE || phase == TOY_HOLD || phase == TOY_EXHALE) {
+    if ((phase == TOY_INHALE && (!TOY_V7_CONTROLS || toy->count)) || phase == TOY_HOLD || phase == TOY_EXHALE) {
         haptic(toy, now, HAPTIC_SHORT_MS, false);
     }
     if (phase == TOY_EXHALE) {
@@ -192,6 +214,10 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, toy_guide_mode_t 
     }
     toy->guide_preset = preset;
     toy->guide_mode = mode;
+    toy->inhale_ms = GUIDE_INHALE_MS;
+    toy->hold_ms = guide_timing[preset].hold_ms;
+    toy->exhale_ms = guide_timing[preset].exhale_ms;
+    toy->rest_ms = guide_timing[preset].rest_ms;
     toy->count = 0;
     toy->pressure_valid = false;
     toy->peak_valid = false;
@@ -202,11 +228,14 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, toy_guide_mode_t 
     toy->mic_airflow_calibration_sum = 0;
     toy->mic_airflow_threshold = 0;
     toy->mic_airflow_calibrated = false;
-    toy->calibration_brightness = brightness(toy, now);
+    toy->calibration_brightness = TOY_V7_CONTROLS ? toy->settings.preferences.normal : brightness(toy, now);
     toy->calibration_color = toy_light_color(toy, now);
     toy->emotion_pulse = false;
     toy->squeeze_light_suppressed = false;
     toy->reminder = false;
+    if (TOY_V7_CONTROLS) {
+        toy->remind_pending = false;
+    }
     toy->feed_waiting = false;
     clear_haptics(toy);
     enter(toy, TOY_CALIBRATE, now, now);
@@ -225,13 +254,43 @@ bool toy_start_three_rounds(toy_t *toy, toy_guide_preset_t preset, uint32_t now)
 
 bool toy_start_nose_guide(toy_t *toy, uint32_t now)
 {
-    // 25 complete 4-2-6 cycles after the initial two-second calibration.
-    return start_guide(toy, TOY_GUIDE_426, GUIDE_NOSE, now);
+    if (!toy_start(toy, now)) return false;
+    toy->guide_mode = GUIDE_NOSE;
+    toy->nose_started_at = now;
+    return true;
 }
 
-void toy_start(toy_t *toy, uint32_t now)
+bool toy_start(toy_t *toy, uint32_t now)
 {
-    toy_start_preset(toy, TOY_GUIDE_426, now);
+    if (!toy_start_preset(toy, TOY_GUIDE_426, now)) return false;
+    // Freeze the clock for the whole exercise. Saving settings cannot skip a cue mid-phase.
+    const toy_preferences_t *p = &toy->settings.preferences;
+    toy->inhale_ms = p->inhale_s * 1000;
+    toy->hold_ms = p->hold_s * 1000;
+    toy->exhale_ms = p->exhale_s * 1000;
+    // Distinguish custom cycles from 4-2-6 in the live report and the breath archive.
+    toy->guide_preset = TOY_GUIDE_CUSTOM;
+    for (unsigned i = 0; i < TOY_GUIDE_COUNT; ++i) {
+        if (toy->inhale_ms == GUIDE_INHALE_MS && toy->hold_ms == guide_timing[i].hold_ms &&
+            toy->exhale_ms == guide_timing[i].exhale_ms && toy->rest_ms == guide_timing[i].rest_ms) {
+            toy->guide_preset = (toy_guide_preset_t)i;
+            break;
+        }
+    }
+    return true;
+}
+
+static uint32_t nose_remaining_ms(const toy_t *toy, uint32_t now)
+{
+    const uint32_t total = GUIDE_CALIBRATION_MS + GUIDE_NOSE_MS;
+    return total - min_u32(now - toy->nose_started_at, total);
+}
+
+uint16_t toy_nose_seconds_left(const toy_t *toy, uint32_t now)
+{
+    if (toy->guide_mode != GUIDE_NOSE) return 0;
+    // The 90 seconds start once the initial calibration is complete.
+    return (min_u32(nose_remaining_ms(toy, now), GUIDE_NOSE_MS) + 999) / 1000;
 }
 
 static void complete_exhale(toy_t *toy, toy_breath_t *breath)
@@ -253,7 +312,7 @@ void toy_emotion(toy_t *toy, toy_emotion_t emotion, uint32_t now)
         return;
     }
     toy_set_emotion_profile(toy, emotion, emotion_defaults[emotion].valence, emotion_defaults[emotion].arousal,
-                            emotion_defaults[emotion].color, now);
+                            TOY_V7_CONTROLS ? toy->settings.palette[emotion] : emotion_defaults[emotion].color, now);
 }
 
 bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence, uint16_t arousal, toy_rgb_t color,
@@ -287,18 +346,23 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
     if (!emotion_changed) {
         return true;
     }
+    // Leave V12's microphone and breathing cues undisturbed. The latest color still applies.
+    if (TOY_V7_CONTROLS && (toy->recording || toy->phase != TOY_IDLE)) {
+        return true;
+    }
     if (toy->phase == TOY_CALIBRATE || toy->recording) {
         // These modes suppress emotion vibration through calibration or the entire recording operation.
         toy->pending_mood_haptic = TOY_MOOD_HAPTIC_DEFERRED;
         return true;
     }
     advance_haptics(toy, now);
-    if (toy->phase == TOY_IDLE && toy->pending_mood_haptic != TOY_MOOD_HAPTIC_DEFERRED) {
+    // V12 uses the single pending slot for rapid changes instead of queuing every pulse.
+    if (!TOY_V7_CONTROLS && toy->phase == TOY_IDLE && toy->pending_mood_haptic != TOY_MOOD_HAPTIC_DEFERRED) {
         haptic(toy, now, HAPTIC_LONG_MS, false);
         return true;
     }
     if (toy->pending_mood_haptic == TOY_MOOD_HAPTIC_NONE) {
-        toy->pending_mood_haptic = TOY_MOOD_HAPTIC_GUIDE;
+        toy->pending_mood_haptic = TOY_MOOD_HAPTIC_COALESCED;
     }
     play_pending_mood_haptic(toy, now);
     return true;
@@ -331,6 +395,11 @@ void toy_feed_result(toy_t *toy, toy_emotion_t emotion, uint32_t now)
 void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
 {
     if (busy && !toy->recording) {
+        if (TOY_V7_CONTROLS) {
+            clear_haptics(toy);
+            toy->reminder = false;
+            toy->remind_pending = false;
+        }
         toy->feed_waiting = false;
         toy->emotion_pulse = false;
         toy->squeeze_light_suppressed = false;
@@ -370,6 +439,9 @@ void toy_update_recording_light(toy_t *toy, uint16_t pcm_level)
 
 void toy_remind(toy_t *toy)
 {
+    if (TOY_V7_CONTROLS && (toy->phase != TOY_IDLE || toy->recording || toy->feed_waiting)) {
+        return;
+    }
     if (!toy->reminder) {
         toy->remind_pending = true;
     }
@@ -450,13 +522,19 @@ static void sample_exhale(toy_t *toy, const bsp_inputs_t *input, uint32_t now, b
         sample_ms = toy->mic_airflow_at;
         blowing = input->mic_airflow_total != 0 && input->mic_airflow_low >= toy->mic_airflow_threshold &&
                   100u * input->mic_airflow_low >= MIC_AIRFLOW_LOW_PERCENT * input->mic_airflow_total;
-        toy->mic_airflow_active = blowing;
+        // The opening cue may excite the microphone. Keep a provisional run but
+        // don't publish activity until the motor and its settling interval are over.
+        toy->mic_airflow_active = blowing && sample_ms - toy->phase_at >= MIC_AIRFLOW_SETTLE_MS;
     } else {
         toy->flow_source = TOY_FLOW_NONE;
     }
     if (toy->breath_valid) {
         return;
     }
+    // V12 receives the completion time of each 20 ms window. A 500 ms
+    // recording has 25 whole windows, with 24 intervals between their ends.
+    const uint32_t required_span = TOY_V7_CONTROLS && toy->flow_source == TOY_FLOW_MIC ?
+        FLOW_VALID_MS - MIC_AIRFLOW_WINDOW_MS : FLOW_VALID_MS;
     if (!blowing) {
         toy->flow_active = false;
     } else if (!toy->flow_active || previous_source != toy->flow_source ||
@@ -466,9 +544,9 @@ static void sample_exhale(toy_t *toy, const bsp_inputs_t *input, uint32_t now, b
         if (toy->flow_source == TOY_FLOW_MIC) {
             toy->flow_mic_start_sequence = toy->mic_airflow_sequence;
         }
-    } else if (sample_ms - toy->flow_at >= FLOW_VALID_MS &&
+    } else if (sample_ms - toy->flow_at >= required_span &&
                (toy->flow_source != TOY_FLOW_MIC ||
-                toy->mic_airflow_sequence - toy->flow_mic_start_sequence >= FLOW_VALID_MS / MIC_AIRFLOW_WINDOW_MS)) {
+                toy->mic_airflow_sequence - toy->flow_mic_start_sequence >= required_span / MIC_AIRFLOW_WINDOW_MS)) {
         toy->breath_valid = true;
         if (toy->flow_source == TOY_FLOW_DIGITAL) {
             toy->digital_airflow_armed = false;
@@ -483,10 +561,12 @@ static void sample_exhale_window(toy_t *toy, const bsp_inputs_t *input, uint32_t
     const bool phase_pressure = toy->pressure_valid && input->pressure_sample_ms - toy->phase_at <= duration;
     const uint32_t mic_age = toy->mic_airflow_at - toy->phase_at;
     const uint32_t haptic_end = toy->haptic_at - toy->phase_at;
+    const bool opening_cue = TOY_V7_CONTROLS && mic_age < MIC_AIRFLOW_SETTLE_MS;
+    const bool settled = mic_age >= MIC_AIRFLOW_SETTLE_MS && !toy->haptic_count &&
+                         (haptic_end > duration || mic_age >= haptic_end);
     const bool phase_mic = input->airflow_unavailable && toy->mic_airflow_calibrated &&
         (new_mic_window || toy->flow_source == TOY_FLOW_MIC) && mic_window_fresh(input, now) &&
-        mic_age >= MIC_AIRFLOW_SETTLE_MS && mic_age <= duration && !toy->haptic_count &&
-        (haptic_end > duration || mic_age >= haptic_end);
+        mic_age <= duration && (opening_cue || settled);
     if (now - toy->phase_at <= duration || phase_pressure || phase_mic) {
         sample_exhale(toy, input, now, phase_pressure, phase_mic);
     }
@@ -512,8 +592,11 @@ bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
         return false;
     }
     const uint16_t duration = phase_duration(toy);
-    const bool completed = toy->phase == TOY_EXHALE && now - toy->phase_at >= duration;
-    const bool interrupting_pulse = motor_on(toy);
+    // A delayed manual stop must not count a breath that only finished after the session expired.
+    const uint32_t cutoff = toy->guide_mode == GUIDE_NOSE && !nose_remaining_ms(toy, now) ?
+                            toy->nose_started_at + GUIDE_CALIBRATION_MS + GUIDE_NOSE_MS : now;
+    const bool completed = toy->phase == TOY_EXHALE && cutoff - toy->phase_at >= duration;
+    const uint16_t leading_gap = motor_on(toy) ? HAPTIC_GAP_MS : 0;
     if (completed) {
         if (input) {
             advance_haptics(toy, now);
@@ -525,12 +608,13 @@ bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     }
     clear_haptics(toy);
     return_to_idle(toy, now);
-    if (interrupting_pulse) {
+    if (TOY_V7_CONTROLS) return completed;
+    if (leading_gap) {
         // The odd queue position gives the two stop pulses a clean leading off interval.
         toy->haptic_head = 1;
         toy->haptic_count = 1;
         toy->haptic_at = now;
-        toy->haptics[1] = HAPTIC_GAP_MS;
+        toy->haptics[1] = leading_gap;
     }
     haptic(toy, now, HAPTIC_SHORT_MS, true);
     return completed;
@@ -557,6 +641,11 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
     if (toy->phase == TOY_EXHALE) {
         sample_exhale_window(toy, input, now, duration, new_mic_window);
     }
+    // End at 90 seconds after calibration, even if the final cycle is incomplete.
+    // Only a fully completed exhale counts, and there is no cue for a phantom next inhale.
+    if (toy->guide_mode == GUIDE_NOSE && !nose_remaining_ms(toy, now)) {
+        return toy_stop(toy, NULL, now, breath);
+    }
     if (age < duration) {
         return false;
     }
@@ -570,19 +659,16 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
         update_pressure(toy, input);
         break;
     case TOY_INHALE:
-        enter(toy, guide_timing[toy->guide_preset].hold_ms ? TOY_HOLD : TOY_EXHALE, end, now);
+        enter(toy, toy->hold_ms ? TOY_HOLD : TOY_EXHALE, end, now);
         break;
     case TOY_HOLD:
         enter(toy, TOY_EXHALE, end, now);
         break;
     case TOY_EXHALE:
-        if (toy->guide_mode == GUIDE_NOSE && toy->count + 1 == GUIDE_NOSE_ROUNDS) {
-            // This tick already sampled airflow. Settle the final breath and give the usual two stop pulses.
-            return toy_stop(toy, NULL, now, breath);
-        }
         complete_exhale(toy, breath);
-        haptic(toy, now, HAPTIC_SHORT_MS, false);
-        if (guide_timing[toy->guide_preset].rest_ms) {
+        // V12 cues the next inhale once, even when both boundaries coincide.
+        if (!TOY_V7_CONTROLS) haptic(toy, now, HAPTIC_SHORT_MS, false);
+        if (toy->rest_ms) {
             enter(toy, TOY_REST, end, now);
         } else {
             step_after_breath(toy, end, now);
@@ -598,13 +684,8 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
         break;
     }
     if (toy->phase == TOY_EXHALE) {
-        const uint16_t exhale_duration = phase_duration(toy);
-        const bool phase_pressure = toy->pressure_valid && input->pressure_sample_ms - toy->phase_at <= exhale_duration;
-        // Digital airflow starts at this confirmed poll, even if entering exhale was delayed.
-        const bool phase_digital = !input->airflow_unavailable && now - toy->phase_at <= exhale_duration;
-        if (phase_pressure || phase_digital) {
-            sample_exhale(toy, input, now, phase_pressure, false);
-        }
+        // Include the sample supplied on the transition, even when this poll was delayed.
+        sample_exhale_window(toy, input, now, phase_duration(toy), new_mic_window);
     }
     return false;
 }
@@ -668,12 +749,13 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
 {
     const uint16_t duration = phase_duration(toy);
     const uint32_t age = min_u32(now - toy->phase_at, duration);
+    const toy_preferences_t *p = &toy->settings.preferences;
     switch (toy->phase) {
-    case TOY_INHALE: return blend(GUIDE_LIGHT_MIN, LIGHT_MAX, age, duration);
-    case TOY_HOLD: return LIGHT_MAX;
-    case TOY_EXHALE: return blend(LIGHT_MAX, GUIDE_LIGHT_MIN, age, duration);
+    case TOY_INHALE: return guide_light(p->minimum, p->maximum, age, duration);
+    case TOY_HOLD: return p->maximum;
+    case TOY_EXHALE: return guide_light(p->maximum, p->minimum, age, duration);
     case TOY_REST:
-    case TOY_COMPLETE: return GUIDE_LIGHT_MIN;
+    case TOY_COMPLETE: return p->minimum;
     case TOY_CALIBRATE: return toy->calibration_brightness;
     case TOY_IDLE:
         if (reminder_active(toy, now)) {
@@ -685,7 +767,7 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
             return blend(20, 12, pulse <= 1000 ? pulse : 2000 - pulse, 1000);
         }
         if (TOY_V7_CONTROLS) {
-            return POCKET_IDLE_LIGHT;
+            return p->normal;
         }
         if (toy->emotion_pulse && now - toy->emotion_pulse_at < BREATH_LIGHT_PERIOD_MS) {
             return breath_light(now - toy->emotion_pulse_at, GUIDE_LIGHT_MIN, LIGHT_MAX);
@@ -705,7 +787,8 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
 uint16_t toy_remaining(const toy_t *toy, uint32_t now)
 {
     const uint16_t duration = phase_duration(toy);
-    return duration - min_u32(now - toy->phase_at, duration);
+    const uint16_t left = duration - min_u32(now - toy->phase_at, duration);
+    return toy->guide_mode == GUIDE_NOSE ? min_u32(left, nose_remaining_ms(toy, now)) : left;
 }
 
 bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)

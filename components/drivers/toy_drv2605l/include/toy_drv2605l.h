@@ -17,6 +17,10 @@ typedef struct {
     atomic_bool expired;
 } toy_drv2605l_t;
 
+// Hold EN low during board startup, including when no I2C bus or motor will be used.
+// Call before init only. This does not update driver state or cancel its timer.
+esp_err_t toy_drv2605l_hold_disabled(int enable_gpio);
+
 // Use a zero-initialized board-lifetime instance and a synchronous BSP-owned bus.
 // Only for eccentric rotating mass (ERM) motors. Specify the average drive in mV.
 esp_err_t toy_drv2605l_init(toy_drv2605l_t *motor, i2c_master_bus_handle_t bus,

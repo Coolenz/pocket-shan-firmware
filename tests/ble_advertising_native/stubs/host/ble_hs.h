@@ -17,3 +17,4 @@
 #define BLE_HS_EPREEMPTED 29
 
 int ble_hs_synced(void);
+int ble_hs_id_copy_addr(uint8_t type, uint8_t *address, int *is_nrpa);

@@ -7,6 +7,7 @@
 #include "app.h"
 #include "bsp.h"
 #include "bsp_audio.h"
+#include "connectivity_ble.h"
 #include "esp_log.h"
 #include "usb_ota.h"
 
@@ -20,6 +21,9 @@ static struct {
     usb_ota_boot_status_t status;
     const usb_ota_pcm_source_t *source;
     const usb_ota_update_guard_t *guard;
+    bool (*read_ble_status)(usb_ota_ble_status_t *status);
+    bool ble_available;
+    bool sleep_enabled;
     char calls[8];
     size_t call_count;
     unsigned logged_errors;
@@ -50,6 +54,12 @@ esp_err_t app_check_startup_microphone(void)
 {
     note_call('M');
     return boot.microphone_result;
+}
+
+void app_enable_idle_sleep(void)
+{
+    assert(boot.status == USB_OTA_BOOT_READY && boot.usb_result == ESP_OK && strchr(boot.calls, 'U'));
+    boot.sleep_enabled = true;
 }
 
 bool app_reserve_firmware_update(void)
@@ -113,8 +123,25 @@ void usb_ota_set_update_guard(const usb_ota_update_guard_t *guard)
     boot.guard = guard;
 }
 
+void usb_ota_set_ble_status(bool (*read_status)(usb_ota_ble_status_t *status))
+{
+    note_call('L');
+    boot.read_ble_status = read_status;
+}
+
+bool connectivity_ble_get_status(connectivity_ble_status_t *out)
+{
+    assert(strchr(boot.calls, 'U'));
+    *out = (connectivity_ble_status_t){
+        .address = {1, 2, 3, 4, 5, 6}, .synced = true, .advertising = true,
+        .interval_ms = 250, .starts = 7, .last_error = -3,
+    };
+    return boot.ble_available;
+}
+
 esp_err_t usb_ota_start(usb_ota_boot_status_t status)
 {
+    assert((boot.read_ble_status != NULL) == (status == USB_OTA_BOOT_READY));
     note_call('U');
     boot.status = status;
     return boot.usb_result;
@@ -145,15 +172,13 @@ static void simulate_boot(esp_err_t bsp_result, esp_err_t app_result, esp_err_t 
     boot.microphone_result = microphone_result;
     boot.usb_result = usb_result;
     app_main();
+    assert(boot.sleep_enabled == (boot.status == USB_OTA_BOOT_READY && usb_result == ESP_OK));
 }
 
 static void test_healthy_boot(void)
 {
     simulate_boot(ESP_OK, ESP_OK, ESP_OK, ESP_OK);
-    assert(strncmp(boot.calls, "BA", 2) == 0 && strcmp(boot.calls + 5, "U") == 0);
-    const char *mic_check = strchr(boot.calls, 'M');
-    const char *pcm_source = strchr(boot.calls, 'P');
-    assert(mic_check && pcm_source && mic_check < pcm_source);
+    assert(strcmp(boot.calls, "BAGMPLU") == 0);
     assert(boot.status == USB_OTA_BOOT_READY);
     assert(boot.logged_errors == 0);
     assert(boot.source != NULL && boot.source->sample_rate == 48000 && boot.source->sample_bytes == 3);
@@ -161,6 +186,13 @@ static void test_healthy_boot(void)
     assert(boot.source->end == bsp_mic_record_end);
     assert(boot.source->reserve == app_reserve_usb_capture && boot.source->release == app_release_usb_capture);
     assert(boot.guard && boot.guard->reserve == app_reserve_firmware_update && boot.guard->release == app_release_firmware_update);
+    usb_ota_ble_status_t status;
+    assert(!boot.read_ble_status(&status));
+    boot.ble_available = true;
+    assert(boot.read_ble_status(&status));
+    assert(memcmp(status.address, "\x01\x02\x03\x04\x05\x06", 6) == 0);
+    assert(status.synced && status.advertising && !status.connected);
+    assert(status.interval_ms == 250 && status.starts == 7 && status.last_error == -3);
 }
 
 static void test_bsp_failure(void)
@@ -203,7 +235,7 @@ static void test_failed_microphone_keeps_device_available_for_usb_recovery(void)
 static void test_usb_failure_returns(void)
 {
     simulate_boot(ESP_OK, ESP_OK, ESP_OK, ESP_ERR_NO_MEM);
-    assert(strcmp(boot.calls + 5, "U") == 0 && boot.status == USB_OTA_BOOT_READY);
+    assert(strcmp(boot.calls, "BAGMPLU") == 0 && boot.status == USB_OTA_BOOT_READY);
     assert(boot.logged_errors == 1);
 
     simulate_boot(ESP_FAIL, ESP_OK, ESP_OK, ESP_ERR_NO_MEM);

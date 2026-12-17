@@ -19,7 +19,7 @@ class AppLogicNativeTests(unittest.TestCase):
         self.components = self.tests.parent / "components"
         self.app = self.components / "app"
 
-    def run_fixture(self, filename, sources, includes=(), options=()):
+    def run_fixture(self, filename, sources, includes=(), options=(), stdout=None):
         fixture = self.tests / filename
         with tempfile.TemporaryDirectory() as output_dir:
             executable = Path(output_dir) / f"{fixture.stem}.exe"
@@ -28,7 +28,7 @@ class AppLogicNativeTests(unittest.TestCase):
                 command.extend(("-I", str(directory)))
             command.extend((str(fixture), *(str(self.app / name) for name in sources), "-o", str(executable)))
             subprocess.run(command, check=True)
-            subprocess.run([str(executable)], check=True, timeout=10)
+            return subprocess.run([str(executable)], check=True, timeout=10, stdout=stdout).stdout
 
     def test_toy_and_nose_logic(self):
         bsp = self.components / "bsp"
@@ -51,6 +51,30 @@ class AppLogicNativeTests(unittest.TestCase):
             options=("-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1",),
         )
 
+    def run_app_control(self, options, stdout=None):
+        return self.run_fixture(
+            "app_control_native_test.c", ("toy.c", "canteen.c", "nose.c", "breath_history.c", "clip_delete.c"),
+            includes=(self.app / "include", self.components / "bsp" / "include",
+                      self.components / "audio_store" / "include", self.components / "connectivity" / "include",
+                      self.tests / "app_control_native" / "stubs", self.tests / "ble_stream_native" / "stubs",
+                      self.tests / "i2s_mic_native" / "stubs"),
+            options=("-Wno-unused-parameter", *options), stdout=stdout,
+        )
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "V12 Android replay requires JDK 17+")
+    def test_v12_firmware_to_android(self):
+        trace = self.run_app_control(("-DCONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP=1",
+                                      "-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1", "-DV12_CONTROL_TRACE"),
+                                     stdout=subprocess.PIPE)
+        src = self.tests.parent / "android" / "app" / "src" / "main" / "java" / "cn" / "pocket" / "shan"
+        with tempfile.TemporaryDirectory() as output:
+            subprocess.run(["javac", "-encoding", "UTF-8", "-d", output, src / "Protocol.java",
+                            src / "Controls.java", src / "DeviceSettings.java",
+                            self.tests / "v12_replay" / "FirmwareReplayTest.java"],
+                           check=True, timeout=30)
+            subprocess.run(["java", "-cp", output, "cn.pocket.shan.FirmwareReplayTest"],
+                           input=trace, check=True, timeout=15)
+
     def test_app_control_and_startup(self):
         require_microphone = "-DCONFIG_TOY_BSP_REQUIRE_MIC_ON_STARTUP=1"
         profiles = {
@@ -61,14 +85,7 @@ class AppLogicNativeTests(unittest.TestCase):
         }
         for name, options in profiles.items():
             with self.subTest(profile=name):
-                self.run_fixture(
-                    "app_control_native_test.c", ("toy.c", "canteen.c", "nose.c", "breath_history.c", "clip_delete.c"),
-                    includes=(self.app / "include", self.components / "bsp" / "include",
-                              self.components / "audio_store" / "include", self.components / "connectivity" / "include",
-                              self.tests / "app_control_native" / "stubs", self.tests / "ble_stream_native" / "stubs",
-                              self.tests / "i2s_mic_native" / "stubs"),
-                    options=("-Wno-unused-parameter", *options),
-                )
+                self.run_app_control(options)
 
 
 if __name__ == "__main__":

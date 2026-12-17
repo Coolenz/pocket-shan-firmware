@@ -57,6 +57,9 @@ typedef struct {
 esp_err_t bsp_init(void);
 void bsp_set_standby(bool standby);
 bool bsp_mic_in_standby(void);
+// V12 only. Call with radio stopped and captures/updates excluded. Leaves outputs in standby.
+// ESP_OK consumes the wake press; ESP_ERR_NOT_FINISHED keeps USB online until the next poll.
+esp_err_t bsp_sleep_until_nose(void);
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms);
 void bsp_write_outputs(const bsp_outputs_t *output);
 uint8_t bsp_led_count(void);

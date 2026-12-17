@@ -8,7 +8,8 @@ typedef int esp_err_t;
 enum {
     ESP_OK = 0, ESP_FAIL = -1, ESP_ERR_NO_MEM = 0x101, ESP_ERR_INVALID_ARG = 0x102,
     ESP_ERR_INVALID_STATE = 0x103, ESP_ERR_INVALID_SIZE = 0x104, ESP_ERR_NOT_FOUND = 0x105,
-    ESP_ERR_NOT_SUPPORTED = 0x106, ESP_ERR_TIMEOUT = 0x107, ESP_ERR_NOT_ALLOWED = 0x10d,
+    ESP_ERR_NOT_SUPPORTED = 0x106, ESP_ERR_TIMEOUT = 0x107, ESP_ERR_NOT_FINISHED = 0x10c,
+    ESP_ERR_NOT_ALLOWED = 0x10d,
 };
 
 const char *esp_err_to_name(esp_err_t error);
@@ -24,6 +25,8 @@ typedef bool portMUX_TYPE;
 
 #define BIT0 1u
 #define BIT1 2u
+#define BIT2 4u
+#define BIT3 8u
 #define portMAX_DELAY UINT32_MAX
 #define pdMS_TO_TICKS(ms) ((ms) / 10)
 #define pdTRUE 1
@@ -35,10 +38,12 @@ void portENTER_CRITICAL(portMUX_TYPE *lock);
 void portEXIT_CRITICAL(portMUX_TYPE *lock);
 EventGroupHandle_t xEventGroupCreateStatic(StaticEventGroup_t *storage);
 EventBits_t xEventGroupSetBits(EventGroupHandle_t group, EventBits_t bits);
+EventBits_t xEventGroupClearBits(EventGroupHandle_t group, EventBits_t bits);
 EventBits_t xEventGroupWaitBits(EventGroupHandle_t group, EventBits_t bits, int clear, int wait_all, TickType_t timeout);
 QueueHandle_t xQueueCreate(unsigned entries, size_t size);
 void vQueueDelete(QueueHandle_t queue);
 int xQueueOverwrite(QueueHandle_t queue, const void *entry);
+int xQueueSend(QueueHandle_t queue, const void *entry, TickType_t wait);
 int xQueueReceive(QueueHandle_t queue, void *entry, TickType_t wait);
 int xTaskCreate(TaskFunction_t task, const char *name, unsigned stack, void *arg, unsigned priority, TaskHandle_t *handle);
 void vTaskDelete(TaskHandle_t task);
@@ -102,10 +107,12 @@ int ble_svc_gap_device_name_set(const char *name);
 struct ble_npl_event { void (*callback)(struct ble_npl_event *); };
 struct ble_npl_eventq { struct ble_npl_event *event; };
 void ble_npl_event_init(struct ble_npl_event *event, void (*callback)(struct ble_npl_event *), void *arg);
+void ble_npl_event_deinit(struct ble_npl_event *event);
 void ble_npl_eventq_put(struct ble_npl_eventq *queue, struct ble_npl_event *event);
 struct ble_npl_eventq *nimble_port_get_dflt_eventq(void);
 esp_err_t nimble_port_init(void);
 esp_err_t nimble_port_deinit(void);
+int nimble_port_stop(void);
 void nimble_port_run(void);
 void nimble_port_freertos_init(TaskFunction_t host);
 void nimble_port_freertos_deinit(void);

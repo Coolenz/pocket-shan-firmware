@@ -7,6 +7,7 @@ import android.content.Context;
 import android.os.*;
 
 import java.util.*;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -39,6 +40,7 @@ final class Link {
     private Job active;
     private int retries;
     private boolean online;
+    private byte[] earlyCapture;
     private final Runnable reconnect =
             () -> {
                 if (target != null) open();
@@ -56,12 +58,18 @@ final class Link {
         final byte[] data;
         final boolean notify;
         final Consumer<byte[]> done;
+        final BooleanSupplier valid;
 
         Job(int id, byte[] data, boolean notify, Consumer<byte[]> done) {
+            this(id, data, notify, done, () -> true);
+        }
+
+        Job(int id, byte[] data, boolean notify, Consumer<byte[]> done, BooleanSupplier valid) {
             this.id = id;
             this.data = data;
             this.notify = notify;
             this.done = done;
+            this.valid = valid;
         }
     }
 
@@ -174,6 +182,7 @@ final class Link {
         jobs.clear();
         active = null;
         online = false;
+        earlyCapture = null;
         service = null;
         BluetoothGatt old = gatt;
         gatt = null;
@@ -230,19 +239,36 @@ final class Link {
                     }
                     retries = 0;
                     online = true;
+                    // Queue live audio before listeners enqueue settings reads or other commands.
+                    // A missing or rejected live subscription must not disable stored clips.
+                    if (audio && ch(Recorder.LIVE) != null) subscribe(Recorder.LIVE);
+                    if (audio) readAudioStatus(2);
+                    for (int id : new int[] {DeviceSettings.LIGHT, DeviceSettings.PALETTE,
+                            DeviceSettings.ACTIVE_GUIDE}) {
+                        // Older firmware lacks settings. Readback still works without CCC.
+                        if (ch(id) != null) enqueue(new Job(id, null, true, ignored -> {}));
+                    }
                     listener.connection("已连接", true);
                     listener.receive(0x10, v);
-                    if (audio)
-                        read(
-                                0x13,
-                                a -> {
-                                    if (a != null) listener.receive(0x13, a);
-                                });
+                    if (earlyCapture != null) {
+                        listener.receive(0x13, earlyCapture);
+                        earlyCapture = null;
+                    }
+                    readSetting(DeviceSettings.ACTIVE_GUIDE);
                 });
     }
 
     private BluetoothGattCharacteristic ch(int id) {
         return service.getCharacteristic(Protocol.uuid(id));
+    }
+
+    boolean supports(int id) {
+        return online && ch(id) != null;
+    }
+
+    void readSetting(int id) {
+        if (supports(id))
+            read(id, value -> listener.receive(id, value == null ? new byte[0] : value));
     }
 
     private void subscribe(int id) {
@@ -252,21 +278,47 @@ final class Link {
                         null,
                         true,
                         v -> {
-                            if (v == null) lost("无法订阅设备状态");
+                            if (v == null && id == Recorder.LIVE)
+                                listener.error("未能同步录音流，结束录音后将自动接收");
+                            else if (v == null && id == 0x13)
+                                listener.error("未能订阅录音状态，将主动读取");
+                            else if (v == null) lost("无法订阅设备状态");
                         }));
     }
 
     void command(byte[] cmd) {
+        command(
+                cmd,
+                () -> true,
+                ok -> {
+                    if (!ok) listener.error("设备未接受指令");
+                });
+    }
+
+    void command(byte[] cmd, BooleanSupplier valid, Consumer<Boolean> done) {
         if (!online) {
-            listener.error("请先连接设备");
+            done.accept(false);
             return;
         }
-        write(
-                1,
-                cmd,
+        enqueue(new Job(1, cmd, false, v -> done.accept(v != null), valid));
+    }
+
+    void refreshStatus() {
+        if (!online) return;
+        read(
+                0x10,
                 v -> {
-                    if (v == null) listener.error("设备未接受指令");
+                    if (v != null) listener.receive(0x10, v);
                 });
+        if (ch(0x13) != null && ch(6) != null) readAudioStatus(2);
+    }
+
+    private void readAudioStatus(int retriesLeft) {
+        read(0x13, v -> {
+            if (v != null && Protocol.Status.decode(v) != null) listener.receive(0x13, v);
+            else if (retriesLeft > 0) readAudioStatus(retriesLeft - 1);
+            else listener.error("暂时无法读取录音状态，请重新连接设备");
+        });
     }
 
     private void read(int id, Consumer<byte[]> done) {
@@ -286,7 +338,8 @@ final class Link {
                 6,
                 query,
                 ok -> {
-                    if (ok != null) read(6, reply);
+                    // Keep each query and its reply together. Controls can run between blocks.
+                    if (ok != null) jobs.addFirst(new Job(6, null, false, reply));
                     else reply.accept(null);
                 });
     }
@@ -297,7 +350,10 @@ final class Link {
     }
 
     private void pump() {
-        if (gatt == null || active != null || jobs.isEmpty()) return;
+        if (gatt == null || active != null) return;
+        // A physical button event can supersede a command waiting behind a GATT read.
+        while (!jobs.isEmpty() && !jobs.peek().valid.getAsBoolean()) jobs.remove();
+        if (jobs.isEmpty()) return;
         Job j = active = jobs.remove();
         BluetoothGattCharacteristic c = ch(j.id);
         boolean started = false;
@@ -430,6 +486,13 @@ final class Link {
                             g,
                             () -> {
                                 if (online) listener.receive(id(c), v);
+                                else if (id(c) == 0x13) {
+                                    // A short physical recording may begin and end before the
+                                    // initial 0010 read completes. Preserve its original baseline.
+                                    Protocol.Status audio = Protocol.Status.decode(v);
+                                    if (audio != null && (audio.recording || audio.stopping))
+                                        earlyCapture = v.clone();
+                                }
                             });
                 }
             };

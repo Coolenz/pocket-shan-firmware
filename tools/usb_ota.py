@@ -73,6 +73,17 @@ class DeviceInfo:
         return classify_layout(self.layout)
 
 
+@dataclass(frozen=True)
+class BleStatus:
+    address: str
+    synced: bool
+    advertising: bool
+    connected: bool
+    interval_ms: int
+    starts: int
+    last_error: int
+
+
 class RecoveryBootError(OtaError):
     def __init__(self, port, info):
         super().__init__(f"目标镜像在 {port} 的 {info.slot} 进入 USB 恢复模式（{RECOVERY_LABELS[info.startup_error]}）")
@@ -147,6 +158,30 @@ def get_layout(connection):
     return layout
 
 
+def get_ble_status(connection):
+    connection.reset_input_buffer()
+    write_payload(connection, b"\nUOTA BLE\n")
+    try:
+        reply = read_reply(connection, 1.5)
+    except TimeoutError as error:
+        raise OtaError("蓝牙状态查询超时，旧固件可能不支持此命令。") from error
+    except OtaError as error:
+        if str(error) == "UOTA ERROR ESP_ERR_NOT_SUPPORTED":
+            raise OtaError("当前固件未提供蓝牙状态，或设备尚未正常启动。") from error
+        raise
+    match = re.fullmatch(
+        rb"UOTA BLE 1 ((?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}) ([01]) ([01]) ([01]) "
+        rb"([0-9]{1,5}) ([0-9]{1,10}) (-?[0-9]{1,10})", reply)
+    if not match:
+        raise OtaError("设备返回的蓝牙状态格式无效。")
+    address, synced, advertising, connected, interval, starts, last_error = match.groups()
+    status = BleStatus(address.decode("ascii").upper(), synced == b"1", advertising == b"1",
+                       connected == b"1", int(interval), int(starts), int(last_error))
+    if status.interval_ms > 65535 or status.starts > 0xffffffff or not -(2**31) <= status.last_error < 2**31:
+        raise OtaError("设备返回的蓝牙状态数值越界。")
+    return status
+
+
 def get_info(connection, *, include_layout=False):
     connection.reset_input_buffer()
     write_payload(connection, b"\nUOTA INFO\n")
@@ -200,6 +235,14 @@ def layout_only(port):
     if layout is not None:
         for name, address, size in zip(("ota_0", "ota_1", "audio"), layout[::2], layout[1::2]):
             print(f"{name} 偏移 {address:#08x}，容量 {size:,} 字节" if size else f"{name} 分区缺失")
+
+
+def ble_only(port):
+    with _open_selected(OtaPort(port)) as (active_port, connection):
+        status = get_ble_status(connection)
+    print(f"{active_port} 蓝牙地址 {status.address}，协议栈{'已同步' if status.synced else '未同步'}，"
+          f"{'正在广播' if status.advertising else '未广播'}，{'已连接' if status.connected else '未连接'}")
+    print(f"广播间隔 {status.interval_ms} ms，累计启动广播 {status.starts} 次，最近错误码 {status.last_error}")
 
 
 def write_payload(connection, data):
@@ -401,11 +444,14 @@ def main():
     query_mode = parser.add_mutually_exclusive_group()
     query_mode.add_argument("--info", action="store_true", help="查询当前运行的 OTA 分区、镜像标识、分区布局和启动状态")
     query_mode.add_argument("--layout", action="store_true", help="单独读取分区布局，即使 USB 恢复模式缺少备用槽")
+    query_mode.add_argument("--ble", action="store_true", help="仅通过 USB 查询蓝牙地址、广播和连接状态")
     parser.add_argument("--retries", type=int, choices=range(MAX_RETRIES + 1), default=2, help="最后一块之前的传输重试次数，默认 2")
     parser.add_argument("--force", action="store_true", help="即使设备已运行目标镜像也执行上传")
     args = parser.parse_args()
     try:
-        if args.layout:
+        if args.ble:
+            ble_only(args.port)
+        elif args.layout:
             layout_only(args.port)
         elif args.info:
             _, active_port, info = probe(args.port)

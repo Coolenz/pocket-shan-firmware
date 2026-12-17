@@ -39,7 +39,10 @@ class AudioStoreNativeTests(unittest.TestCase):
                 # Modern MinGW requires _WIN32 in its headers and supplies SecureZeroMemory.
                 args = [compiler, "-std=c11", *mbed_flags, "-c", str(source), "-o", str(obj)]
                 if os.name == "nt" and source.stem == "platform_util":
-                    if subprocess.run(args, capture_output=True).returncode == 0:
+                    # Some older headers let an undeclared SecureZeroMemory compile
+                    # with a warning and fail only when the fixture is linked.
+                    probe = [*args, "-Werror=implicit-function-declaration"]
+                    if subprocess.run(probe, capture_output=True).returncode == 0:
                         mbed_objects.append(str(obj))
                         continue
                     # Older MinGW may need Mbed TLS's portable zeroization path.

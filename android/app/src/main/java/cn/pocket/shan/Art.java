@@ -23,7 +23,7 @@ final class Art extends View {
     Art(Context ctx, int k, int c) {
         super(ctx);
         kind = k;
-        color = c;
+        color = k >= 10 && k < 14 ? Protocol.COLORS[k - 10] : c;
     }
 
     void tint(int c) {
@@ -135,14 +135,28 @@ final class Art extends View {
                 line(c, 4, 22, 17, 22);
                 c.drawArc(14, 22, 20, 28, -90, 190, false, p);
                 break;
+            case 14: // settings
+                line(c, 4, 8, 28, 8);
+                line(c, 4, 16, 28, 16);
+                line(c, 4, 24, 28, 24);
+                for (int i = 0; i < 3; i++) {
+                    int x = i == 1 ? 21 : 11, y = 8 + 8 * i;
+                    circle(c, color, x, y, 4);
+                    circle(c, Color.WHITE, x, y, 1.8f);
+                }
+                break;
             default:
                 face(c, kind - 10);
         }
     }
 
     private void face(Canvas c, int i) {
-        circle(c, Protocol.COLORS[i], 16, 16, 15);
-        int d = 0xff203b3b;
+        circle(c, color, 16, 16, 15);
+        int d = Color.luminance(color) > .22f ? 0xff203b3b : Color.WHITE;
+        if (Color.luminance(color) > .85f) {
+            stroke(0xff89a39b, 1.2f);
+            c.drawCircle(16, 16, 15, p);
+        }
         if (i == 3) {
             stroke(d, 1.9f);
             line(c, 8, 14, 12, 15);

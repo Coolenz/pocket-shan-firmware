@@ -42,6 +42,11 @@ typedef struct {
     uint8_t rgb[3];
 } audio_store_metadata_t;
 
+// Install before starting the recorder. Bytes are provisional until the clip is published.
+// The sink runs in the encoder task and must return immediately without retaining data.
+typedef void (*audio_store_live_sink_t)(uint32_t id, uint32_t offset, const uint8_t *data, size_t length);
+void audio_store_set_live_sink(audio_store_live_sink_t sink);
+
 esp_err_t audio_store_init(void);
 esp_err_t audio_store_record(unsigned seconds, uint8_t emotion);
 // Copies the optional RGB value before starting asynchronous capture.

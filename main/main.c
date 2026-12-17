@@ -1,6 +1,9 @@
+#include <string.h>
+
 #include "app.h"
 #include "bsp.h"
 #include "bsp_audio.h"
+#include "connectivity_ble.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "usb_ota.h"
@@ -19,6 +22,20 @@ static const usb_ota_update_guard_t update_guard = {
     .reserve = app_reserve_firmware_update,
     .release = app_release_firmware_update,
 };
+
+static bool read_ble_status(usb_ota_ble_status_t *out)
+{
+    connectivity_ble_status_t ble;
+    if (!connectivity_ble_get_status(&ble)) {
+        return false;
+    }
+    *out = (usb_ota_ble_status_t){
+        .synced = ble.synced, .advertising = ble.advertising, .connected = ble.connected,
+        .interval_ms = ble.interval_ms, .starts = ble.starts, .last_error = ble.last_error,
+    };
+    memcpy(out->address, ble.address, sizeof(out->address));
+    return true;
+}
 
 void app_main(void)
 {
@@ -44,9 +61,12 @@ void app_main(void)
     }
     if (status == USB_OTA_BOOT_READY) {
         usb_ota_set_pcm_source(&microphone);
+        usb_ota_set_ble_status(read_ble_status);
     }
     result = usb_ota_start(status);
     if (result != ESP_OK) {
         ESP_LOGE("startup", "USB OTA startup failed: %s", esp_err_to_name(result));
+    } else if (status == USB_OTA_BOOT_READY) {
+        app_enable_idle_sleep();
     }
 }

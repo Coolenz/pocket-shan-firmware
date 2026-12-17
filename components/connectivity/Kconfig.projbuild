@@ -5,7 +5,13 @@ menu "Zhihu BLE"
         default y
         help
             Start with the configured discovery interval on power-up.
-            After the discovery window or an established link ends, use the idle interval.
+            Switch to the idle interval after the discovery window.
+
+    config TOY_BLE_FAST_RECONNECT
+        bool "Restart the discovery window after disconnection"
+        depends on TOY_BLE_ADAPTIVE_ADVERTISING
+        default y if TOY_BSP_POCKET_SHAN_V12
+        default n
 
     config TOY_BLE_ADV_INTERVAL_MS
         int "Discovery advertising interval (ms)"
@@ -25,7 +31,7 @@ menu "Zhihu BLE"
     config TOY_BLE_ADV_IDLE_INTERVAL_MS
         int "Idle advertising interval (ms)"
         depends on TOY_BLE_ADAPTIVE_ADVERTISING
-        range 1000 10240
+        range TOY_BLE_ADV_INTERVAL_MS 10240
         default 1000
 
 endmenu

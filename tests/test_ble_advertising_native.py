@@ -19,7 +19,8 @@ class BleAdvertisingNativeTests(unittest.TestCase):
         project = Path(__file__).resolve().parents[1]
         fixture = project / "tests" / "ble_advertising_native"
         connectivity = project / "components" / "connectivity"
-        profiles = {"fixed": [], "adaptive": ["-DTEST_ADAPTIVE_ADVERTISING=1"]}
+        profiles = {"fixed": [], "adaptive": ["-DTEST_ADAPTIVE_ADVERTISING=1"],
+                    "v12": ["-DTEST_ADAPTIVE_ADVERTISING=1", "-DCONFIG_TOY_BLE_FAST_RECONNECT=1"]}
 
         with tempfile.TemporaryDirectory() as output_dir:
             for profile, flags in profiles.items():
@@ -27,7 +28,8 @@ class BleAdvertisingNativeTests(unittest.TestCase):
                     executable = Path(output_dir) / f"test_ble_advertising_{profile}.exe"
                     subprocess.run(
                         [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", *flags,
-                         "-I", str(fixture / "stubs"), "-I", str(connectivity),
+                         "-I", str(fixture / "stubs"), "-I", str(connectivity), "-I", str(connectivity / "include"),
+                         "-I", str(project / "tests/drv2605l_native/stubs"),
                          str(fixture / "test_ble_advertising.c"), str(connectivity / "ble_advertising.c"),
                          "-o", str(executable)],
                         check=True,

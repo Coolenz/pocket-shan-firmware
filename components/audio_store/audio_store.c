@@ -103,6 +103,12 @@ typedef struct {
 } clip_catalog_t;
 
 static recording_request_t request;
+static audio_store_live_sink_t live_sink;
+
+void audio_store_set_live_sink(audio_store_live_sink_t sink)
+{
+    live_sink = sink;
+}
 
 static esp_err_t recover_staged_clip(uint32_t high_water, esp_err_t sequence_result, bool *keep_final_marker);
 static esp_err_t recover_capture(uint32_t high_water, esp_err_t sequence_result, uint32_t expected_id,
@@ -395,17 +401,39 @@ esp_err_t audio_store_init(void)
 
 typedef struct {
     FILE *file;
+    uint32_t id, offset;
+    bool streaming;
+    uint8_t preamble[256]; // OpusHead and OpusTags may arrive before the microphone has started.
     uint8_t *final_page;
     size_t final_size;
     size_t final_capacity;
     bool final_overflow;
 } ogg_output_t;
 
+static int append_ogg(ogg_output_t *output, const uint8_t *data, size_t length)
+{
+    if (!length) {
+        return 0;
+    }
+    if (fwrite(data, 1, length, output->file) != length) {
+        return -1;
+    }
+    if (live_sink && output->streaming) {
+        live_sink(output->id, output->offset, data, length);
+    } else if (live_sink && output->offset < sizeof(output->preamble)) {
+        // Defer startup bytes. Unusually large metadata is still recoverable by its offset after commit.
+        const size_t available = sizeof(output->preamble) - output->offset;
+        memcpy(output->preamble + output->offset, data, length < available ? length : available);
+    }
+    output->offset += length;
+    return 0;
+}
+
 static int write_ogg(esp_muxer_data_info_t *packet, void *context)
 {
     ogg_output_t *output = context;
     if (!output->final_page) {
-        return fwrite(packet->data, 1, packet->size, output->file) == packet->size ? 0 : -1;
+        return append_ogg(output, packet->data, packet->size);
     }
     if (packet->size > output->final_capacity - output->final_size) {
         output->final_overflow = true;
@@ -444,7 +472,7 @@ static void write_le_u32(uint8_t *bytes, uint32_t value)
     }
 }
 
-static esp_err_t write_final_page(const ogg_output_t *output, uint64_t samples, ogg_tail_t *tail)
+static esp_err_t write_final_page(ogg_output_t *output, uint64_t samples, ogg_tail_t *tail)
 {
     uint8_t *page = output->final_page;
     const size_t size = output->final_size;
@@ -474,7 +502,8 @@ static esp_err_t write_final_page(const ogg_output_t *output, uint64_t samples, 
     for (size_t i = 0; i < sizeof(crc); ++i) {
         page[OGG_CRC_OFFSET + i] = crc >> (8 * i);
     }
-    if (fwrite(page, 1, size, output->file) != size) {
+    // Publish the corrected final granule, EOS flag and CRC, never the muxer's temporary page.
+    if (append_ogg(output, page, size) != 0) {
         return ESP_MUXER_ERR_WRITE_DATA;
     }
     *tail = (ogg_tail_t){ .size = size, .crc = crc };
@@ -502,8 +531,9 @@ static esp_err_t read_frame(uint8_t *raw, int16_t *pcm, uint16_t *level)
     return ESP_OK;
 }
 
-static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp_err_t *capture_error)
+static esp_err_t encode_clip(FILE *file, const recording_request_t *active, ogg_tail_t *tail, esp_err_t *capture_error)
 {
+    const unsigned seconds = active->seconds;
     esp_opus_enc_config_t config = {
         .sample_rate = BSP_MIC_SAMPLE_RATE, .channel = 1, .bits_per_sample = 16, .bitrate = BITRATE,
         .frame_duration = ESP_OPUS_ENC_FRAME_DURATION_20_MS, .application_mode = ESP_OPUS_ENC_APPLICATION_AUDIO,
@@ -516,7 +546,7 @@ static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp
         return open_result == ESP_AUDIO_ERR_MEM_LACK ? ESP_ERR_NO_MEM : ESP_ERR_NOT_SUPPORTED;
     }
 
-    ogg_output_t ogg = { .file = file };
+    ogg_output_t ogg = { .file = file, .id = active->id };
     ogg_muxer_config_t mux_config = {
         .base_config = { .muxer_type = ESP_MUXER_TYPE_OGG, .slice_duration = (seconds + 1) * 1000,
                          .data_cb = write_ogg, .ctx = &ogg },
@@ -592,6 +622,13 @@ static esp_err_t encode_clip(FILE *file, unsigned seconds, ogg_tail_t *tail, esp
             ++status.capture_sequence;
         }
         xSemaphoreGive(lock);
+        if (frames_written == 1 && live_sink) {
+            ogg.streaming = true;
+            if (ogg.offset) {
+                const size_t size = ogg.offset < sizeof(ogg.preamble) ? ogg.offset : sizeof(ogg.preamble);
+                live_sink(ogg.id, 0, ogg.preamble, size);
+            }
+        }
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     status.capturing = false;
@@ -623,6 +660,10 @@ done:
         if (!ogg.final_page) {
             result = ESP_ERR_NO_MEM;
         }
+    }
+    // Do not transmit an uncorrected tail while the muxer cleans up a failed capture.
+    if (result != ESP_OK) {
+        ogg.streaming = false;
     }
     const esp_muxer_err_t mux_result = esp_muxer_close(mux);
     esp_opus_enc_close(encoder);
@@ -1265,7 +1306,7 @@ static void recorder(void *arg)
         FILE *file = fopen(CAPTURE_PATH, "wb");
         result = ESP_MUXER_ERR_WRITE_DATA;
         if (file) {
-            result = encode_clip(file, clip.recording.seconds, &clip.tail, &capture_error);
+            result = encode_clip(file, &clip.recording, &clip.tail, &capture_error);
             const bool closed = fclose(file) == 0;
             if (result == ESP_OK) {
                 // Never discard a finalized capture because a later filesystem operation reported an error.
@@ -2008,7 +2049,8 @@ static esp_err_t acknowledge_clip(uint32_t id, uint32_t bytes)
         xSemaphoreTake(lock, portMAX_DELAY);
         // A durable receipt for an older clip can make it eligible to free space for the staged capture.
         const bool reclaim_receipt = status.ready && sequence_error == ESP_OK && can_reclaim_space_with_clip(id);
-        if (status.usb_capture || update_reserved || mounting || publishing_recovery ||
+        // A late ACK for a previous clip must not trigger SPIFFS writes during the next recording.
+        if (status.recording || status.stopping || status.usb_capture || update_reserved || mounting || publishing_recovery ||
             (recovery_pending && !reclaim_receipt)) {
             xSemaphoreGive(lock);
             return ESP_ERR_INVALID_STATE;

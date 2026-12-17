@@ -15,6 +15,8 @@ import java.util.function.Consumer;
  * Acknowledgements are never sent until the phone has the complete, persisted and verified file.
  */
 final class Recorder {
+    static final int LIVE = 0x17;
+
     interface Ui {
         void progress(String msg);
 
@@ -26,25 +28,32 @@ final class Recorder {
     private final Ui ui;
     final SharedPreferences prefs;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable checkCapture;
     private static final ExecutorService io = Executors.newSingleThreadExecutor();
     Status status;
     private int epoch;
     private boolean busy;
+    private boolean retryAck;
     private long current;
     private String device;
+    // Keep at most the active clip and its interrupted predecessor across reconnects.
+    private LiveAudio live, paused;
 
     Recorder(Context ctx, Link link, Ui ui) {
         this.link = link;
         this.ui = ui;
+        checkCapture = link::refreshStatus;
         dir = new File(ctx.getFilesDir(), "clips");
         dir.mkdirs();
         prefs = ctx.getSharedPreferences("clips", Context.MODE_PRIVATE);
     }
 
     void reset() {
+        main.removeCallbacks(checkCapture);
         epoch++;
         status = null;
         busy = false;
+        retryAck = false;
         device = null;
     }
 
@@ -57,24 +66,133 @@ final class Recorder {
         ui.progress(s);
     }
 
+    private LiveAudio cached(String address, long id) {
+        if (live != null && live.matches(address, id)) return live;
+        return paused != null && paused.matches(address, id) ? paused : null;
+    }
+
+    private void discard(long id) {
+        if (live != null && live.matches(device, id)) live = null;
+        if (paused != null && paused.matches(device, id)) paused = null;
+    }
+
+    // Lost final 0013 notifications must not strand an otherwise complete live recording.
+    private void watchCapture() {
+        main.removeCallbacks(checkCapture);
+        main.postDelayed(checkCapture, 1800);
+    }
+
+    private void pause() {
+        if (!busy) return;
+        epoch++;
+        finish("传输已暂停");
+    }
+
+    // Receipts are independent of the live and interrupted transfer slots. Never reuse a
+    // previous length: receive() re-reads the board fingerprint and verifies the local file.
+    private Set<String> receipts() {
+        return prefs.getStringSet("ack:" + device, Collections.emptySet());
+    }
+
+    private void pendingReceipt(boolean pending) {
+        Set<String> ids = new HashSet<>(receipts());
+        if (pending) ids.add(Long.toString(current));
+        else ids.remove(Long.toString(current));
+        prefs.edit().putStringSet("ack:" + device, ids).apply();
+    }
+
+    private void resumeReceipt() {
+        for (String value : receipts()) {
+            long id = Long.parseLong(value);
+            if (id <= status.latest) {
+                receivePending(id);
+                return;
+            }
+        }
+    }
+
+    private void receivePending(long id) {
+        receive(id, receipts().contains(Long.toString(id)));
+    }
+
+    void onLive(byte[] packet) {
+        long id = LiveAudio.packetId(packet);
+        if (id == 0 || status != null && status.usb) return;
+        String address = link.deviceId();
+        if (status != null && id <= status.latest) {
+            // The board can publish before the BLE worker has drained its last packets.
+            // Merge those only into the active transfer, never reopen an acknowledged file.
+            if (busy && current == id) {
+                LiveAudio tail = cached(address, id);
+                if (tail != null) tail.put((int) u32(packet, 5), packet, LiveAudio.HEADER);
+            }
+            return;
+        }
+        if (live == null || !live.matches(address, id)) {
+            if (live != null && live.device.equals(address) && id < live.id) return;
+            long previous = prefs.getLong("live:" + address, 0);
+            if (previous > 0 && previous < id) {
+                paused = cached(address, previous);
+                prefs.edit().putLong("resume:" + address, previous).apply();
+            }
+            live = new LiveAudio(address, id);
+            // If the process dies mid-recording, recover the published clip on reconnect.
+            prefs.edit().putLong("live:" + address, id).apply();
+        }
+        int before = live.received();
+        live.put((int) u32(packet, 5), packet, LiveAudio.HEADER);
+        int size = live.received();
+        if (before == 0 || before / 1024 != size / 1024) {
+            watchCapture();
+            ui.progress("录音同步中 · 已接收 " + (size < 1024 ? size + " B" : size / 1024 + " KB"));
+        }
+    }
+
     void notifyStatus(Status next) {
         if (next == null) return;
         Status prev = status;
         status = next;
         device = link.deviceId();
+        String captureKey = "capture:" + device;
+        long baseline = prefs.getLong(captureKey, -1);
         if (next.busy) {
-            if (busy) {
-                epoch++;
-                finish("传输已暂停");
+            if ((next.recording || next.stopping) && !next.usb) {
+                // A disconnect can occur before even the first compressed packet is ready.
+                if (baseline < 0) prefs.edit().putLong(captureKey, next.latest).apply();
+                watchCapture();
             }
+            pause();
             return;
         }
+        main.removeCallbacks(checkCapture);
+        if (baseline >= 0) prefs.edit().remove(captureKey).apply();
         if (next.error != 0 && (prev == null || next.error != prev.error))
             ui.progress("设备录音状态 0x" + Long.toHexString(next.error));
-        if (!busy && next.count > 0) {
+        long pending = prefs.getLong("live:" + device, 0);
+        if (pending > next.latest && baseline >= 0) {
+            // The capture failed before publication. Firmware can reuse this ID.
+            discard(pending);
+            prefs.edit().remove("live:" + device).apply();
+            pending = 0;
+        }
+        if (next.count > 0) {
             long resume = prefs.getLong("resume:" + device, 0);
-            if (prev != null && next.latest > prev.latest) receive(next.latest);
-            else if (resume != 0 && (prev == null || prev.busy)) receive(resume);
+            boolean resumed = prev == null || prev.busy || retryAck;
+            retryAck = false;
+            boolean published = prev != null && next.latest > prev.latest
+                    || baseline >= 0 && next.latest > baseline && pending == 0;
+            if (published && (!busy || current != next.latest)) {
+                // A short capture can finish while listing/downloading, with its start
+                // notification lost. Give this publication priority over older requests.
+                pause();
+                if (pending == 0 && resume > 0 && resume != next.latest)
+                    prefs.edit().putLong("live:" + device, next.latest).apply();
+                receivePending(next.latest);
+            } else if (busy) return;
+            else if (pending > 0 && pending <= next.latest && resumed)
+                receivePending(pending);
+            else if (resume > 0 && resume <= next.latest && resumed) receivePending(resume);
+            else if (resumed && !receipts().isEmpty()) resumeReceipt();
             else if (prev == null) ui.progress("设备有 " + next.count + " 条录音，可点选历史录音接收");
         }
     }
@@ -82,6 +200,7 @@ final class Recorder {
     void list(Consumer<List<Long>> done) {
         if (busy || status == null || status.busy) return;
         busy = true;
+        current = 0;
         ui.progress("读取设备列表…");
         page(new ArrayList<>(), 0, done, ++epoch);
     }
@@ -114,10 +233,15 @@ final class Recorder {
     }
 
     void receive(long id) {
+        receive(id, false);
+    }
+
+    private void receive(long id, boolean receiptOnly) {
         if (busy || status == null || status.busy || id <= 0) return;
         busy = true;
         current = id;
-        prefs.edit().putLong("resume:" + device, id).apply();
+        if (prefs.getLong("live:" + device, 0) != id)
+            prefs.edit().putLong("resume:" + device, id).apply();
         ui.progress("核对第 " + id + " 条录音…");
         final int token = ++epoch;
         link.exchange(
@@ -150,6 +274,14 @@ final class Recorder {
                                 String key = device + "_" + id + "_" + hash;
                                 File part = new File(dir, key + ".part");
                                 File file = new File(dir, key + ".ogg");
+                                if (receiptOnly && !file.isFile()) {
+                                    // Local removal or a changed fingerprint invalidates the
+                                    // pending receipt. Do not silently restore the deleted file.
+                                    clearTransfer();
+                                    finish("未找到原录音副本，未发送回执");
+                                    resumeReceipt();
+                                    return;
+                                }
                                 if (!prefs.edit()
                                         .putInt(key + ":emotion", u(meta, 8))
                                         .putInt(key + ":seconds", seconds)
@@ -157,19 +289,26 @@ final class Recorder {
                                     finish("无法写入录音信息");
                                     return;
                                 }
-                                if (file.isFile()) verify(token, file, file, length, hash);
-                                else block(token, part, file, length, hash);
+                                if (file.isFile()) verify(token, file, file, length, hash, null);
+                                else block(token, part, file, length, hash, cached(device, id), 0);
                             });
                 });
     }
 
-    private void block(int token, File part, File file, int length, String hash) {
+    private void block(
+            int token, File part, File file, int length, String hash, LiveAudio stream, int from) {
         if (token != epoch) return;
-        if (part.length() >= length) {
-            verify(token, part, file, length, hash);
+        int offset = stream == null ? (int) part.length() : stream.missingFrom(from);
+        if (offset >= length) {
+            verify(
+                    token,
+                    part,
+                    file,
+                    length,
+                    hash,
+                    stream == null ? null : stream.snapshot(length));
             return;
         }
-        int offset = (int) part.length();
         link.exchange(
                 query(2, current, offset),
                 data -> {
@@ -181,25 +320,48 @@ final class Recorder {
                         finish("传输暂停，点选原录音继续");
                         return;
                     }
-                    try (FileOutputStream out = new FileOutputStream(part, true)) {
-                        out.write(data);
-                    } catch (IOException ex) {
-                        finish("无法写入手机存储");
-                        return;
+                    if (stream != null) {
+                        stream.put(offset, data, 0);
+                    } else {
+                        try (FileOutputStream out = new FileOutputStream(part, true)) {
+                            out.write(data);
+                        } catch (IOException ex) {
+                            finish("无法写入手机存储");
+                            return;
+                        }
                     }
-                    int progress = (int) (100L * part.length() / length);
-                    ui.progress("接收第 " + current + " 条录音   " + progress + "%");
-                    block(token, part, file, length, hash);
+                    long count = stream == null ? part.length() : stream.received();
+                    long progress = 100L * Math.min(count, length) / length;
+                    ui.progress(
+                            (stream == null ? "接收" : "补齐")
+                                    + "第 "
+                                    + current
+                                    + " 条录音   "
+                                    + progress
+                                    + "%");
+                    block(token, part, file, length, hash, stream, offset + data.length);
                 });
     }
 
-    private void verify(int token, File src, File dst, int length, String hash) {
+    private void verify(int token, File src, File dst, int length, String hash, byte[] assembled) {
         ui.progress("校验录音…");
         io.execute(
                 () -> {
                     try {
+                        if (assembled != null) Files.write(src.toPath(), assembled);
                         if (src.length() != length || !digest(src).equals(hash)) {
                             if (!src.equals(dst)) Files.deleteIfExists(src.toPath());
+                            if (assembled != null) {
+                                // Never ACK an unverified stream. Retry once from stored bytes.
+                                main.post(
+                                        () -> {
+                                            if (token != epoch) return;
+                                            discard(current);
+                                            ui.progress("同步校验未通过，正在重新接收");
+                                            block(token, src, dst, length, hash, null, 0);
+                                        });
+                                return;
+                            }
                             throw new IOException("文件校验失败，未发回执");
                         }
                         validateOgg(Files.readAllBytes(src.toPath()));
@@ -212,16 +374,11 @@ final class Recorder {
                         main.post(
                                 () -> {
                                     if (token != epoch) return;
-                                    ui.saved(dst);
+                                    boolean retry = receipts().contains(Long.toString(current));
+                                    if (!retry) pendingReceipt(true);
+                                    if (!retry || !src.equals(dst)) ui.saved(dst);
                                     link.exchange(
-                                            query(4, current, length),
-                                            v -> {
-                                                if (token != epoch) return;
-                                                if (v != null && v.length == 1 && u(v, 0) == 1) {
-                                                    prefs.edit().remove("resume:" + device).apply();
-                                                    finish("手机已保存，设备已确认");
-                                                } else finish("手机已保存，设备回执待重试");
-                                            });
+                                            query(4, current, length), v -> acknowledged(token, v, retry));
                                 });
                     } catch (Exception e) {
                         main.post(
@@ -230,6 +387,33 @@ final class Recorder {
                                 });
                     }
                 });
+    }
+
+    private void acknowledged(int token, byte[] result, boolean retry) {
+        if (token != epoch) return;
+        if (result == null || result.length != 1 || u(result, 0) != 1) {
+            finish("手机已保存，设备回执待重试");
+            if (!retry) {
+                // The next recording can start just before the first ACK reaches the board.
+                retryAck = true;
+                watchCapture();
+            }
+            return;
+        }
+        boolean streamed = prefs.getLong("live:" + device, 0) == current;
+        long resume = prefs.getLong("resume:" + device, 0);
+        clearTransfer();
+        finish("手机已保存，设备已确认");
+        if (streamed && resume > 0 && resume != current && resume <= status.latest) receivePending(resume);
+        else resumeReceipt();
+    }
+
+    private void clearTransfer() {
+        pendingReceipt(false);
+        discard(current);
+        for (String key : new String[]{"live:" + device, "resume:" + device}) {
+            if (prefs.getLong(key, 0) == current) prefs.edit().remove(key).apply();
+        }
     }
 
     List<File> all() {

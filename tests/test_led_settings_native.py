@@ -26,7 +26,9 @@ class LedSettingsNativeTests(unittest.TestCase):
                  "-I", str(app), "-I", str(components / "bsp" / "include"),
                  "-I", str(tests / "breath_archive_native" / "stubs"),
                  "-I", str(tests / "audio_store_native" / "stubs"),
+                 "-I", str(tests / "app_control_native" / "stubs"),
                  str(tests / "led_settings_native_test.c"), str(app / "led_settings.c"),
+                 str(app / "preferences.c"), str(app / "toy.c"),
                  "-o", str(executable)],
                 check=True,
             )

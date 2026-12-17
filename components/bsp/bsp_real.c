@@ -17,6 +17,8 @@
 #include "toy_gpio_input.h"
 #include "toy_i2s_mic.h"
 #ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+#include "driver/usb_serial_jtag.h"
+#include "esp_sleep.h"
 #include "toy_drv2605l.h"
 #else
 #include "toy_vibration.h"
@@ -24,6 +26,7 @@
 
 enum {
 #ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    // V12-0603, both assembly variants. SW4 shorts NOSE to ground.
     MIC_SD = 1, MIC_SCK = 2,
     BUTTON_POWER = -1, BUTTON_OUT = 41, BUTTON_DEBOUNCE_MS = 20, BUTTON_PULL_UP = 1,
     HAPTIC_SDA = 17, HAPTIC_SCL = 18, HAPTIC_ENABLE = 38,
@@ -267,6 +270,11 @@ static void init_optional_peripherals(void)
 
 esp_err_t bsp_init(void)
 {
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    // U5 is powered by SYS_RAW. Keep EN low through startup, even with J2 disabled
+    // or if the I2C bus cannot be created. R19 is in series, not a pull-down.
+    ESP_RETURN_ON_ERROR(toy_drv2605l_hold_disabled(HAPTIC_ENABLE), TAG, "Cannot disable DRV2605L");
+#endif
     ESP_RETURN_ON_ERROR(nvs_flash_init(), TAG, "NVS init failed");
     ESP_RETURN_ON_ERROR(toy_gpio_input_init(&button, BUTTON_OUT, BUTTON_PULL_UP,
                                             BUTTON_DEBOUNCE_MS, button_polarity),
@@ -384,9 +392,8 @@ bsp_diagnostics_t bsp_read_diagnostics(void)
     };
 }
 
-void bsp_write_outputs(const bsp_outputs_t *output)
+static esp_err_t write_light(const bsp_outputs_t *output)
 {
-    set_vibration(output->motor);
     if (peripherals.led_ready && (led_layout_dirty || output->red != applied_light.red ||
                                   output->green != applied_light.green ||
                                   output->blue != applied_light.blue || output->brightness != applied_light.brightness ||
@@ -401,7 +408,88 @@ void bsp_write_outputs(const bsp_outputs_t *output)
             ESP_LOGW(TAG, "LED ring output failed: %s", esp_err_to_name(result));
         }
         led_write_failed = result != ESP_OK;
+        return result;
     }
+    return ESP_OK;
+}
+
+void bsp_write_outputs(const bsp_outputs_t *output)
+{
+    set_vibration(output->motor);
+    write_light(output);
+}
+
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+// The light regulator and main LDO share SW3. Use a black frame and keep DIN, PDM CLK
+// and motor EN pulled low while the corresponding digital peripherals are gated.
+static esp_err_t sleep_pin_low(gpio_num_t pin)
+{
+    ESP_RETURN_ON_ERROR(gpio_sleep_set_direction(pin, GPIO_MODE_DISABLE), TAG, "Sleep direction");
+    ESP_RETURN_ON_ERROR(gpio_sleep_set_pull_mode(pin, GPIO_PULLDOWN_ONLY), TAG, "Sleep pull");
+    return gpio_sleep_sel_en(pin);
+}
+
+static esp_err_t wait_for_sw4(void)
+{
+    if (gpio_get_level(BUTTON_OUT) == 0) {
+        return ESP_OK;
+    }
+    // Manual light sleep would break a connected USB Serial/JTAG session on ESP32-S3.
+    if (usb_serial_jtag_is_connected()) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+    ESP_RETURN_ON_ERROR(sleep_pin_low(HAPTIC_ENABLE), TAG, "Motor sleep");
+    ESP_RETURN_ON_ERROR(sleep_pin_low(MIC_SCK), TAG, "PDM sleep");
+    if (peripherals.led_ready) {
+        ESP_RETURN_ON_ERROR(sleep_pin_low(CONFIG_TOY_BSP_LED_GPIO), TAG, "LED sleep");
+    }
+    // GPIO41 is a digital GPIO, not an RTC pin. Only light sleep supports this wake source.
+    ESP_RETURN_ON_ERROR(gpio_wakeup_enable(BUTTON_OUT, GPIO_INTR_LOW_LEVEL), TAG, "SW4 wake pin");
+    esp_err_t result = esp_sleep_enable_gpio_wakeup();
+    if (result == ESP_OK) {
+        if (gpio_get_level(BUTTON_OUT) != 0) {
+            result = usb_serial_jtag_is_connected() ? ESP_ERR_NOT_FINISHED : esp_light_sleep_start();
+            if (result == ESP_ERR_SLEEP_REJECT && gpio_get_level(BUTTON_OUT) == 0) {
+                // The user pressed the button after we sampled it but before sleep entry.
+                result = ESP_OK;
+            }
+        }
+        const esp_err_t cleanup = esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+        if (cleanup != ESP_OK && (result == ESP_OK || result == ESP_ERR_NOT_FINISHED)) {
+            result = cleanup;
+        }
+    }
+    const esp_err_t disabled = gpio_wakeup_disable(BUTTON_OUT);
+    if (disabled != ESP_OK && (result == ESP_OK || result == ESP_ERR_NOT_FINISHED)) {
+        result = disabled;
+    }
+    return result;
+}
+#endif
+
+esp_err_t bsp_sleep_until_nose(void)
+{
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    if (!motor_standby) {
+        bsp_set_standby(true);
+    }
+    // Always retry a failed RMT frame, even if the last confirmed frame was already black.
+    led_layout_dirty |= led_write_failed;
+    ESP_RETURN_ON_ERROR(write_light(&(bsp_outputs_t){0}), TAG, "Cannot turn off LEDs");
+    if (mic_ready && !bsp_mic_in_standby()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const esp_err_t result = wait_for_sw4();
+    if (result == ESP_ERR_NOT_FINISHED) {
+        return result;
+    }
+    // Re-arm the input like a cold boot. A held SW4 stays inactive until a debounced release.
+    const esp_err_t rearmed = toy_gpio_input_init(&button, BUTTON_OUT, BUTTON_PULL_UP,
+                                                  BUTTON_DEBOUNCE_MS, button_polarity);
+    return result == ESP_OK ? rearmed : result;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }
 
 uint8_t bsp_led_count(void) { return peripherals.led_ready ? (uint8_t)ring.count : 0; }

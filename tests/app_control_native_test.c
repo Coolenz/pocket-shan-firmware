@@ -15,6 +15,7 @@ static esp_err_t fingerprint_result;
 static uint8_t feed_wire[WIRE_FEED_STATUS_LEN];
 static unsigned feed_updates;
 static uint8_t guide_wire[3];
+static uint8_t timing_wire[8];
 static unsigned guide_updates;
 static bool collect_audio_status;
 static uint8_t audio_wire[WIRE_AUDIO_STATUS_LEN], extended_audio_wire[WIRE_AUDIO_STATUS_EXTENDED_LEN];
@@ -39,10 +40,13 @@ enum { BOARD_LED_SLEEP_AT = 60000, BOARD_LED_WAKE_AT = BOARD_LED_SLEEP_AT + 40,
 static unsigned board_led_standby_changes;
 static bool pocket_mic_standby;
 static unsigned pocket_idle_statuses;
+static bool pocket_refusal_reported;
+static unsigned pocket_record_edges;
 static uint32_t board_led_state_at[2];
 typedef enum {
     BOARD_FEED, BOARD_BLE_STOP, BOARD_NOSE_STOP, BOARD_MIXED_STOP, BOARD_BLE_STOP_AND_NOSE, BOARD_BLE_STOP_DISCONNECT,
     BOARD_RECORD_END, BOARD_SHORT_RECORD, BOARD_SHUTDOWN, BOARD_HOLD_BOUNDARY, BOARD_RECORD_OFFLINE, BOARD_LED_STANDBY,
+    BOARD_IDLE_SLEEP,
 } board_scenario_t;
 static board_scenario_t board_scenario;
 static unsigned board_breath_reports, board_observations;
@@ -66,6 +70,50 @@ static uint32_t microphone_counts[3];
 static unsigned microphone_publications;
 static shutdown_handler_t registered_shutdown;
 static jmp_buf board_done;
+
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+static unsigned radio_stops, radio_resumes, sleep_polls;
+static bool radio_suspended;
+static uint32_t wake_at;
+
+unsigned uxQueueMessagesWaiting(QueueHandle_t queue)
+{
+    assert(queue == commands);
+    return queued;
+}
+
+esp_err_t connectivity_ble_suspend(uint32_t idle_ms)
+{
+    assert(idle_ms == 300000 && archive_capture_held && led_update_held && !radio_suspended);
+    assert(board_scenario == BOARD_IDLE_SLEEP && pocket_mic_standby && !queued);
+    ++radio_stops;
+    if (radio_stops == 1) {
+        assert(board_ms == 300040); // A transfer outlasts two busy flash polls.
+        return ESP_ERR_INVALID_STATE;
+    }
+    assert(board_ms == (radio_stops == 2 ? 301040 : wake_at + 300000));
+    radio_suspended = true;
+    return ESP_OK;
+}
+
+esp_err_t bsp_sleep_until_nose(void)
+{
+    assert(archive_capture_held && led_update_held && radio_suspended && pocket_mic_standby);
+    assert(board_mode == MODE_IDLE && !board_recording);
+    if (++sleep_polls <= 2) return ESP_ERR_NOT_FINISHED; // USB host still present.
+    board_ms += 1200000; // No toy or radio polling until SW4.
+    wake_at = board_ms;
+    return ESP_OK;
+}
+
+esp_err_t connectivity_ble_resume(void)
+{
+    assert(!archive_capture_held && !led_update_held && radio_suspended && board_ms == wake_at);
+    radio_suspended = false;
+    ++radio_resumes;
+    return ESP_OK;
+}
+#endif
 
 static esp_err_t enqueue_feed(uint8_t operation, uint32_t token, uint8_t emotion)
 {
@@ -92,6 +140,7 @@ void bsp_sim_squeeze(uint8_t strength) { assert(false); }
 esp_err_t audio_store_record_with_color(unsigned seconds, uint8_t emotion, const uint8_t rgb[3])
 {
     if (board_running) {
+        if (TOY_V7_CONTROLS && board_ms == 32100) return ESP_ERR_INVALID_STATE;
         const unsigned expected_seconds = board_scenario == BOARD_RECORD_OFFLINE ? 10 : AUDIO_STORE_MAX_SECONDS;
         assert(seconds == expected_seconds && emotion == TOY_CALM && rgb[0] == 66 && rgb[1] == 216 && rgb[2] == 121);
         board_recording = true;
@@ -111,7 +160,7 @@ esp_err_t audio_store_record_available(uint8_t emotion, const uint8_t rgb[3])
 esp_err_t audio_store_stop(void)
 {
     if (TOY_V7_CONTROLS) {
-        assert(board_ms == 15480 && board_recording);
+        assert((board_ms == 15480 || board_ms == 29680) && board_recording);
         board_recording = false;
     }
     if (board_running && board_scenario == BOARD_HOLD_BOUNDARY && !TOY_V7_CONTROLS) {
@@ -269,6 +318,13 @@ static void publish_microphone_diagnostics(void)
 
 void vTaskDelay(TickType_t delay)
 {
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    if (board_scenario == BOARD_IDLE_SLEEP) {
+        assert(delay == pdMS_TO_TICKS(20) && radio_suspended && !archive_capture_held && !led_update_held);
+        board_ms += 20;
+        return;
+    }
+#endif
     if (checking_microphone) {
         assert(delay == pdMS_TO_TICKS(20));
         board_ms += 20;
@@ -300,28 +356,61 @@ void vTaskSuspend(TaskHandle_t task)
 
 void vTaskDelayUntil(TickType_t *wake, TickType_t period)
 {
-    assert(board_running && period == pdMS_TO_TICKS(20));
+    const unsigned period_ms = TOY_V7_CONTROLS && !pocket_mic_standby ? 10 : 20;
+    assert(board_running && period == pdMS_TO_TICKS(period_ms));
     const uint32_t tick = board_ms;
-    board_ms += 20;
+    board_ms += period_ms;
     *wake += period;
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    if (board_scenario == BOARD_IDLE_SLEEP) {
+        assert(!radio_suspended && !archive_capture_held && !led_update_held && !board_recording);
+        assert(board_ms < 3001100 && board_mode == MODE_IDLE);
+        if (board_ms == 10000) *wake = pdMS_TO_TICKS(board_ms = 299980);
+        archive_write_busy = board_ms == 300000;
+        audio_store_busy = board_ms == 300020;
+        if (radio_resumes && tick == wake_at) {
+            assert(!pocket_mic_standby && *wake == pdMS_TO_TICKS(board_ms));
+            if (radio_resumes == 2) longjmp(board_done, 1);
+        }
+        return;
+    }
+#endif
     if (TOY_V7_CONTROLS) {
-        // Taps start and stop the guide immediately. A hold records until release.
-        const uint8_t expected_mode = tick >= 10180 && tick < 13280 ? MODE_GUIDE :
-                                      tick >= 14300 && tick < 15500 ? MODE_RECORD : MODE_IDLE;
+        // A single tap toggles the guide on release. The physical hold stops on release.
+        const bool guiding = (tick >= 10180 && tick < 13080) || (tick >= 31000 && tick < 31700) || tick >= 32580;
+        const bool recording = (tick >= 14300 && tick < 15490) || (tick >= 28600 && tick < 29690);
+        const uint8_t expected_mode = guiding ? MODE_GUIDE : recording ? MODE_RECORD : MODE_IDLE;
         assert(board_mode == expected_mode);
-        if (board_ms == 5000 || board_ms == 10000 || board_ms == 20000 ||
+        if (board_ms == 10000) current_session = 0;
+        if (board_ms == 10120) current_session = 2;
+        if (board_ms == 5000 || board_ms == 20000 ||
             board_ms == 25000 || board_ms == 27000) {
             // Repeated sync of the same profile must neither postpone standby nor wake the microphone.
             const uint8_t sync[] = {WIRE_VERSION, CMD_SET_EMOTION_PROFILE, TOY_CALM, MODE_IDLE,
-                                    44, 1, 250, 0, 169, 203, 176};
+                                    44, 1, 250, 0, 66, 216, 121};
             assert(queue_command(sync, sizeof(sync), current_session) == ESP_OK);
         }
         if (board_ms == 16200) {
-            // The deletion dialog takes ownership of the pending tap at 16000 ms.
+            // The deletion dialog takes ownership of the next held press.
             const uint8_t request[] = {WIRE_VERSION, CMD_DELETE_CLIP, 7, 0, 0, 0, 1, 0, 0, 0};
             assert(queue_command(request, sizeof(request), current_session) == ESP_OK);
         }
-        if (board_ms == 28460) longjmp(board_done, 1);
+        if (board_ms == 28600 || board_ms == 32100) {
+            // First command arrives during a physical press. Second is refused before the first frame.
+            const uint8_t record[] = {WIRE_VERSION, CMD_RECORD_AUDIO, AUDIO_STORE_MAX_SECONDS, 0};
+            assert(queue_command(record, sizeof(record), current_session) == ESP_OK);
+        }
+        if (board_ms == 29680) {
+            const uint8_t stop[] = {WIRE_VERSION, CMD_STOP_RECORDING};
+            assert(queue_command(stop, sizeof(stop), current_session) == ESP_OK);
+        }
+        if (board_ms == 30100 || board_ms == 31000 || board_ms == 31700 || board_ms == 32600) {
+            // Stop in idle, start on the press edge, stop normally, then stale stop on a new link.
+            const uint8_t command[] = {WIRE_VERSION, board_ms == 31000 ? CMD_START : CMD_STOP};
+            assert(queue_command(command, sizeof(command), current_session) == ESP_OK);
+            if (board_ms == 32600) ++current_session;
+        }
+        if (board_ms == 33600) longjmp(board_done, 1);
     } else if (board_scenario == BOARD_LED_STANDBY) {
         if (board_ms == BOARD_LED_SLEEP_AT - 200) {
             // A late poll moves the periodic BLE report away from the standby boundary.
@@ -404,11 +493,13 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
 bsp_inputs_t bsp_read_inputs(uint32_t now)
 {
     assert(board_running && now == board_ms);
+    if (board_scenario == BOARD_IDLE_SLEEP) return (bsp_inputs_t){0};
     if (TOY_V7_CONTROLS) {
-        if ((now >= 13300 && now < 15480) || (now >= 16000 && now < 16240)) {
-            return (bsp_inputs_t){.nose_pressed = now == 13300 || now == 16000, .nose_down = true};
+        if ((now >= 13300 && now < 15480) || (now >= 16000 && now < 16240) ||
+            (now >= 28500 && now < 28750)) {
+            return (bsp_inputs_t){.nose_pressed = now == 13300 || now == 16000 || now == 28500, .nose_down = true};
         }
-        const uint32_t taps[] = {10100, 13200};
+        const uint32_t taps[] = {10100, 13000, 31000, 32500};
         for (size_t i = 0; i < sizeof(taps) / sizeof(*taps); ++i) {
             if (now - taps[i] < 80) {
                 return (bsp_inputs_t){.nose_pressed = now == taps[i], .nose_down = true};
@@ -471,16 +562,16 @@ void bsp_write_outputs(const bsp_outputs_t *outputs)
 {
     assert(board_running && outputs);
     if (TOY_V7_CONTROLS) {
-        if (board_ms >= 14320 && board_ms < 15500) {
+        if ((board_ms >= 14310 && board_ms < 15490) || (board_ms >= 28610 && board_ms < 29690)) {
             assert(outputs->red == 255 && outputs->green == 255 && outputs->blue == 255);
-            if (board_ms == 15320) assert(outputs->brightness == 60);
+            if (board_ms == 15310) assert(outputs->brightness == 60);
         } else {
             assert(outputs->red == 66 && outputs->green == 216 && outputs->blue == 121);
-            if (board_ms < 12180 || board_ms >= 13280) {
+            if (board_ms < 12180 || board_ms >= 13080) {
                 assert(outputs->brightness == (pocket_mic_standby ? 5 : 20));
             }
         }
-        const uint32_t pulses[] = {12180, 13280, 13460, 14320, 15500, 15680};
+        const uint32_t pulses[] = {14310, 15490, 15670, 28610, 29690, 29870};
         bool motor = false;
         for (size_t i = 0; i < sizeof(pulses) / sizeof(*pulses); ++i) {
             motor |= board_ms - pulses[i] < 100;
@@ -538,7 +629,12 @@ void bsp_set_standby(bool standby)
 {
     if (TOY_V7_CONTROLS) {
         assert(board_running && standby != pocket_mic_standby);
-        assert(board_ms == (standby ? (board_led_standby_changes == 0 ? 10000 : 26300) : 10100));
+        if (board_scenario == BOARD_IDLE_SLEEP) {
+            pocket_mic_standby = standby;
+            return;
+        }
+        const uint32_t transitions[] = {10000, 10100, 26300, 28500};
+        assert(board_led_standby_changes < 4 && board_ms == transitions[board_led_standby_changes]);
         pocket_mic_standby = standby;
         ++board_led_standby_changes;
         return;
@@ -583,11 +679,24 @@ esp_err_t led_settings_save(const led_settings_t *settings)
 void led_settings_apply(const led_settings_t *settings) { led_applied = *settings; }
 void led_settings_render(const led_settings_t *settings, bsp_outputs_t *output) { abort(); }
 
+static uint8_t prefs_wire[16];
+static unsigned saves, discoveries;
+esp_err_t preferences_load(toy_settings_t *settings) { return ESP_ERR_NOT_FOUND; }
+esp_err_t preferences_save(const toy_settings_t *settings)
+{
+    assert(archive_capture_held && led_update_held);
+    ++saves;
+    return led_save_result;
+}
+void connectivity_ble_request_discovery(void) { ++discoveries; }
+void audio_store_set_live_sink(audio_store_live_sink_t sink) { assert(sink == connectivity_ble_offer_audio); }
+void connectivity_ble_offer_audio(uint32_t id, uint32_t offset, const uint8_t *data, size_t length) { abort(); }
 esp_err_t audio_store_init(void) { assert(checking_startup); return ESP_OK; }
 audio_store_status_t audio_store_status(void)
 {
     assert(board_running);
     return (audio_store_status_t){ .ready = true, .recording = board_recording,
+                                  .free_bytes = TOY_V7_CONTROLS ? 512 * 1024 : 0,
                                   .capturing = board_recording && (TOY_V7_CONTROLS || board_scenario == BOARD_RECORD_END ||
                                       (board_scenario == BOARD_RECORD_OFFLINE && board_ms >= 220)),
                                   .capture_level = board_recording && board_scenario == BOARD_RECORD_END &&
@@ -639,7 +748,7 @@ esp_err_t audio_store_delete(uint32_t id)
 }
 bool audio_store_reserve_update(void)
 {
-    assert(led_pixels && archive_capture_held && !led_update_held);
+    assert((led_pixels || board_scenario == BOARD_IDLE_SLEEP) && archive_capture_held && !led_update_held);
     led_update_held = !audio_store_busy;
     return led_update_held;
 }
@@ -684,6 +793,32 @@ esp_err_t connectivity_ble_start(const char *name, connectivity_ble_control_t co
 }
 void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t *packet, size_t length)
 {
+    if (board_scenario == BOARD_IDLE_SLEEP) {
+        if (channel == CONNECTIVITY_BLE_STATE_EXTENDED) {
+            assert(packet[1] == TOY_IDLE && packet[8] == (pocket_mic_standby ? 5 : 20));
+        }
+        return;
+    }
+#ifdef V12_CONTROL_TRACE
+    if (board_running && (channel == CONNECTIVITY_BLE_GUIDE_TIMING || channel == CONNECTIVITY_BLE_STATE_EXTENDED ||
+                          channel == CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED)) {
+        printf("V12_BLE %lu %s ", (unsigned long)board_ms,
+               channel == CONNECTIVITY_BLE_GUIDE_TIMING ? "001a" :
+               channel == CONNECTIVITY_BLE_STATE_EXTENDED ? "0010" : "0013");
+        for (size_t i = 0; i < length; ++i) printf("%02x", (unsigned)packet[i]);
+        putchar('\n');
+    }
+#endif
+    if (channel == CONNECTIVITY_BLE_GUIDE_TIMING) {
+        assert(length == sizeof(timing_wire));
+        memcpy(timing_wire, packet, length);
+        return;
+    }
+    if (channel == CONNECTIVITY_BLE_PREFERENCES || channel == CONNECTIVITY_BLE_PALETTE) {
+        assert(length == (channel == CONNECTIVITY_BLE_PALETTE ? 16 : 11));
+        memcpy(prefs_wire, packet, length);
+        return;
+    }
     if (channel == CONNECTIVITY_BLE_LED_SETTINGS) {
         assert(led_pixels && length == sizeof(led_wire));
         memcpy(led_wire, packet, length);
@@ -697,6 +832,16 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
         assert(channel == CONNECTIVITY_BLE_AUDIO_DELETE && length == sizeof(delete_wire));
         memcpy(delete_wire, packet, length);
         return;
+    }
+    if (board_running && TOY_V7_CONTROLS && channel == CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED) {
+        if (board_ms == 14300 || board_ms == 15480 || board_ms == 28600 || board_ms == 29680) {
+            assert((bool)(packet[1] & 2) == board_recording);
+            ++pocket_record_edges;
+        }
+        if (board_ms == 32100) {
+            assert(read_u32(packet + 12) == ESP_ERR_INVALID_STATE);
+            pocket_refusal_reported = true;
+        }
     }
     const bool recording_fixture = board_running && board_scenario == BOARD_RECORD_OFFLINE &&
         (channel == CONNECTIVITY_BLE_AUDIO_STATUS || channel == CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED);
@@ -753,7 +898,7 @@ void connectivity_ble_publish(connectivity_ble_channel_t channel, const uint8_t 
     const bool extended = channel == CONNECTIVITY_BLE_STATE_EXTENDED;
     if (TOY_V7_CONTROLS && extended) {
         assert((bool)(packet[13] & 128) == pocket_mic_standby);
-        if (board_ms >= 26300) {
+        if (board_ms >= 26300 && board_ms < 28500) {
             assert(board_ms == 26300 + 1000 * pocket_idle_statuses++);
             assert(packet[8] == 5 && !(packet[13] & 1));
         }
@@ -897,6 +1042,8 @@ static void check_finite_guide_wire(void)
     assert(dispatch(&toy, 0, &mode) && toy.phase == TOY_CALIBRATE);
     publish_guide(&toy);
     assert(memcmp(guide_wire, (uint8_t[]){1, 0xc7, TOY_GUIDE_46}, sizeof(guide_wire)) == 0);
+    publish_guide_timing(&toy, 0);
+    assert(!memcmp(timing_wire, (uint8_t[]){1, 3, 4, 0, 6, 0, 0, 0}, 8));
 
     const unsigned running_updates = guide_updates;
     current_session = 0;
@@ -1551,18 +1698,87 @@ static void check_audio_fingerprint_transfer(void)
     assert(transfer_audio(request, sizeof(request), reply, sizeof(reply), &count) == ESP_FAIL && count == SIZE_MAX);
 }
 
+static void check_pocket_settings(void)
+{
+    toy_t toy;
+    toy_init(&toy, 0);
+    led_pixels = 5;
+    uint8_t mode = 0;
+    uint8_t prefs[] = {1, 23, 21, 5, 42, 0, 0, 80, 6, 0, 10};
+    assert(queue_command(prefs, sizeof(prefs) - 1, current_session) == ESP_ERR_INVALID_ARG);
+    for (int i = 0; i < 2; ++i) {
+        assert(queue_command(prefs, sizeof(prefs), current_session) == ESP_OK && dispatch(&toy, 10, &mode));
+        assert(prefs_wire[1] == LED_OK && !memcmp(prefs + 2, prefs_wire + 2, sizeof(prefs) - 2));
+        assert(saves == 1 && !archive_capture_held && !led_update_held);
+    }
+    assert(toy_outputs(&toy, 10).brightness == 42);
+    const uint8_t start[] = {1, CMD_START};
+    assert(queue_command(start, sizeof(start), current_session) == ESP_OK && dispatch(&toy, 20, &mode));
+    assert(toy.inhale_ms == 6000 && !toy.hold_ms && toy.exhale_ms == 10000);
+    prefs[8] = 31;
+    assert(queue_command(prefs, sizeof(prefs), current_session) == ESP_OK && !dispatch(&toy, 30, &mode));
+    assert(prefs_wire[1] == LED_INVALID && prefs_wire[8] == 6 && saves == 1);
+    prefs[8] = 7;
+    audio_store_busy = true;
+    assert(queue_command(prefs, sizeof(prefs), current_session) == ESP_OK && !dispatch(&toy, 40, &mode));
+    assert(prefs_wire[1] == LED_BUSY && !archive_capture_held);
+    audio_store_busy = false;
+    led_save_result = ESP_FAIL;
+    assert(queue_command(prefs, sizeof(prefs), current_session) == ESP_OK && !dispatch(&toy, 50, &mode));
+    assert(prefs_wire[1] == LED_STORAGE_ERROR && prefs_wire[8] == 6 && !led_update_held);
+    led_save_result = ESP_OK;
+    const uint8_t colors[] = {1, 24, 22, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    assert(queue_command(colors, sizeof(colors), current_session) == ESP_OK && dispatch(&toy, 60, &mode));
+    assert(prefs_wire[1] == LED_OK && !memcmp(colors + 2, prefs_wire + 2, sizeof(colors) - 2));
+    assert(toy.color_target.channel[0] == 7 && toy.inhale_ms == 6000);
+    toy_emotion(&toy, TOY_HAPPY, 70);
+    assert(toy.color_target.channel[0] == 4 && toy.color_target.channel[2] == 6);
+    // A write during an exercise changes the saved values, not the running clock.
+    assert(queue_command(prefs, sizeof(prefs), current_session) == ESP_OK && dispatch(&toy, 80, &mode));
+    publish_guide_timing(&toy, 80);
+    assert(prefs_wire[8] == 7 && !memcmp(timing_wire, (uint8_t[]){1, 2, 6, 0, 10, 0, 0, 0}, 8));
+    toy_stop(&toy, NULL, 100, NULL);
+    assert(toy_start_nose_guide(&toy, 110));
+    publish_guide_timing(&toy, 110);
+    assert(!memcmp(timing_wire, (uint8_t[]){1, 1, 7, 0, 10, 0, 90, 0}, 8));
+    publish_guide_timing(&toy, 91110);
+    assert(read_u16(timing_wire + 6) == 1);
+    toy_stop(&toy, NULL, 91111, NULL);
+    publish_guide_timing(&toy, 91111);
+    assert(!memcmp(timing_wire, (uint8_t[]){1, 0, 0, 0, 0, 0, 0, 0}, 8));
+    led_pixels = 0;
+}
+
 int main(void)
 {
     check_audio_status_wire();
     commands = &pending;
     if (TOY_V7_CONTROLS) {
         current_session = 1;
+        check_pocket_settings();
         board_running = true;
         if (setjmp(board_done) == 0) run_toy(&ready_storage);
-        assert(record_starts == 1 && available_record_starts == 1 && record_stops == 1);
+        assert(record_starts == 2 && available_record_starts == 1 && record_stops == 2);
+        assert(pocket_record_edges == 4 && pocket_refusal_reported && discoveries == 1);
         assert(delete_checks == 1 && clip_delete.state == CLIP_DELETE_DONE);
-        assert(board_led_standby_changes == 3 && pocket_idle_statuses == 3);
-        puts("V12 app loop passed: wake, tap guide on/off, hold to record, release to stop, delete confirmation");
+        assert(board_led_standby_changes == 4 && pocket_idle_statuses == 3);
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+        board_scenario = BOARD_IDLE_SLEEP;
+        board_ms = 0;
+        board_mode = MODE_IDLE;
+        current_session = 0;
+        idle_sleep_t power = {.last_input_at = UINT32_MAX - 10000};
+        assert(!sleep_until_nose(&power, 290000)); // Recovery mode must stay available.
+        app_enable_idle_sleep();
+        assert(!sleep_until_nose(&power, 289998)); // 299999 ms across the uptime wrap.
+        queued = true;
+        assert(!sleep_until_nose(&power, 289999));
+        queued = false;
+        if (setjmp(board_done) == 0) run_toy(&ready_storage);
+        assert(radio_stops == 3 && radio_resumes == 2 && sleep_polls == 4);
+        assert(record_starts == 2 && record_stops == 2 && !pocket_mic_standby);
+#endif
+        puts("V12 app loop passed: wake, guide, hold-to-record, release, remote control, delete confirmation");
         return 0;
     }
     toy_t toy;

@@ -10,13 +10,14 @@ menu "Zhihu board"
     if !TOY_BSP_USE_MOCK
 
         config TOY_BSP_POCKET_SHAN_V12
-            bool "Use Pocket-shan V12 board wiring"
+            bool "Use Pocket-shan V12-0603 PCB wiring"
             default n
             select TOY_BSP_MIC_AIRFLOW
             help
-                Select the V12 PDM microphone on GPIO1/GPIO2, five LEDs on GPIO10,
-                active-low SW4 on GPIO41, and DRV2605L on GPIO17/GPIO18/GPIO38.
-                Boot and reset remain dedicated. No digital airflow input is used.
+                Both the 63-part and 61-part assemblies use a PDM microphone on
+                GPIO1/GPIO2, five WS2812B-B-V6 LEDs on GPIO10, active-low SW4 on
+                GPIO41 and DRV2605L on GPIO17/GPIO18/GPIO38. The PCB has no
+                digital airflow, FSR, battery ADC or differential pressure input.
 
         config TOY_BSP_V12_ERM_MV
             int "V12 ERM motor drive in mV (0 disables vibration)"
@@ -91,7 +92,8 @@ menu "Zhihu board"
             default 10 if TOY_BSP_POCKET_SHAN_V12
             default 41
             help
-                The default board connects the belly LED strip DIN to GPIO41.
+                The wired development board uses GPIO41. V12-0603 uses GPIO10
+                and reserves GPIO41 for the nose switch.
 
         choice TOY_BSP_LED_LAYOUT
             prompt "WS2812B pixel layout"
@@ -135,66 +137,66 @@ menu "Zhihu board"
             default y
 
         config TOY_BSP_FSR_GPIO
-            int "FSR voltage divider ADC1 GPIO (-1 disables squeeze input)"
+            int "FSR voltage divider ADC1 GPIO (-1 disables squeeze input)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 10
             default -1
             help
                 Use an available ESP32-S3 ADC1 pin (GPIO1 through GPIO10).
 
         config TOY_BSP_FSR_RELEASED_RAW
-            int "FSR released 12-bit ADC value"
+            int "FSR released 12-bit ADC value" if !TOY_BSP_POCKET_SHAN_V12
             range 0 4095
             default 0
 
         config TOY_BSP_FSR_PRESSED_RAW
-            int "FSR fully pressed 12-bit ADC value"
+            int "FSR fully pressed 12-bit ADC value" if !TOY_BSP_POCKET_SHAN_V12
             range 0 4095
             default 4095
 
         config TOY_BSP_BATTERY_GPIO
-            int "Battery voltage divider ADC1 GPIO (-1 disables measurement)"
+            int "Battery voltage divider ADC1 GPIO (-1 disables measurement)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 10
             default -1
             help
                 Connect the divider output to an available ESP32-S3 ADC1 pin (GPIO1 through GPIO10).
 
         config TOY_BSP_BATTERY_DIVIDER_NUM
-            int "Battery voltage to ADC voltage ratio numerator"
+            int "Battery voltage to ADC voltage ratio numerator" if !TOY_BSP_POCKET_SHAN_V12
             range 1 10000
             default 2
 
         config TOY_BSP_BATTERY_DIVIDER_DEN
-            int "Battery voltage to ADC voltage ratio denominator"
+            int "Battery voltage to ADC voltage ratio denominator" if !TOY_BSP_POCKET_SHAN_V12
             range 1 10000
             default 1
 
         config TOY_BSP_BATTERY_EMPTY_MV
-            int "Battery voltage at 0 percent (mV)"
+            int "Battery voltage at 0 percent (mV)" if !TOY_BSP_POCKET_SHAN_V12
             range 2500 4600
             default 3300
 
         config TOY_BSP_BATTERY_FULL_MV
-            int "Battery voltage at 100 percent (mV)"
+            int "Battery voltage at 100 percent (mV)" if !TOY_BSP_POCKET_SHAN_V12
             range 2500 4600
             default 4200
 
         config TOY_BSP_SDP31_SDA
-            int "SDP31 I2C SDA GPIO (-1 disables SDP31)"
+            int "SDP31 I2C SDA GPIO (-1 disables SDP31)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 48
             default -1
 
         config TOY_BSP_SDP31_SCL
-            int "SDP31 I2C SCL GPIO (-1 disables SDP31)"
+            int "SDP31 I2C SCL GPIO (-1 disables SDP31)" if !TOY_BSP_POCKET_SHAN_V12
             range -1 48
             default -1
 
         config TOY_BSP_SDP31_ADDRESS
-            hex "SDP31 7-bit I2C address"
+            hex "SDP31 7-bit I2C address" if !TOY_BSP_POCKET_SHAN_V12
             range 0x21 0x23
             default 0x21
 
         config TOY_BSP_SDP31_INVERT
-            bool "Invert the SDP31 differential pressure polarity"
+            bool "Invert the SDP31 differential pressure polarity" if !TOY_BSP_POCKET_SHAN_V12
             default n
 
     endif

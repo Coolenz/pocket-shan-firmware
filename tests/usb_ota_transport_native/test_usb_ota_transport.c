@@ -488,6 +488,43 @@ static void check_invalid_prefixes(void)
     check_backup_preserved(BEGIN_SMALL, small, sizeof(small), invalid);
 }
 
+static bool read_ble_status(usb_ota_ble_status_t *status)
+{
+    assert(!serial.recovery);
+    *status = (usb_ota_ble_status_t){
+        .address = {0xaa, 0xbb, 0xcc, 0x0d, 0xee, 0xff}, .synced = true, .advertising = true,
+        .interval_ms = 100, .starts = UINT32_MAX, .last_error = -7,
+    };
+    return true;
+}
+
+static bool ble_unavailable(usb_ota_ble_status_t *status)
+{
+    (void)status;
+    return false;
+}
+
+static void check_ble_status(void)
+{
+    memset(&serial, 0, sizeof(serial));
+    serial.target_missing = serial.recording = true;
+    usb_ota_set_ble_status(read_ble_status);
+    drive("UOTA BLE unwanted\nUOTA BLE\n");
+    assert(strcmp(serial.output, "UOTA BLE 1 AA:BB:CC:0D:EE:FF 1 1 0 100 4294967295 -7\n") == 0);
+    assert(!serial.next_target_lookups && !serial.partition_reads && !serial.reserve_calls && !serial.begin_calls);
+
+    memset(&serial, 0, sizeof(serial));
+    serial.recovery = true;
+    drive("UOTA BLE\n");
+    serial.recovery = false;
+    usb_ota_set_ble_status(ble_unavailable);
+    drive("UOTA BLE\n");
+    usb_ota_set_ble_status(NULL);
+    drive("UOTA BLE\n");
+    assert(strcmp(serial.output, "UOTA ERROR ESP_ERR_NOT_SUPPORTED\n"
+                  "UOTA ERROR ESP_ERR_NOT_SUPPORTED\nUOTA ERROR ESP_ERR_NOT_SUPPORTED\n") == 0);
+}
+
 static bool reserve_pcm(void)
 {
     assert(!pcm.reserved);
@@ -644,6 +681,8 @@ int main(void)
     check_layout(false, true, false, "UOTA LAYOUT 1 65536 8323072 8388608 8323072 0 0\n");
     check_layout(true, false, true, "UOTA LAYOUT 1 65536 8323072 0 0 10485760 6291456\n");
     puts("USB OTA layout passed: current and legacy maps, read-only during recording and recovery without OTA target");
+    check_ble_status();
+    puts("USB BLE status passed: read-only snapshot, recovery and missing source");
     check_pcm_reservation();
     puts("USB recording passed: microphone busy, start and transport failures, recovery, and reservation release");
     return 0;

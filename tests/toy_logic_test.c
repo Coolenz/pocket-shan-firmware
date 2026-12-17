@@ -191,7 +191,7 @@ static void test_timestamped_sample_when_stopping(void)
     }
 }
 
-static void test_five_minute_nose_guide(void)
+static void test_ninety_second_nose_guide(void)
 {
     const uint32_t start = UINT32_MAX - 90000;
     const bsp_inputs_t quiet = {0};
@@ -200,24 +200,24 @@ static void test_five_minute_nose_guide(void)
     toy_init(&toy, start);
     assert(toy_start_nose_guide(&toy, start));
     unsigned reports = 0;
-    for (uint32_t elapsed = 0; elapsed <= 302300; elapsed += 20) {
+    for (uint32_t elapsed = 0; elapsed <= 92300; elapsed += 20) {
         const uint32_t now = start + elapsed;
         if (toy_step(&toy, &quiet, now, &report)) {
             ++reports;
             assert(report.count == reports && !report.valid);
             assert(elapsed == 2000 + 12000 * reports && report.completed_at == now);
         }
-        if (elapsed < 302000) {
+        if (elapsed < 92000) {
             assert(toy.phase != TOY_IDLE && toy.guide_mode == GUIDE_NOSE);
         } else {
-            assert(toy.phase == TOY_IDLE && reports == 25 && toy.count == 25);
-            const uint32_t stop_ms = elapsed - 302000;
+            assert(toy.phase == TOY_IDLE && reports == 7 && toy.count == 7);
+            const uint32_t stop_ms = elapsed - 92000;
             assert(toy_outputs(&toy, now).motor == (stop_ms < 100 || (stop_ms >= 180 && stop_ms < 280)));
         }
     }
     // A fresh press starts at zero. A manual stop cancels only that session.
-    assert(toy_start_nose_guide(&toy, start + 303000) && toy.count == 0);
-    assert(!toy_stop(&toy, &quiet, start + 304000, &report));
+    assert(toy_start_nose_guide(&toy, start + 93000) && toy.count == 0);
+    assert(!toy_stop(&toy, &quiet, start + 94000, &report));
     assert(toy.phase == TOY_IDLE && toy.count == 0);
     assert(toy_start_preset(&toy, TOY_GUIDE_426, start + 305000));
     assert(!toy_start_nose_guide(&toy, start + 305020));
@@ -1298,7 +1298,7 @@ static void test_guide_haptic_priority(void)
             toy_emotion(&toy, now == 7980 ? TOY_ANXIOUS : now == 13980 ? TOY_CALM : TOY_TIRED, now);
         }
         if (nose_gesture(&nose, now == 12720, now >= 12720 && now <= 14720, now) == NOSE_LONG_PRESS) {
-            assert(now == 14720 && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_GUIDE);
+            assert(now == 14720 && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_COALESCED);
             toy_stop(&toy, NULL, now, NULL);
             assert(toy.phase == TOY_IDLE && toy.pending_mood_haptic == TOY_MOOD_HAPTIC_NONE);
             nose_set_mode(&nose, NOSE_IDLE);
@@ -1446,7 +1446,7 @@ int main(void)
     test_breathing();
     test_stop_at_exhale_deadline();
     test_timestamped_sample_when_stopping();
-    test_five_minute_nose_guide();
+    test_ninety_second_nose_guide();
     test_breath_count_beyond_legacy_limit();
     test_long_exhale_guide();
     test_box_guide();

@@ -37,6 +37,7 @@ static uint8_t chunk[CHUNK_SIZE];
 static uint8_t audio_block[AUDIO_BLOCK_SAMPLES * AUDIO_MAX_SAMPLE_BYTES];
 static const usb_ota_pcm_source_t *pcm_source;
 static const usb_ota_update_guard_t *update_guard;
+static bool (*read_ble_status)(usb_ota_ble_status_t *status);
 
 static bool send_bytes(const void *bytes, size_t size)
 {
@@ -293,6 +294,21 @@ static void send_layout(void)
     send_reply(reply);
 }
 
+static void send_ble_status(usb_ota_boot_status_t status)
+{
+    usb_ota_ble_status_t ble = {0};
+    if (status != USB_OTA_BOOT_READY || !read_ble_status || !read_ble_status(&ble)) {
+        send_error(ESP_ERR_NOT_SUPPORTED);
+        return;
+    }
+    const uint8_t *mac = ble.address;
+    char reply[96];
+    snprintf(reply, sizeof(reply), "UOTA BLE 1 %02X:%02X:%02X:%02X:%02X:%02X %d %d %d %u %lu %d\n",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ble.synced, ble.advertising, ble.connected,
+             (unsigned)ble.interval_ms, (unsigned long)ble.starts, ble.last_error);
+    send_reply(reply);
+}
+
 static void handle_command(const char *command, usb_ota_boot_status_t status)
 {
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
@@ -367,6 +383,8 @@ static void ota_task(void *arg)
             line[length] = '\0';
             if (strcmp(line, "UOTA LAYOUT") == 0) {
                 send_layout();
+            } else if (strcmp(line, "UOTA BLE") == 0) {
+                send_ble_status(status);
             } else if (strcmp(line, "UOTA RECORD") == 0) {
                 if (status == USB_OTA_BOOT_READY) {
                     send_recording();
@@ -393,6 +411,11 @@ void usb_ota_set_pcm_source(const usb_ota_pcm_source_t *source)
 void usb_ota_set_update_guard(const usb_ota_update_guard_t *guard)
 {
     update_guard = guard && guard->reserve && guard->release ? guard : NULL;
+}
+
+void usb_ota_set_ble_status(bool (*read_status)(usb_ota_ble_status_t *status))
+{
+    read_ble_status = read_status;
 }
 
 esp_err_t usb_ota_start(usb_ota_boot_status_t status)

@@ -21,7 +21,7 @@ class BootNativeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output_dir:
             executable = Path(output_dir) / "test_boot.exe"
             command = [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(fixture / "stubs")]
-            for component in ("app", "bsp", "usb_ota"):
+            for component in ("app", "bsp", "connectivity", "usb_ota"):
                 command.extend(("-I", str(project / "components" / component / "include")))
             command.extend((str(fixture / "test_boot.c"), str(project / "main" / "main.c"), "-o", str(executable)))
             subprocess.run(command, check=True)

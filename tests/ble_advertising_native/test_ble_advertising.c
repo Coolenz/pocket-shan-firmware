@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "ble_advertising.h"
+#include "connectivity_ble.h"
 #include "esp_log.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
@@ -57,9 +58,33 @@ int ble_hs_synced(void)
     return synced;
 }
 
+int ble_hs_id_copy_addr(uint8_t type, uint8_t *address, int *is_nrpa)
+{
+    assert(synced && type <= 1 && !is_nrpa);
+    memcpy(address, (uint8_t[]){1, 2, 3, 4, 5, type}, 6);
+    return 0;
+}
+
+static connectivity_ble_status_t snapshot(void)
+{
+    connectivity_ble_status_t value;
+    assert(connectivity_ble_get_status(&value));
+    assert(value.advertising == advertising && value.synced == synced);
+    assert(!value.connected || !advertising);
+    assert(!!value.interval_ms == advertising);
+    return value;
+}
+
 int ble_gap_adv_active(void)
 {
     return advertising;
+}
+
+int ble_gap_adv_stop(void)
+{
+    assert(advertising && synced && !in_gap_callback && !in_timer_callback);
+    advertising = false;
+    return 0;
 }
 
 int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *fields)
@@ -118,12 +143,24 @@ void ble_npl_event_init(struct ble_npl_event *event, ble_npl_event_fn *callback,
     *event = (struct ble_npl_event){ .callback = callback, .arg = arg };
 }
 
+void ble_npl_event_deinit(struct ble_npl_event *event)
+{
+    assert(event->callback && host_event_queue.queued != event);
+    event->callback = NULL;
+}
+
 void ble_npl_eventq_put(struct ble_npl_eventq *queue, struct ble_npl_event *event)
 {
     assert(queue == &host_event_queue && queue->initialized);
-    assert(in_timer_callback && !in_gap_callback);
+    assert(!in_gap_callback);
     assert(!queue->queued || queue->queued == event);
     queue->queued = event;
+}
+
+void ble_npl_eventq_remove(struct ble_npl_eventq *queue, struct ble_npl_event *event)
+{
+    assert(queue == &host_event_queue && queue->initialized && event->callback);
+    if (queue->queued == event) queue->queued = NULL;
 }
 
 int ble_npl_callout_init(struct ble_npl_callout *callout, struct ble_npl_eventq *queue,
@@ -148,6 +185,13 @@ void ble_npl_callout_stop(struct ble_npl_callout *callout)
 {
     assert(callout == restart_callout);
     callout->active = false;
+}
+
+void ble_npl_callout_deinit(struct ble_npl_callout *callout)
+{
+    assert(callout == restart_callout && !callout->active);
+    ble_npl_event_deinit(&callout->event);
+    restart_callout = NULL;
 }
 
 ble_npl_time_t ble_npl_time_ms_to_ticks32(uint32_t ms)
@@ -202,6 +246,7 @@ static void expect_fast_or_fixed(void)
 {
     assert(advertising);
     assert(interval_units == 160);
+    assert(snapshot().interval_ms == 100 && !snapshot().last_error);
 #ifdef TEST_ADAPTIVE_ADVERTISING
     assert(duration_ms == 30000);
 #else
@@ -212,10 +257,21 @@ static void expect_fast_or_fixed(void)
 static void expect_idle_or_fixed(void)
 {
     assert(advertising && duration_ms == BLE_HS_FOREVER);
-#ifdef TEST_ADAPTIVE_ADVERTISING
+#ifdef CONFIG_TOY_BLE_FAST_RECONNECT
+    assert(interval_units == 400 && snapshot().interval_ms == 250);
+#elif defined(TEST_ADAPTIVE_ADVERTISING)
     assert(interval_units == 1600);
 #else
     assert(interval_units == 160);
+#endif
+}
+
+static void expect_reconnect(void)
+{
+#ifdef CONFIG_TOY_BLE_FAST_RECONNECT
+    expect_fast_or_fixed();
+#else
+    expect_idle_or_fixed();
 #endif
 }
 
@@ -244,8 +300,12 @@ static void test_phases_and_connections(void)
     assert(startup_completions == 1 && startup_result == 0 && address_type == ADDRESS_TYPE);
     assert(start_calls == 1 && !restart_callout->active);
     expect_fast_or_fixed();
+    const connectivity_ble_status_t first = snapshot();
+    assert(first.starts == 1 && !first.connected);
+    assert(!memcmp(first.address, (uint8_t[]){ADDRESS_TYPE, 5, 4, 3, 2, 1}, 6));
 
     on_connect(BLE_HS_EBUSY);
+    assert(snapshot().last_error == BLE_HS_EBUSY);
     expect_restart(1);
     expect_fast_or_fixed();
 
@@ -257,21 +317,54 @@ static void test_phases_and_connections(void)
     expect_idle_or_fixed();
 #endif
 
+    deliver((struct ble_gap_event){ .type = BLE_GAP_EVENT_ADV_COMPLETE, .adv_complete.reason = 0 });
+    expect_restart(RETRY_MS);
+    expect_idle_or_fixed();
     const unsigned previous_starts = start_calls;
     deliver((struct ble_gap_event){ .type = BLE_GAP_EVENT_ADV_COMPLETE, .adv_complete.reason = 0 });
-    assert(!restart_callout->active);  // A completion with reason 0 may accompany a connection.
+    assert(restart_callout->active);
     on_connect(0);
+    assert(snapshot().connected && snapshot().starts == previous_starts);
     assert(!advertising && !restart_callout->active && start_calls == previous_starts);
     on_disconnect(CONNECTION + 1);
     assert(!restart_callout->active);
     on_disconnect(CONNECTION);
+    assert(!snapshot().connected);
     assert(!advertising && start_calls == previous_starts);
     expect_restart(1);
-    expect_idle_or_fixed();
+    expect_reconnect();
 
     on_connect(BLE_HS_EBUSY);
     expect_restart(1);
+    expect_reconnect();
+}
+
+static void press_nose(void)
+{
+    connectivity_ble_request_discovery();
+    struct ble_npl_event *queued = host_event_queue.queued;
+    host_event_queue.queued = NULL;
+    assert(queued);
+    queued->callback(queued);
+}
+
+static void test_nose_discovery(void)
+{
+    on_advertising_timeout();
+    expect_restart(1);
     expect_idle_or_fixed();
+    press_nose();
+#ifdef TEST_ADAPTIVE_ADVERTISING
+    expect_restart(1);
+#endif
+    expect_fast_or_fixed();
+    press_nose();
+    assert(advertising && !restart_callout->active);
+    on_connect(0);
+    press_nose();
+    assert(snapshot().connected && !restart_callout->active);
+    on_disconnect(CONNECTION);
+    expect_restart(1);
 }
 
 static void test_retry_and_reset(void)
@@ -288,6 +381,7 @@ static void test_retry_and_reset(void)
     const unsigned previous_starts = start_calls;
     synced = false;
     ble_advertising_reset();
+    assert(!snapshot().connected && !snapshot().synced);
     assert(!restart_callout->active);
     stale->callback(stale);
     assert(!advertising && start_calls == previous_starts);
@@ -295,6 +389,7 @@ static void test_retry_and_reset(void)
     synced = true;
     ble_advertising_sync(OTHER_ADDRESS_TYPE, NULL);
     assert(address_type == OTHER_ADDRESS_TYPE);
+    assert(snapshot().address[0] == OTHER_ADDRESS_TYPE);
     expect_fast_or_fixed();
     assert(start_calls == previous_starts + 1);
     stale->callback(stale);
@@ -307,7 +402,7 @@ static void test_retry_and_reset(void)
     assert(!restart_callout->active && !advertising && start_calls == previous_starts + 1);
     on_disconnect(CONNECTION);
     expect_restart(1);
-    expect_idle_or_fixed();
+    expect_reconnect();
 }
 
 static void test_disconnect_without_preceding_connect(void)
@@ -320,7 +415,7 @@ static void test_disconnect_without_preceding_connect(void)
     on_disconnect(CONNECTION);
     assert(!advertising && start_calls == previous_starts);
     expect_restart(1);
-    expect_idle_or_fixed();
+    expect_reconnect();
 }
 
 static void test_runtime_controller_backoff(void)
@@ -418,8 +513,11 @@ static void test_reset_cancels_startup_callback_and_old_timer(void)
 
 int main(void)
 {
+    connectivity_ble_status_t status;
+    assert(!connectivity_ble_get_status(&status) && !connectivity_ble_get_status(NULL));
     assert(ble_advertising_init(&canteen, &toy, on_gap_event) == 0);
     test_phases_and_connections();
+    test_nose_discovery();
     test_disconnect_without_preceding_connect();
     test_retry_and_reset();
     test_runtime_controller_backoff();
@@ -427,6 +525,22 @@ int main(void)
     test_initial_retry_and_permanent_error();
     test_bounded_startup_attempts();
     test_reset_cancels_startup_callback_and_old_timer();
+    const connectivity_ble_status_t before_sleep = snapshot();
+    assert(before_sleep.advertising && !before_sleep.connected);
+    advertising = false;
+    connectivity_ble_request_discovery();
+    assert(host_event_queue.queued);
+    ble_advertising_pause(true);
+    ble_advertising_deinit();
+    assert(!host_event_queue.queued);
+    assert(!restart_callout && connectivity_ble_get_status(&status));
+    assert(!status.synced && !status.connected && !status.advertising && !status.interval_ms);
+    assert(!memcmp(status.address, before_sleep.address, 6));
+    connectivity_ble_request_discovery();
+    assert(!host_event_queue.queued);
+    assert(ble_advertising_init(&canteen, &toy, on_gap_event) == 0);
+    ble_advertising_sync(ADDRESS_TYPE, NULL);
+    assert(snapshot().advertising && snapshot().starts == before_sleep.starts + 1);
 #ifdef TEST_ADAPTIVE_ADVERTISING
     puts("Adaptive BLE advertising passed: fast/idle intervals, startup retry, reconnects and reset");
 #else

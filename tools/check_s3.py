@@ -111,11 +111,25 @@ def guide_text(data):
     except GuideCheckError as error:
         raise CheckError(str(error)) from error
     supported = "、".join(label for preset, label in enumerate(GUIDE_PRESETS) if mask & (1 << preset)) or "未知"
-    current = "待机" if active == 0xFF else choice_text(active, GUIDE_PRESETS)
+    current = "无正在使用的预设" if active == 0xFF else choice_text(active, GUIDE_PRESETS)
     if mask & GUIDE_FINITE_ACTIVE:
         current += "（三轮练习）"
     finite = "，支持三轮练习" if mask & GUIDE_FINITE_SUPPORTED else ""
     return f"当前 {current}，支持 {supported}{finite}"
+
+
+def guide_timing_text(data):
+    check_packet(data, "本次引导", 8)
+    _, mode, inhale, hold, exhale, rest, left = struct.unpack("<6BH", data)
+    if mode == 0 and not any(data[2:]):
+        return "未运行"
+    if (mode not in (1, 2, 3) or not 1 <= inhale <= 30 or hold > 30
+            or not 1 <= exhale <= 30 or rest > 30 or not (1 <= left <= 90 if mode == 1 else left == 0)):
+        raise CheckError("本次引导参数超出范围")
+    kind = ("", "鼻键定时", "持续引导", "三轮练习")[mode]
+    rhythm = f"{inhale}–{hold}–{exhale}" + (f"–{rest}" if rest else "")
+    remaining = f"，剩余 {left // 60}:{left % 60:02d}" if mode == 1 else ""
+    return f"{kind}，{rhythm} 秒{remaining}"
 
 
 def emotion_profile_text(data):
@@ -192,8 +206,9 @@ def diagnostics_text(data):
     button = (f"{'按下' if flags & 128 else '释放'}（原始 {int(bool(flags & 64))}），累计按下 {presses}"
               if flags & 4 else "未就绪")
     airflow = (f"{'有气流' if flags & 32 else '静止'}（原始 {int(bool(flags & 16))}），累计跳变 {edges}"
-               if flags & 8 else "未就绪")
-    return f"麦克风 {mic}\n  鼻键 GPIO2 {button}\n  气流 GPIO42 {airflow}"
+               if flags & 8 else "未启用")
+    # The diagnostics packet carries levels, not board pin assignments.
+    return f"麦克风 {mic}\n  鼻键 {button}\n  数字气流 {airflow}"
 
 
 def mic_faults_text(data):
@@ -379,26 +394,39 @@ async def reconnect_s3(original, address, scanner, create_client, bleak_error, *
     if original.is_connected:
         raise CheckError(f"原{purpose}连接仍未断开")
 
+    async with open_s3_link(address, scanner, create_client, bleak_error, purpose=purpose) as link:
+        yield link
+
+
+@asynccontextmanager
+async def open_s3_link(address, scanner, create_client, bleak_error, *, first_device=None, purpose=None):
+    """Retry only connection and service discovery, always on the selected address."""
     last_error = None
-    for _ in range(BLE_RECONNECT_ATTEMPTS):
+    for attempt in range(BLE_RECONNECT_ATTEMPTS):
         client = None
         try:
             try:
-                device = await asyncio.wait_for(
-                    scanner.find_device_by_address(address, timeout=BLE_TIMEOUT), BLE_TIMEOUT + 2,
-                )
+                device = first_device if attempt == 0 else None
+                if device is None:
+                    device = await asyncio.wait_for(
+                        scanner.find_device_by_address(address, timeout=BLE_TIMEOUT), BLE_TIMEOUT + 2,
+                    )
                 if device is None or device.address.casefold() != address.casefold():
                     raise CheckError("未发现原设备的广播")
                 client = create_client(device)
                 await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
                 service = client.services.get_service(SERVICE_UUID)
                 if service is None:
-                    raise CheckError("重连的设备未提供 S3 联调 GATT 服务")
+                    raise CheckError("设备未提供 S3 联调 GATT 服务")
             except (bleak_error, OSError, TimeoutError, asyncio.TimeoutError, CheckError) as error:
                 last_error = error
+                if attempt + 1 < BLE_RECONNECT_ATTEMPTS:
+                    print(f"BLE  准备重试连接 {address}（{error}）", flush=True)
                 continue
 
-            print(f"BLE  已重新连接 {DEVICE_NAME}（{address}）", flush=True)
+            action = "已重新连接" if purpose else "已连接"
+            print(f"BLE  {action} {DEVICE_NAME}（{address}）", flush=True)
+            # Never repeat a command or transfer after handing the link to the caller.
             yield client, service
             return
         finally:
@@ -406,7 +434,8 @@ async def reconnect_s3(original, address, scanner, create_client, bleak_error, *
                 await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
 
     reason = str(last_error) or type(last_error).__name__
-    raise CheckError(f"尝试 {BLE_RECONNECT_ATTEMPTS} 次后仍无法重连原{purpose}设备（{address}）。{reason}") from last_error
+    action = f"重连原{purpose}设备" if purpose else "连接设备"
+    raise CheckError(f"尝试 {BLE_RECONNECT_ATTEMPTS} 次后仍无法{action}（{address}）。{reason}") from last_error
 
 
 async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rounds=False,
@@ -443,14 +472,8 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
         def create_client(device):
             return BleakClient(device, timeout=BLE_TIMEOUT, winrt={"use_cached_services": False})
 
-        client = create_client(board)
-        try:
-            await asyncio.wait_for(client.connect(), BLE_TIMEOUT)
-            service = client.services.get_service(SERVICE_UUID)
-            if service is None:
-                raise CheckError("设备未提供 S3 联调 GATT 服务")
-
-            print(f"BLE  已连接 {DEVICE_NAME}（{board.address}）", flush=True)
+        async with open_s3_link(board.address, BleakScanner, create_client, BleakError,
+                                first_device=board) as (client, service):
             if usb_capture is not None:
                 if __package__:
                     from .usb_ota import OtaError
@@ -554,6 +577,9 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
             guide = service.get_characteristic(f"{UUID_STEM}000e")
             if guide is not None:
                 characteristics.append(("引导节拍", guide, guide_text))
+            timing = service.get_characteristic(f"{UUID_STEM}001a")
+            if timing is not None:
+                characteristics.append(("本次引导", timing, guide_timing_text))
             emotion_profile = service.get_characteristic(f"{UUID_STEM}000f")
             if emotion_profile is not None:
                 characteristics.append(("情绪参数", emotion_profile, emotion_profile_text))
@@ -592,9 +618,6 @@ async def check_ble(monitor, *, guide_test=None, guide_cycles=1, guide_three_rou
                 if loop.time() + 1 > end:
                     break
                 await asyncio.sleep(1)
-        finally:
-            if client.is_connected:
-                await asyncio.wait_for(client.disconnect(), BLE_TIMEOUT)
     except ImportError as error:
         raise CheckError(f"BLE 后端缺少依赖，请在当前 Python 环境重新安装 bleak（{error}）") from error
     except (TimeoutError, asyncio.TimeoutError) as error:
@@ -613,7 +636,7 @@ def main(argv=None):
     mode.add_argument("--guide-test", choices=GUIDE_TEST_PRESETS,
                       help="从待机启动引导，通过 BLE 通知验收阶段时序和震动指令")
     mode.add_argument("--nose-guide-test", action="store_true",
-                      help="按提示短按鼻键开始引导，十口后长按 2 秒退出，BLE 只读")
+                      help="开发板短按鼻键开始引导，五口后按提示提前退出，BLE 只读")
     mode.add_argument("--record-test", type=int, choices=range(1, 61), metavar="秒",
                       help="从待机发起 1–60 秒板载录音，通过 BLE 下载并校验 Ogg Opus")
     mode.add_argument("--nose-record-test", action="store_true",

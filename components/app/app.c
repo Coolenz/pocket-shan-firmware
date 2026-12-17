@@ -22,6 +22,7 @@
 #include "interaction_profile.h"
 #include "led_settings.h"
 #include "nose.h"
+#include "preferences.h"
 #include "sdkconfig.h"
 #include "toy.h"
 #include "wire_le.h"
@@ -38,6 +39,7 @@ enum {
     CMD_CANTEEN_WAIT, CMD_CANTEEN_EMOTION, CMD_CANTEEN_CANCEL, CMD_STOP_RECORDING,
     CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
     CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL, CMD_START_FINITE_GUIDE, CMD_LED_SETTINGS,
+    CMD_PREFERENCES, CMD_PALETTE,
     TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
     TRANSFER_METADATA_COLOR, TRANSFER_FINGERPRINT, TRANSFER_LIST_AFTER,
     AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
@@ -49,17 +51,21 @@ enum {
     MIC_STARTUP_PROGRESS_REPORTS = 2,
     TOY_RESTART_QUIESCE_MS = 40,
     ARCHIVE_SHUTDOWN_FLUSH_MS = 250,
+    IDLE_SLEEP_MS = 5 * 60 * 1000,
+    SLEEP_RETRY_MS = 1000,
     QUEUE_DEPTH = 16,
     WIRE_DELETE_LEN = 14,
     WIRE_FEED_STATUS_LEN = 6,
     WIRE_LED_SETTINGS_LEN = 12, WIRE_LED_COMMAND_LEN = 11,
+    WIRE_PREFERENCES_LEN = 11, WIRE_PALETTE_LEN = 16,
     WIRE_MIC_BOARD_CAPTURE_SUPPORTED = 1u << 1, WIRE_MIC_BOARD_CAPTURING = 1u << 2,
     WIRE_GUIDE_FINITE_RUNNING = 1u << 6, WIRE_GUIDE_FINITE_SUPPORTED = 1u << 7,
 };
 
 _Static_assert((unsigned)WIRE_STATE_EXTENDED_LEN <= CONNECTIVITY_BLE_PACKET_MAX,
                "Extended state must fit a GATT notification at the default ATT MTU");
-_Static_assert(WIRE_LED_COMMAND_LEN <= WIRE_EMOTION_COMMAND_LEN, "LED command must fit the app queue");
+_Static_assert(sizeof(toy_preferences_t) == WIRE_PREFERENCES_LEN - 4, "Unexpected preferences layout");
+_Static_assert(sizeof(toy_rgb_t) * TOY_EMOTION_COUNT == WIRE_PALETTE_LEN - 4, "Unexpected palette layout");
 
 enum { LED_PREVIEW = 1, LED_SAVE, LED_DEFAULTS, LED_REVERT };
 enum { LED_OK, LED_INVALID, LED_BUSY, LED_STORAGE_ERROR };
@@ -72,13 +78,14 @@ static const uint8_t command_lengths[] = {
     [CMD_SET_EMOTION_PROFILE] = WIRE_EMOTION_COMMAND_LEN,
     [CMD_FEED_START] = 6, [CMD_FEED_APPLY] = 7, [CMD_FEED_CANCEL] = 6,
     [CMD_START_FINITE_GUIDE] = 3, [CMD_LED_SETTINGS] = WIRE_LED_COMMAND_LEN,
+    [CMD_PREFERENCES] = WIRE_PREFERENCES_LEN, [CMD_PALETTE] = WIRE_PALETTE_LEN,
 };
 static const toy_emotion_t feed_emotions[] = {
     TOY_CALM, TOY_CALM, TOY_HAPPY, TOY_HAPPY, TOY_HAPPY,
     TOY_HAPPY, TOY_HAPPY, TOY_ANXIOUS, TOY_ANXIOUS,
 };
 
-typedef struct { uint8_t bytes[WIRE_EMOTION_COMMAND_LEN]; uint32_t session; } command_t;
+typedef struct { uint8_t bytes[CONNECTIVITY_BLE_PACKET_MAX]; uint32_t session; } command_t;
 typedef struct { bool ready; toy_breath_t breath; } stop_breath_t;
 typedef struct { bsp_inputs_t input; uint32_t at; bool ready; } input_poll_t;
 typedef enum { FEED_IDLE, FEED_WAITING, FEED_APPLIED, FEED_ENDED, FEED_REJECTED_BUSY } feed_status_t;
@@ -94,6 +101,7 @@ static esp_err_t clip_delete_result;
 static uint8_t breath_boot_nonce[BREATH_BOOT_NONCE_LEN];
 static bool breath_archive_writable;
 static atomic_uint toy_restart_state;
+static atomic_bool idle_sleep_enabled;
 static struct {
     led_settings_t active, saved;
     uint32_t preview_session;
@@ -163,6 +171,11 @@ static esp_err_t queue_command(const uint8_t *packet, size_t length, uint32_t se
         if (packet[2] < LED_PREVIEW || packet[2] > LED_REVERT || read_u32(packet + 3) == 0) {
             return ESP_ERR_INVALID_ARG;
         }
+        break;
+    case CMD_PREFERENCES:
+    case CMD_PALETTE:
+        if (!TOY_V7_CONTROLS) return ESP_ERR_NOT_SUPPORTED;
+        if (!read_u16(packet + 2)) return ESP_ERR_INVALID_ARG;
         break;
     case CMD_NOSE:
         if (!bsp_sim_available()) {
@@ -348,6 +361,9 @@ static void start_recording(toy_t *toy, unsigned seconds, uint32_t now, bool may
                                      : audio_store_record_available(toy->emotion, color.channel);
     if (result == ESP_OK) {
         toy_set_recording(toy, true, false, now);
+    } else if (TOY_V7_CONTROLS) {
+        // USB capture can reject the request without changing the store's last error.
+        record_request_error = result;
     }
 }
 
@@ -474,22 +490,33 @@ static void initialize_led_settings(void)
     }
 }
 
+static bool reserve_shared_io(void)
+{
+    // Exclude archive writes, recordings and OTA during NVS writes or a sleep transition.
+    if (!breath_archive_reserve_usb_capture()) {
+        return false;
+    }
+    if (!audio_store_reserve_update()) {
+        breath_archive_release_usb_capture();
+        return false;
+    }
+    return true;
+}
+
+static void release_shared_io(void)
+{
+    audio_store_release_update();
+    breath_archive_release_usb_capture();
+}
+
 static uint8_t persist_led_settings(const led_settings_t *settings)
 {
     if (led_state.stored && memcmp(settings, &led_state.saved, sizeof(*settings)) == 0) {
         return LED_OK;
     }
-    // Share the flash reservations with recording and USB OTA before opening NVS for writes.
-    if (!breath_archive_reserve_usb_capture()) {
-        return LED_BUSY;
-    }
-    if (!audio_store_reserve_update()) {
-        breath_archive_release_usb_capture();
-        return LED_BUSY;
-    }
+    if (!reserve_shared_io()) return LED_BUSY;
     const esp_err_t result = led_settings_save(settings);
-    audio_store_release_update();
-    breath_archive_release_usb_capture();
+    release_shared_io();
     if (result != ESP_OK) {
         ESP_LOGW("app", "LED settings save failed: %s", esp_err_to_name(result));
         return LED_STORAGE_ERROR;
@@ -497,6 +524,46 @@ static uint8_t persist_led_settings(const led_settings_t *settings)
     led_state.saved = *settings;
     led_state.stored = true;
     return LED_OK;
+}
+
+static void publish_preferences(const toy_t *toy, bool palette, uint16_t token, uint8_t result)
+{
+    uint8_t packet[WIRE_PALETTE_LEN] = {WIRE_VERSION, result};
+    write_u16(packet + 2, token);
+    if (palette) {
+        memcpy(packet + 4, toy->settings.palette, sizeof(toy->settings.palette));
+        connectivity_ble_publish(CONNECTIVITY_BLE_PALETTE, packet, WIRE_PALETTE_LEN);
+    } else {
+        memcpy(packet + 4, &toy->settings.preferences, sizeof(toy->settings.preferences));
+        connectivity_ble_publish(CONNECTIVITY_BLE_PREFERENCES, packet, WIRE_PREFERENCES_LEN);
+    }
+}
+
+static bool handle_preferences(toy_t *toy, const uint8_t *packet, uint32_t now)
+{
+    const bool palette = packet[1] == CMD_PALETTE;
+    toy_settings_t next = toy->settings;
+    if (palette) memcpy(next.palette, packet + 4, sizeof(next.palette));
+    else memcpy(&next.preferences, packet + 4, sizeof(next.preferences));
+    uint8_t result = LED_OK;
+    if (!toy_preferences_valid(&next.preferences)) {
+        result = LED_INVALID;
+    } else if (memcmp(&next, &toy->settings, sizeof(next)) != 0) {
+        if (!reserve_shared_io()) {
+            result = LED_BUSY;
+        } else {
+            if (preferences_save(&next) != ESP_OK) result = LED_STORAGE_ERROR;
+            release_shared_io();
+        }
+    }
+    if (result == LED_OK) {
+        toy->settings = next;
+        if (palette) {
+            toy_set_emotion_profile(toy, toy->emotion, toy->valence, toy->arousal, next.palette[toy->emotion], now);
+        }
+    }
+    publish_preferences(toy, palette, read_u16(packet + 2), result);
+    return result == LED_OK;
 }
 
 static bool handle_led_settings(const uint8_t *packet, uint32_t session)
@@ -556,7 +623,9 @@ static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, u
         return emotion_changed || mode_changed;
     }
     case CMD_LED_SETTINGS: return handle_led_settings(packet, session);
-    case CMD_START: return may_start && toy_start_preset(toy, TOY_GUIDE_426, now);
+    case CMD_PREFERENCES:
+    case CMD_PALETTE: return handle_preferences(toy, packet, now);
+    case CMD_START: return may_start && toy_start(toy, now);
     case CMD_START_GUIDE: return may_start && toy_start_preset(toy, packet[2], now);
     case CMD_START_FINITE_GUIDE: return may_start && toy_start_three_rounds(toy, packet[2], now);
     case CMD_STOP:
@@ -655,6 +724,25 @@ static void publish_guide(const toy_t *toy)
     }
 }
 
+static void publish_guide_timing(const toy_t *toy, uint32_t now)
+{
+    // 0018 is the saved configuration for the next exercise. 001A is the clock in use now.
+    static uint8_t previous[8];
+    uint8_t packet[sizeof(previous)] = {WIRE_VERSION};
+    if (guide_active(toy)) {
+        packet[1] = toy->guide_mode == GUIDE_NOSE ? 1 : toy->guide_mode == GUIDE_THREE_ROUNDS ? 3 : 2;
+        packet[2] = toy->inhale_ms / 1000;
+        packet[3] = toy->hold_ms / 1000;
+        packet[4] = toy->exhale_ms / 1000;
+        packet[5] = toy->rest_ms / 1000;
+        write_u16(packet + 6, toy_nose_seconds_left(toy, now));
+    }
+    if (memcmp(previous, packet, sizeof(packet)) != 0) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_GUIDE_TIMING, packet, sizeof(packet));
+    }
+}
+
 static void publish_emotion_profile(const toy_t *toy)
 {
     static uint8_t previous[WIRE_EMOTION_PROFILE_LEN];
@@ -706,6 +794,7 @@ static void publish_state(const toy_t *toy, const bsp_inputs_t *input, const bsp
     connectivity_ble_publish(CONNECTIVITY_BLE_STATE_EXTENDED, extended, sizeof(extended));
     publish_airflow_diagnostics(toy, input);
     publish_guide(toy);
+    publish_guide_timing(toy, now);
 }
 
 static void publish_breath_observation(const toy_breath_t *breath, uint32_t sequence)
@@ -846,9 +935,71 @@ static nose_mode_t nose_mode(const toy_t *toy)
     return toy->phase == TOY_IDLE ? NOSE_IDLE : NOSE_GUIDING;
 }
 
+void app_enable_idle_sleep(void)
+{
+    atomic_store(&idle_sleep_enabled, true);
+}
+
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+typedef struct {
+    uint32_t last_input_at, last_attempt_at;
+    bool resume_pending;
+} idle_sleep_t;
+
+static void resume_radio(idle_sleep_t *power)
+{
+    const esp_err_t result = connectivity_ble_resume();
+    power->resume_pending = result != ESP_OK;
+    if (power->resume_pending) {
+        ESP_LOGW("app", "BLE resume failed: %s", esp_err_to_name(result));
+    }
+    power->last_attempt_at = (uint32_t)uptime_ms();
+}
+
+// Enter only from quiet standby. No application polls or BLE work run while asleep.
+static bool sleep_until_nose(idle_sleep_t *power, uint32_t now)
+{
+    if (!atomic_load(&idle_sleep_enabled) || now - power->last_input_at < IDLE_SLEEP_MS ||
+        now - power->last_attempt_at < SLEEP_RETRY_MS || uxQueueMessagesWaiting(commands) ||
+        !reserve_shared_io()) {
+        return false;
+    }
+    power->last_attempt_at = now;
+    esp_err_t result = connectivity_ble_suspend(IDLE_SLEEP_MS);
+    if (result != ESP_OK) {
+        release_shared_io();
+        if (result != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW("app", "BLE suspend failed: %s", esp_err_to_name(result));
+            resume_radio(power);
+        }
+        return false;
+    }
+    // A USB host needs a running clock. Leave the peripherals off, but let OTA
+    // and wired capture acquire the same reservations between SW4 polls.
+    for (;;) {
+        result = bsp_sleep_until_nose();
+        release_shared_io();
+        if (result != ESP_ERR_NOT_FINISHED) break;
+        do {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (atomic_load(&toy_restart_state) != TOY_RUNNING) return false;
+        } while (!reserve_shared_io());
+    }
+    if (result != ESP_OK) {
+        ESP_LOGW("app", "Light sleep failed: %s", esp_err_to_name(result));
+    }
+    resume_radio(power);
+    power->last_input_at = (uint32_t)uptime_ms();
+    return true;
+}
+#endif
+
 static void run_toy(void *arg)
 {
     uint32_t now = (uint32_t)uptime_ms();
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+    idle_sleep_t power = {.last_input_at = now, .last_attempt_at = now};
+#endif
     uint32_t last_publish = now;
     uint32_t last_diagnostics = now;
     uint32_t last_audio_publish = now;
@@ -858,6 +1009,13 @@ static void run_toy(void *arg)
     toy_t toy;
     nose_t nose = {0};
     toy_init(&toy, now);
+    if (TOY_V7_CONTROLS) {
+        preferences_load(&toy.settings);
+        toy.color_target = toy.color_from = toy.settings.palette[toy.emotion];
+        publish_preferences(&toy, false, 0, LED_OK);
+        publish_preferences(&toy, true, 0, LED_OK);
+        publish_emotion_profile(&toy);
+    }
     bsp_outputs_t last_output = toy_outputs(&toy, now);
     if (bsp_led_count()) {
         led_settings_render(&led_state.active, &last_output);
@@ -865,6 +1023,7 @@ static void run_toy(void *arg)
     bsp_write_outputs(&last_output);
     const bsp_inputs_t initial_input = bsp_read_inputs(now);
     bool last_airflow = initial_input.airflow_active;
+    bool last_nose_down = initial_input.nose_down;
     bool standby = false;
     bool last_mic_standby = bsp_mic_in_standby();
     publish_state(&toy, &initial_input, &last_output, now, last_mic_standby);
@@ -882,6 +1041,8 @@ static void run_toy(void *arg)
         const bool was_recording = toy.recording;
         const bool was_capturing = toy.capturing;
         const bool was_waiting = toy.feed_waiting;
+        const bool was_reminding = toy.reminder;
+        const toy_emotion_t previous_emotion = toy.emotion;
         // A stop and a start from the same batch must pass through idle on a later tick.
         bool may_start = previous_phase == TOY_IDLE && !was_recording;
         audio = audio_store_status();
@@ -892,7 +1053,7 @@ static void run_toy(void *arg)
         last_capture_sequence = audio.capture_sequence;
         toy_set_recording(&toy, audio.recording, audio.capturing, now);
         may_start &= !toy.recording;
-        bool nose_mode_changed = nose_set_mode(&nose, nose_mode(&toy));
+        bool cancel_gesture = nose_set_mode(&nose, nose_mode(&toy));
         const bool delete_was_waiting = clip_delete.state == CLIP_DELETE_WAITING;
         bool interaction = false;
         stop_breath_t stopped = {0};
@@ -905,15 +1066,25 @@ static void run_toy(void *arg)
                 feed_commands[feed_count++] = command;
                 continue;
             }
-            interaction |= handle_command(&toy, &command, now, &last_mode, &poll, &stopped, may_start);
+            const bool accepted = handle_command(&toy, &command, now, &last_mode, &poll, &stopped, may_start);
+            interaction |= accepted;
             const nose_mode_t mode = nose_mode(&toy);
             may_start &= mode == NOSE_IDLE;
-            nose_mode_changed |= nose_set_mode(&nose, mode);
+            cancel_gesture |= nose_set_mode(&nose, mode);
+            // An explicit stop cancels any press still awaiting release.
+            if (TOY_V7_CONTROLS && accepted &&
+                ((command.bytes[1] == CMD_STOP && mode != NOSE_RECORDING) ||
+                 (command.bytes[1] == CMD_STOP_RECORDING && mode != NOSE_GUIDING))) {
+                cancel_gesture = true;
+            }
         }
         poll_inputs(&poll);
         const bsp_inputs_t input = poll.input;
         now = poll.at;
         interaction |= input.nose_pressed || input.airflow_active != last_airflow;
+        if (TOY_V7_CONTROLS && input.nose_pressed && !connectivity_ble_control_session()) {
+            connectivity_ble_request_discovery();
+        }
         last_airflow = input.airflow_active;
         nose_gesture_t gesture = NOSE_NO_GESTURE;
         if (delete_was_waiting || clip_delete.state == CLIP_DELETE_WAITING) {
@@ -929,8 +1100,8 @@ static void run_toy(void *arg)
                 last_audio_publish = now;
             }
         } else {
-            // A press sampled on a mode transition belongs to the interaction that just ended.
-            gesture = nose_gesture(&nose, input.nose_pressed && !nose_mode_changed, input.nose_down, now);
+            if (cancel_gesture) nose.pending = false;
+            gesture = nose_gesture(&nose, input.nose_pressed && !cancel_gesture, input.nose_down, now);
         }
         publish_clip_delete();
         if (gesture == NOSE_RECORD_RELEASE) {
@@ -974,7 +1145,7 @@ static void run_toy(void *arg)
         }
         bsp_outputs_t output = toy_outputs(&toy, now);
         if (standby) {
-            output.brightness = TOY_V7_CONTROLS ? 5 : 0;
+            output.brightness = TOY_V7_CONTROLS ? toy.settings.preferences.standby : 0;
             if (!TOY_V7_CONTROLS) output.halo = 0;
         }
         if (bsp_led_count()) {
@@ -987,24 +1158,44 @@ static void run_toy(void *arg)
         publish_emotion_profile(&toy);
         if (standby_changed || mic_changed || now - last_publish >= telemetry_ms ||
             toy.phase != previous_phase || toy.recording != was_recording ||
-            capture_changed || toy.feed_waiting != was_waiting || motor_changed) {
+            capture_changed || toy.feed_waiting != was_waiting || motor_changed ||
+            (TOY_V7_CONTROLS && (toy.emotion != previous_emotion || toy.reminder != was_reminding))) {
             publish_state(&toy, &input, &output, now, mic_standby);
             last_publish = now;
         }
         publish_feed_status();
-        if (now - last_audio_publish >= 200) {
+        if (now - last_audio_publish >= 200 ||
+            (TOY_V7_CONTROLS && (record_status_dirty || toy.recording != was_recording || capture_changed))) {
             audio = audio_store_status();
             publish_audio_status(&audio);
             last_audio_publish = now;
         }
         const bool diagnostics_due = mic_changed || now - last_diagnostics >= telemetry_ms;
-        if (diagnostics_due || capture_changed) {
+        if (diagnostics_due || capture_changed || (TOY_V7_CONTROLS && input.nose_down != last_nose_down)) {
             publish_diagnostics(toy.capturing);
             last_diagnostics = now;
         }
         if (diagnostics_due || motor_changed) {
             publish_peripherals(&input);
         }
+#ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
+        // Count from the last gesture/command, not from the end of a 90 s guide.
+        if (interaction || input.nose_down || last_nose_down) power.last_input_at = now;
+        if (power.resume_pending && now - power.last_attempt_at >= SLEEP_RETRY_MS &&
+            toy.phase == TOY_IDLE && !toy.recording && !input.nose_down && !nose.pending) {
+            resume_radio(&power);
+            wake = xTaskGetTickCount();
+        } else if (standby && mic_standby && !input.nose_down && !nose.pending &&
+                   clip_delete.state != CLIP_DELETE_WAITING && !power.resume_pending &&
+                   atomic_load(&toy_restart_state) == TOY_RUNNING && sleep_until_nose(&power, now)) {
+            // The BSP consumes the wake gesture through release. Refresh all
+            // outputs on the next poll using the normal standby exit path.
+            toy_update_standby(&toy, power.last_input_at, true);
+            wake = xTaskGetTickCount();
+            continue;
+        }
+#endif
+        last_nose_down = input.nose_down;
         // Finish this tick's observations before the restart handler queues its flush barrier.
         if (atomic_load(&toy_restart_state) == TOY_RESTART_REQUESTED) {
             const uint32_t shutdown_now = (uint32_t)uptime_ms();
@@ -1021,7 +1212,8 @@ static void run_toy(void *arg)
         // The microphone produces a window every 20 ms. Poll between windows in acoustic training.
         const bool acoustic_training = input.mic_airflow_enabled && input.airflow_unavailable &&
                                        (toy.phase == TOY_CALIBRATE || toy.phase == TOY_EXHALE);
-        const TickType_t period = pdMS_TO_TICKS(acoustic_training ? 10 : 20);
+        const bool fast_poll = acoustic_training || (TOY_V7_CONTROLS && !standby);
+        const TickType_t period = pdMS_TO_TICKS(fast_poll ? 10 : 20);
         vTaskDelayUntil(&wake, period ? period : 1);
     }
 }
@@ -1029,6 +1221,7 @@ static void run_toy(void *arg)
 esp_err_t app_start(void)
 {
     commands = xQueueCreateStatic(QUEUE_DEPTH, sizeof(command_t), queue_data, &queue_storage);
+    audio_store_set_live_sink(connectivity_ble_offer_audio);
     const esp_err_t storage_result = audio_store_init();
     if (storage_result != ESP_OK) {
         ESP_LOGW("app", "Audio storage unavailable: %s", esp_err_to_name(storage_result));
@@ -1048,6 +1241,7 @@ esp_err_t app_start(void)
     publish_clip_delete();
     publish_feed_status();
     publish_guide(NULL);
+    publish_guide_timing(NULL, 0);
     toy_t initial;
     toy_init(&initial, (uint32_t)uptime_ms());
     publish_emotion_profile(&initial);
@@ -1058,7 +1252,8 @@ esp_err_t app_start(void)
         return result;
     }
     SemaphoreHandle_t ready = xSemaphoreCreateBinaryStatic(&ready_storage);
-    if (xTaskCreate(run_toy, "toy", 4096, ready, 5, NULL) != pdPASS) {
+    // On V12 the toy task also reinitializes the controller and GATT services after wake.
+    if (xTaskCreate(run_toy, "toy", TOY_V7_CONTROLS ? 8192 : 5120, ready, 5, NULL) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     // A timeout waiting for ready does not stop the producer; protect its records on a recovery reboot too.

@@ -9,6 +9,7 @@ typedef enum {
 
 typedef enum {
     TOY_GUIDE_426 = 0, TOY_GUIDE_46 = 1, TOY_GUIDE_BOX = 2, TOY_GUIDE_COUNT,
+    TOY_GUIDE_CUSTOM = 255, // No matching preset in the original guide and history packets.
 } toy_guide_preset_t;
 
 typedef enum { GUIDE_CONTINUOUS, GUIDE_THREE_ROUNDS, GUIDE_NOSE } toy_guide_mode_t;
@@ -18,9 +19,19 @@ typedef enum {
 } toy_flow_source_t;
 
 typedef enum { TOY_ANXIOUS, TOY_HAPPY, TOY_CALM, TOY_TIRED, TOY_EMOTION_COUNT } toy_emotion_t;
-typedef enum { TOY_MOOD_HAPTIC_NONE, TOY_MOOD_HAPTIC_GUIDE, TOY_MOOD_HAPTIC_DEFERRED } toy_mood_haptic_t;
+typedef enum { TOY_MOOD_HAPTIC_NONE, TOY_MOOD_HAPTIC_COALESCED, TOY_MOOD_HAPTIC_DEFERRED } toy_mood_haptic_t;
 
 typedef struct { uint8_t channel[3]; } toy_rgb_t;
+
+typedef struct {
+    uint8_t normal, standby, minimum, maximum;
+    uint8_t inhale_s, hold_s, exhale_s;
+} toy_preferences_t;
+
+typedef struct {
+    toy_preferences_t preferences;
+    toy_rgb_t palette[TOY_EMOTION_COUNT];
+} toy_settings_t;
 
 typedef struct {
     uint32_t count;
@@ -33,9 +44,11 @@ typedef struct {
 
 typedef struct {
     toy_phase_t phase;
+    toy_settings_t settings;
+    uint16_t inhale_ms, hold_ms, exhale_ms, rest_ms;
     toy_guide_preset_t guide_preset;
     toy_guide_mode_t guide_mode;
-    uint32_t phase_at;
+    uint32_t phase_at, nose_started_at;
     uint32_t activity_at;
     uint32_t count;
     uint8_t calibration_brightness;
@@ -81,8 +94,9 @@ typedef struct {
 } toy_t;
 
 void toy_init(toy_t *toy, uint32_t now);
-void toy_start(toy_t *toy, uint32_t now);
+bool toy_start(toy_t *toy, uint32_t now);
 bool toy_start_nose_guide(toy_t *toy, uint32_t now);
+bool toy_preferences_valid(const toy_preferences_t *preferences);
 bool toy_start_preset(toy_t *toy, toy_guide_preset_t preset, uint32_t now);
 bool toy_start_three_rounds(toy_t *toy, toy_guide_preset_t preset, uint32_t now);
 // Returns true when the current exhale reached its deadline before stopping. The latest input may be null.
@@ -102,3 +116,4 @@ bool toy_update_standby(toy_t *toy, uint32_t now, bool interaction);
 toy_rgb_t toy_light_color(const toy_t *toy, uint32_t now);
 bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now);
 uint16_t toy_remaining(const toy_t *toy, uint32_t now);
+uint16_t toy_nose_seconds_left(const toy_t *toy, uint32_t now);

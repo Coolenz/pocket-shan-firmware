@@ -52,6 +52,26 @@ const char *const *host_catalog_order;
 static const char *mutation_probe_path;
 static unsigned mutation_probes;
 static uint32_t persisted_deleted_id;
+static uint8_t streamed_clip[16384];
+static size_t live_bytes;
+static uint32_t live_id;
+static bool streamed_while_capturing;
+
+static void capture_live(uint32_t id, uint32_t offset, const uint8_t *data, size_t length)
+{
+    assert(audio_store_status().recording && data && length);
+    if (!offset) {
+        live_id = id;
+        live_bytes = 0;
+        streamed_while_capturing = false;
+    }
+    assert(id == live_id && offset == live_bytes && live_bytes + length <= sizeof(streamed_clip));
+    memcpy(streamed_clip + live_bytes, data, length);
+    live_bytes += length;
+    if (capture_open && capture_frames && remaining_capture_samples) {
+        streamed_while_capturing = true;
+    }
+}
 
 typedef enum {
     RETRY_UNOBSERVED, RETRY_COLOR, RETRY_MARKER, RETRY_PERSISTENT, RETRY_COLLISION, RETRY_DAMAGED_STAGE,
@@ -516,6 +536,10 @@ static uint32_t check_recording(uint32_t id, uint8_t emotion, unsigned expected_
     }
     uint8_t ignored;
     assert(audio_store_read(id, length, &ignored, 1, &count) == ESP_OK && !count);
+    if (live_id == id) {
+        // Includes the final page with the fixed granule, EOS bit and recomputed CRC.
+        assert(length == live_bytes && !memcmp(bytes, streamed_clip, length));
+    }
 
     unsigned pages = 0;
     unsigned frames = 0;
@@ -705,6 +729,7 @@ static void check_historical_long_recording(void)
 
 static void check_recording_start(void)
 {
+    audio_store_set_live_sink(capture_live);
     encoder_open_error = ESP_AUDIO_ERR_MEM_LACK;
     assert(audio_store_record(1, 3) == ESP_OK);
     finish_task();
@@ -726,6 +751,8 @@ static void check_recording_start(void)
     assert(capture_frames == 0 && !capture_open && audio_store_status().capture_sequence == 0);
 
     timeout_frame = 0;
+    // Opus headers alone must never start an upload when opening the mic or reading its first frame fails.
+    assert(!live_bytes);
     assert(audio_store_record(1, 3) == ESP_OK);
     assert(audio_store_stop() == ESP_OK);
     const audio_store_status_t pending = audio_store_status();
@@ -735,6 +762,8 @@ static void check_recording_start(void)
     check_idle(1, 1, ESP_OK);
     assert(audio_store_status().capture_sequence == 1);
     check_recording(1, 3, 1);
+    assert(live_id == 1 && live_bytes && !capture_open);
+    audio_store_set_live_sink(NULL);
     puts("Audio store passed: preparation failures stay unconfirmed and an immediate stop still saves captured audio");
 }
 
@@ -798,6 +827,22 @@ static void check_ota_mutation_guard(void)
         assert(!audio_store_status().usb_capture);
     }
 
+    // A delayed ACK may land just after a new nose press. Keep existing receipts readable,
+    // decline new flash writes during recording and stopping, then allow the phone to retry.
+    assert(audio_store_record_available(1, recording_color) == ESP_OK);
+    assert(audio_store_acknowledge(2, second_bytes) == ESP_ERR_INVALID_STATE && mutation_probes == 1);
+    assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
+    assert(audio_store_stop() == ESP_OK);
+    assert(audio_store_acknowledge(2, second_bytes) == ESP_ERR_INVALID_STATE && mutation_probes == 1);
+    assert(audio_store_acknowledge(1, first_bytes) == ESP_OK && mutation_probes == 1);
+    mutation_probe_path = NULL;
+    finish_task();
+    check_idle(3, 3, ESP_OK);
+    audio_store_metadata_t captured;
+    assert(audio_store_metadata(3, true, &captured) == ESP_OK && captured.sample_count == FRAME_SAMPLES);
+    check_receipt(2, false);
+
+    mutation_probe_path = "/audio/sync.tmp";
     host_fail_receipt_rename = true;
     assert(audio_store_acknowledge(2, second_bytes) == ESP_FAIL && mutation_probes == 2);
     assert(audio_store_reserve_update());
@@ -810,7 +855,7 @@ static void check_ota_mutation_guard(void)
     mutation_probe_path = "/audio/00000001.opus";
     assert(audio_store_delete(1) == ESP_OK && mutation_probes == 4);
     mutation_probe_path = NULL;
-    check_idle(1, 2, ESP_OK);
+    check_idle(2, 3, ESP_OK);
     check_receipt(2, true);
     assert(audio_store_reserve_update());
     audio_store_release_update();
@@ -819,6 +864,7 @@ static void check_ota_mutation_guard(void)
 
 static void record(void)
 {
+    audio_store_set_live_sink(capture_live);
     check_idle(0, 0, ESP_OK);
     assert(audio_store_record(0, 3) == ESP_ERR_INVALID_ARG);
     assert(audio_store_record(61, 3) == ESP_ERR_INVALID_ARG);
@@ -848,6 +894,7 @@ static void record(void)
     assert(audio_store_reserve_update());
     audio_store_release_update();
     const uint32_t length = check_recording(1, 3, LONG_FRAMES);
+    assert(live_id == 1 && streamed_while_capturing);
     check_legacy_sidecar("/audio/00000001.meta", 3);
     check_color(1, NULL);
     check_receipt(1, false);
@@ -875,6 +922,8 @@ static void record(void)
     check_idle(2, 2, ESP_OK);
     assert(capture_frames == SHORT_FRAMES && remaining_capture_samples > 0);
     check_recording(2, 1, SHORT_FRAMES);
+    assert(live_id == 2);
+    audio_store_set_live_sink(NULL);
     check_legacy_sidecar("/audio/00000002.meta", 1);
     check_color(2, recording_color);
     check_color_corruption();

@@ -17,6 +17,7 @@ esp_err_t bsp_init(void)
 
 void bsp_set_standby(bool standby) { toy_mock_mic_set_standby(standby); }
 bool bsp_mic_in_standby(void) { return toy_mock_mic_in_standby(); }
+esp_err_t bsp_sleep_until_nose(void) { return ESP_ERR_NOT_SUPPORTED; }
 
 bsp_inputs_t bsp_read_inputs(uint32_t now_ms)
 {

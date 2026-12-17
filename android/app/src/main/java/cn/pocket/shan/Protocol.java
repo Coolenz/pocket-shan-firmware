@@ -43,7 +43,11 @@ final class Protocol {
     }
 
     static byte[] mood(int i) {
-        int v = PROFILES[i][0], a = PROFILES[i][1], c = COLORS[i];
+        return mood(i, COLORS[i]);
+    }
+
+    static byte[] mood(int i, int c) {
+        int v = PROFILES[i][0], a = PROFILES[i][1];
         return bytes(1, 17, i, 0, v, v >> 8, a, a >> 8, c >> 16, c >> 8, c);
     }
 

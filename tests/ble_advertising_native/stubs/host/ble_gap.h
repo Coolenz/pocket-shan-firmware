@@ -48,6 +48,7 @@ struct ble_gap_event {
 typedef int ble_gap_event_fn(struct ble_gap_event *event, void *arg);
 
 int ble_gap_adv_active(void);
+int ble_gap_adv_stop(void);
 int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *fields);
 int ble_gap_adv_rsp_set_fields(const struct ble_hs_adv_fields *fields);
 int ble_gap_adv_start(uint8_t own_addr_type, const ble_addr_t *direct_addr, int32_t duration_ms,

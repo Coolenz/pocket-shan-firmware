@@ -197,9 +197,15 @@ class FakeClient:
 
 
 class NoseGuideService(FakeService):
+    def __init__(self, *, timing=True):
+        super().__init__()
+        self.timing = timing
+
     def get_characteristic(self, uuid):
         number = int(uuid[-4:], 16)
         assert number != 1, "physical nose acceptance must not acquire the control characteristic"
+        if number == 0x1a:
+            return number if self.timing else None
         return 4 if number == 4 else super().get_characteristic(uuid)
 
 
@@ -228,6 +234,13 @@ class NoseGuideClient(FakeClient):
             await super().stop_notify(characteristic)
 
     async def read_gatt_char(self, characteristic, *, use_cached):
+        if characteristic == 0x1a:
+            assert not use_cached
+            if self.fault == "slow_preflight":
+                self.clock = self.auto_end - 2.2
+            mode = 2 if self.fault == "app_clock" else 1
+            seconds = 0 if self.fault == "no_countdown" else int(self.auto_end - self.clock + 0.999)
+            return bytes((1, mode, 4, 2, 6, 0, seconds, 0))
         if characteristic == 4:
             assert not use_cached
             return self.nose_diagnostics()
@@ -240,9 +253,12 @@ class NoseGuideClient(FakeClient):
         if self.fault != "unrelated_start":
             self.presses = (self.presses + 1) & 0xFFFF
         self.active = 0
+        self.auto_end = self.clock + 0.02 + 2 + 90
         self.emit_guide(0, False)
 
     def stop_from_nose(self):
+        if self.fault == "auto_end":
+            self.clock = self.auto_end - 2.15
         if self.fault != "unrelated_stop":
             self.clock += 0.1
             self.nose_notifier(4, self.nose_diagnostics())
@@ -263,31 +279,37 @@ class NoseGuideAcceptanceTest(unittest.IsolatedAsyncioTestCase):
             output.append(message)
             if message.startswith("请在"):
                 client.start_from_nose()
-            elif message.startswith("已进入第十一口"):
+            elif message.startswith("已进入第 6 口"):
                 client.stop_from_nose()
 
         try:
             with (patch.object(guide, "monotonic", lambda: client.clock),
                   patch.object(guide, "NOSE_ACTION_TIMEOUT", 0.05)):
-                await guide.verify_nose_guide(client, NoseGuideService(), report=report)
+                await guide.verify_nose_guide(client, NoseGuideService(timing=client.fault != "old_firmware"),
+                                              report=report)
         finally:
             self.assertEqual(client.commands, [])
             self.assertIsNone(client.notifier)
             self.assertIsNone(client.nose_notifier)
         return output
 
-    async def test_requires_physical_start_and_stop_and_verifies_ten_cycles(self):
-        client = NoseGuideClient()
-        output = await self.verify(client)
-        self.assertIn("已进入第十一口", output[1])
-        self.assertIn("实物鼻键验收通过", output[-1])
-        self.assertEqual(client.presses, 1)
+    async def test_requires_physical_stop_after_five_cycles_before_auto_end(self):
+        for version in (None, "old_firmware"):
+            client = NoseGuideClient(version)
+            output = await self.verify(client)
+            self.assertIn("已进入第 6 口", output[1])
+            self.assertIn("实物鼻键验收通过", output[-1])
+            self.assertEqual(client.presses, 1)
+            self.assertEqual(client.state[3], 5)
+            self.assertLess(client.clock, client.auto_end)
 
     async def test_rejects_unproven_or_incorrect_physical_acceptance_with_no_control_write(self):
         cases = (("unrelated_start", "恰好一次 GPIO2"), ("legacy_ends", "阶段顺序异常"),
                  ("unrelated_stop", "第二次 GPIO2 鼻键按压超时"), ("early_stop", "过早回到待机"),
                  ("late_stop", "回到待机过晚"),
                  ("stop_uncertain", "时间分辨率不足"),
+                 ("auto_end", "无法确认人工提前退出"), ("slow_preflight", "自动结束时间不足"),
+                 ("app_clock", "001A"), ("no_countdown", "001A"),
                  ("double_stop", "应只按一次鼻键"), ("mock", "使用模拟外设"), ("unready", "鼻键诊断"))
         for fault, message in cases:
             with self.subTest(fault=fault), self.assertRaisesRegex(guide.GuideCheckError, message):

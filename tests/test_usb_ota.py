@@ -99,6 +99,7 @@ class Device:
         self.elf = ORIGINAL
         self.capacity = CAPACITY
         self.layout = None
+        self.ble_reply = None
         self.layout_after_upload = None
         self.recovery = None
         self.recovery_after_upload = None
@@ -127,6 +128,10 @@ class Device:
         return Link(self, port)
 
     def write(self, link, data):
+        if data == b"\nUOTA BLE\n":
+            if self.ble_reply:
+                link.reply(self.ble_reply)
+            return
         if data.strip() == b"UOTA LAYOUT":
             layout = self.layout_after_upload if self.elf == EXPECTED and self.layout_after_upload else self.layout
             if isinstance(layout, tuple):
@@ -285,6 +290,33 @@ class UsbOtaTest(unittest.TestCase):
         self.assertIn("audio 分区缺失", output.getvalue())
         self.assertEqual(self.device.info_times, [])
         self.assertEqual(self.device.transfers, [])
+
+    def test_ble_query_only_reads_status(self):
+        self.device.ble_reply = b"UOTA BLE 1 AA:BB:CC:0D:EE:FF 1 1 0 100 4294967295 -7"
+        output = StringIO()
+        with patch.object(sys, "argv", ["usb_ota.py", "--port", PORT, "--ble"]), redirect_stdout(output):
+            usb_ota.main()
+        for text in ("AA:BB:CC:0D:EE:FF", "已同步", "正在广播", "未连接", "100 ms", "4294967295 次", "-7"):
+            self.assertIn(text, output.getvalue())
+        self.device.ble_reply = b"UOTA BLE 1 aa:bb:cc:0d:ee:ff 1 0 1 0 2 0"
+        self.assertEqual(usb_ota.get_ble_status(self.device.open_port(PORT)),
+                         usb_ota.BleStatus("AA:BB:CC:0D:EE:FF", True, False, True, 0, 2, 0))
+        self.assertFalse(self.device.info_times or self.device.begin_ports)
+
+    def test_ble_query_rejects_bad_replies_and_times_out_on_legacy_without_uploading(self):
+        prefix = b"UOTA BLE 1 AA:BB:CC:DD:EE:FF "
+        for reply in (None, b"UOTA ERROR ESP_ERR_NOT_SUPPORTED", b"UOTA BLE 1 broken 1 1 0 100 1 0",
+                      prefix + b"1 2 0 100 1 0", prefix + b"1 1 0 65536 1 0",
+                      prefix + b"1 1 0 100 4294967296 0", prefix + b"1 1 0 100 1 -2147483649"):
+            self.device.ble_reply = reply
+            args = ["usb_ota.py", "--port", PORT, "--ble", "--force", str(self.path)]
+            with self.subTest(reply=reply), patch.object(sys, "argv", args), redirect_stderr(StringIO()) as errors:
+                with self.assertRaises(SystemExit) as stopped:
+                    usb_ota.main()
+                self.assertEqual(stopped.exception.code, 1)
+                self.assertIn("超时" if reply is None else "蓝牙状态", errors.getvalue())
+        self.assertLess(self.clock.now, 3)
+        self.assertFalse(self.device.info_times or self.device.begin_ports)
 
     def test_usb_acceptance_reports_the_pinned_boards_renumbered_port(self):
         vid, pid = NATIVE_USB_SERIAL_JTAG

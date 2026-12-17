@@ -1,2 +1,11 @@
+# V12-0603, both N16R8 assemblies. Use internal RAM for the existing audio path.
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# CONFIG_SPIRAM is not set
 CONFIG_TOY_BSP_POCKET_SHAN_V12=y
 CONFIG_TOY_BSP_V12_ERM_MV=3000
+# Keep discovery responsive after standby and a lost connection.
+CONFIG_TOY_BLE_ADV_IDLE_INTERVAL_MS=250
+CONFIG_TOY_BLE_FAST_RECONNECT=y
+# The project's GAP callback handles failed connections and retries advertising.
+# CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT is not set

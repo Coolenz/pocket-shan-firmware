@@ -8,8 +8,9 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from tools.check_s3 import (CheckError, DEVICE_NAME, SERVICE_UUID, audio_text, breath_text, check_ble, feed_status_text,
-                            main, read_audio_state, read_device_state, retained_breath_history_text, state_text)
+from tools.check_s3 import (CheckError, DEVICE_NAME, SERVICE_UUID, audio_text, breath_text, check_ble, diagnostics_text, feed_status_text,
+                            guide_timing_text, main, open_s3_link, read_audio_state, read_device_state,
+                            retained_breath_history_text, state_text)
 
 
 def state_packet(count, *, extended=False, version=1):
@@ -39,6 +40,58 @@ class Device:
 
 
 class StateTests(unittest.IsolatedAsyncioTestCase):
+    def test_guide_clock_follows_active_cycle_and_countdown(self):
+        self.assertEqual(guide_timing_text(bytes([1]) + bytes(7)), "未运行")
+        self.assertIn("1:30", guide_timing_text(bytes([1, 1, 4, 2, 6, 0, 90, 0])))
+        self.assertIn("持续引导，2–0–3 秒", guide_timing_text(bytes([1, 2, 2, 0, 3, 0, 0, 0])))
+        self.assertIn("三轮练习，4–4–4–4 秒", guide_timing_text(bytes([1, 3, 4, 4, 4, 4, 0, 0])))
+        for mode, left in [(1, 0), (1, 91), (2, 1), (3, 1), (4, 0), (0, 0)]:
+            with self.assertRaises(CheckError):
+                guide_timing_text(bytes([1, mode, 4, 2, 6, 0, left, 0]))
+
+    async def test_initial_gatt_failure_retries_same_board_without_replaying_commands(self):
+        board = SimpleNamespace(address="AA:BB")
+        scanner = SimpleNamespace(find_device_by_address=AsyncMock(return_value=board))
+        links = []
+        service = object()
+
+        def create_client(device):
+            self.assertIs(device, board)
+            failure = None if links else BackendError("Could not get GATT services: Unreachable")
+            services = SimpleNamespace(get_service={SERVICE_UUID: service}.get)
+            client = SimpleNamespace(is_connected=True, connect=AsyncMock(side_effect=failure),
+                                     services=services, disconnect=AsyncMock())
+            links.append(client)
+            return client
+
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(BackendError, "after write"):
+            async with open_s3_link(board.address, scanner, create_client, BackendError,
+                                    first_device=board) as (client, found):
+                self.assertIs(client, links[1])
+                self.assertIs(found, service)
+                raise BackendError("after write")
+        self.assertEqual(len(links), 2)
+        self.assertEqual(scanner.find_device_by_address.await_args.args, (board.address,))
+        scanner.find_device_by_address.assert_awaited_once()
+        for link in links:
+            link.disconnect.assert_awaited_once()
+
+    async def test_link_rejects_other_addresses_even_when_name_matches(self):
+        other = SimpleNamespace(name=DEVICE_NAME, address="AA:CC")
+        scanner = SimpleNamespace(find_device_by_address=AsyncMock(return_value=other))
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(CheckError, "未发现原设备"):
+            async with open_s3_link("AA:BB", scanner, lambda _: self.fail("wrong board"), BackendError):
+                self.fail("unexpected connection")
+
+    def test_shared_diagnostics_do_not_assume_development_board_pins(self):
+        v12 = diagnostics_text(struct.pack("<BBIIHHH", 1, 0x47, 48000, 45000, 0, 3, 0))
+        self.assertIn("鼻键 释放", v12)
+        self.assertIn("数字气流 未启用", v12)
+        self.assertNotIn("GPIO", v12)
+        wired = diagnostics_text(struct.pack("<BBIIHHH", 1, 0xff, 48000, 45000, 0, 3, 5))
+        self.assertIn("鼻键 按下", wired)
+        self.assertIn("数字气流 有气流", wired)
+
     async def test_extended_audio_state_reports_reclamation_and_legacy_fallback(self):
         legacy = struct.pack("<BBHIII", 1, 0x79, 3, 3600, 70, 0x101)
         reclaim = struct.pack("<BBHIIII", 1, 0x31, 3, 3600, 70, 0x101, 72)
