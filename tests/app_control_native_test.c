@@ -159,7 +159,10 @@ esp_err_t audio_store_record_available(uint8_t emotion, const uint8_t rgb[3])
 
 esp_err_t audio_store_stop(void)
 {
-    if (TOY_V7_CONTROLS) {
+    if (CANTEEN_V12) {
+        assert(board_ms == 4200 && board_recording);
+        board_recording = false;
+    } else if (TOY_V7_CONTROLS) {
         assert((board_ms == 15480 || board_ms == 29680) && board_recording);
         board_recording = false;
     }
@@ -375,6 +378,13 @@ void vTaskDelayUntil(TickType_t *wake, TickType_t period)
         return;
     }
 #endif
+    if (CANTEEN_V12) {
+        const bool guiding = (tick >= 100 && tick < 3500) || (tick >= 5080 && tick < 5480);
+        const bool recording = tick >= 3500 && tick < 4210;
+        assert(board_mode == (guiding ? MODE_GUIDE : recording ? MODE_RECORD : MODE_IDLE));
+        if (tick == 6000) longjmp(board_done, 1);
+        return;
+    }
     if (TOY_V7_CONTROLS) {
         // A single tap toggles the guide on release. The physical hold stops on release.
         const bool guiding = (tick >= 10180 && tick < 13080) || (tick >= 31000 && tick < 31700) || tick >= 32580;
@@ -494,6 +504,11 @@ bsp_inputs_t bsp_read_inputs(uint32_t now)
 {
     assert(board_running && now == board_ms);
     if (board_scenario == BOARD_IDLE_SLEEP) return (bsp_inputs_t){0};
+    if (CANTEEN_V12) {
+        const bool press = now == 20 || now == 2500 || now == 5000 || now == 5400;
+        return (bsp_inputs_t){ .nose_pressed = press, .nose_down = now - 20 < 80 || now - 2500 < 1700 ||
+                               now - 5000 < 80 || now - 5400 < 80 };
+    }
     if (TOY_V7_CONTROLS) {
         if ((now >= 13300 && now < 15480) || (now >= 16000 && now < 16240) ||
             (now >= 28500 && now < 28750)) {
@@ -561,6 +576,11 @@ static bool board_led_awake(void)
 void bsp_write_outputs(const bsp_outputs_t *outputs)
 {
     assert(board_running && outputs);
+    if (CANTEEN_V12) {
+        if (board_ms == 3600) assert(outputs->brightness == 10);
+        if (board_ms == 4700 || board_ms == 6000) assert(!outputs->brightness);
+        return;
+    }
     if (TOY_V7_CONTROLS) {
         if ((board_ms >= 14310 && board_ms < 15490) || (board_ms >= 28610 && board_ms < 29690)) {
             assert(outputs->red == 255 && outputs->green == 255 && outputs->blue == 255);
@@ -1771,6 +1791,10 @@ int main(void)
         assert(toy.phase == TOY_CALIBRATE);
         app_enable_idle_sleep();
         assert(!atomic_load(&idle_sleep_enabled));
+        board_running = true;
+        board_scenario = BOARD_HOLD_BOUNDARY;
+        if (setjmp(board_done) == 0) run_toy(&ready_storage);
+        assert(board_ms == 6010 && record_starts == 1 && record_stops == 1 && !board_recording);
         return 0;
     }
     if (TOY_V7_CONTROLS) {
