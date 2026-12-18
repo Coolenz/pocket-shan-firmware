@@ -51,6 +51,17 @@ class AppLogicNativeTests(unittest.TestCase):
             options=("-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1",),
         )
 
+    def test_canteen_v12(self):
+        self.run_fixture(
+            "canteen_v12.c", ("toy.c", "nose.c"),
+            includes=(self.components / "bsp" / "include", self.tests / "app_control_native" / "stubs",
+                      self.tests / "i2s_mic_native" / "stubs"),
+            options=("-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1", "-DCONFIG_TOY_CANTEEN=1"),
+        )
+
+    def test_canteen_wire(self):
+        self.run_app_control(("-DCONFIG_TOY_BSP_POCKET_SHAN_V12=1", "-DCONFIG_TOY_CANTEEN=1"))
+
     def run_app_control(self, options, stdout=None):
         return self.run_fixture(
             "app_control_native_test.c", ("toy.c", "canteen.c", "nose.c", "breath_history.c", "clip_delete.c"),

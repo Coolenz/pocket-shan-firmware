@@ -8,3 +8,9 @@ enum { TOY_V7_CONTROLS = 1 };
 #else
 enum { TOY_V7_CONTROLS = 0 };
 #endif
+
+#ifdef CONFIG_TOY_CANTEEN
+enum { CANTEEN_V12 = 1 };
+#else
+enum { CANTEEN_V12 = 0 };
+#endif

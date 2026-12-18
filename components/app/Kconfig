@@ -1,0 +1,4 @@
+config TOY_CANTEEN
+    bool "Canteen V12: always-on BLE and interactive lamp"
+    depends on TOY_BSP_POCKET_SHAN_V12
+    default y

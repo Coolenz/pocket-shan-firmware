@@ -39,7 +39,7 @@ enum {
     CMD_CANTEEN_WAIT, CMD_CANTEEN_EMOTION, CMD_CANTEEN_CANCEL, CMD_STOP_RECORDING,
     CMD_DELETE_CLIP, CMD_CANCEL_DELETE, CMD_START_GUIDE, CMD_SET_EMOTION_PROFILE,
     CMD_FEED_START, CMD_FEED_APPLY, CMD_FEED_CANCEL, CMD_START_FINITE_GUIDE, CMD_LED_SETTINGS,
-    CMD_PREFERENCES, CMD_PALETTE,
+    CMD_PREFERENCES, CMD_PALETTE, CMD_LAMP,
     TRANSFER_LIST = 1, TRANSFER_READ, TRANSFER_METADATA, TRANSFER_ACKNOWLEDGE, TRANSFER_SYNC_STATE,
     TRANSFER_METADATA_COLOR, TRANSFER_FINGERPRINT, TRANSFER_LIST_AFTER,
     AUDIO_METADATA_LEN = 9, AUDIO_METADATA_COLOR_LEN = 12,
@@ -78,6 +78,7 @@ static const uint8_t command_lengths[] = {
     [CMD_SET_EMOTION_PROFILE] = WIRE_EMOTION_COMMAND_LEN,
     [CMD_FEED_START] = 6, [CMD_FEED_APPLY] = 7, [CMD_FEED_CANCEL] = 6,
     [CMD_START_FINITE_GUIDE] = 3, [CMD_LED_SETTINGS] = WIRE_LED_COMMAND_LEN,
+    [CMD_LAMP] = 10,
     [CMD_PREFERENCES] = WIRE_PREFERENCES_LEN, [CMD_PALETTE] = WIRE_PALETTE_LEN,
 };
 static const toy_emotion_t feed_emotions[] = {
@@ -166,6 +167,11 @@ static esp_err_t queue_command(const uint8_t *packet, size_t length, uint32_t se
         if (packet[2] >= TOY_GUIDE_COUNT) {
             return ESP_ERR_INVALID_ARG;
         }
+        break;
+    case CMD_LAMP:
+        if (!CANTEEN_V12) return ESP_ERR_NOT_SUPPORTED;
+        if (packet[2] > LAMP_OFF || packet[6] > 100 || packet[7] > 2 || !read_u16(packet + 8))
+            return ESP_ERR_INVALID_ARG;
         break;
     case CMD_LED_SETTINGS:
         if (packet[2] < LED_PREVIEW || packet[2] > LED_REVERT || read_u32(packet + 3) == 0) {
@@ -594,6 +600,27 @@ static void discard_disconnected_led_preview(void)
     }
 }
 
+// Session-local preview. The token confirms application, not just GATT queue admission.
+static uint32_t lamp_session;
+static uint16_t lamp_token;
+static bool lamp_busy;
+
+static void publish_lamp(const toy_t *toy)
+{
+    static uint8_t previous[11];
+    uint8_t packet[11] = {
+        WIRE_VERSION, toy->lamp_mode, toy->color_target.channel[0], toy->color_target.channel[1],
+        toy->color_target.channel[2], toy->lamp_level, toy->sensitivity,
+        toy->recording ? MODE_RECORD : toy->phase != TOY_IDLE ? MODE_GUIDE : toy->feed_waiting ? MODE_FEED : MODE_IDLE,
+        0, 0, lamp_busy
+    };
+    write_u16(packet + 8, lamp_token);
+    if (memcmp(previous, packet, sizeof(packet))) {
+        memcpy(previous, packet, sizeof(packet));
+        connectivity_ble_publish(CONNECTIVITY_BLE_LAMP, packet, sizeof(packet));
+    }
+}
+
 static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, uint8_t *last_mode,
                            input_poll_t *poll, stop_breath_t *stopped, bool may_start)
 {
@@ -604,7 +631,20 @@ static bool handle_command(toy_t *toy, const command_t *command, uint32_t now, u
     }
     refresh_feed_transaction(toy, now, session);
     const uint8_t *packet = command->bytes;
+    if (CANTEEN_V12 && (toy->recording || toy->phase != TOY_IDLE || toy->lamp_mode != LAMP_AUTO)) {
+        switch (packet[1]) {
+        case CMD_CANTEEN_WAIT: case CMD_CANTEEN_EMOTION: case CMD_FEED: case CMD_FEED_START:
+        case CMD_FEED_APPLY: case CMD_SET_EMOTION_PROFILE: case CMD_SYNC:
+            return false;
+        }
+    }
     switch (packet[1]) {
+    case CMD_LAMP:
+        lamp_session = session;
+        lamp_token = read_u16(packet + 8);
+        lamp_busy = !toy_lamp_set(toy, packet[2], (toy_rgb_t){{packet[3],packet[4],packet[5]}},
+                                  packet[6], packet[7], now);
+        return !lamp_busy;
     case CMD_SYNC:
     case CMD_SET_EMOTION_PROFILE: {
         const bool emotion_changed = toy_set_emotion_profile(
@@ -937,7 +977,8 @@ static nose_mode_t nose_mode(const toy_t *toy)
 
 void app_enable_idle_sleep(void)
 {
-    atomic_store(&idle_sleep_enabled, true);
+    // Canteen keeps BLE available while the microphone enters standby.
+    if (!CANTEEN_V12) atomic_store(&idle_sleep_enabled, true);
 }
 
 #ifdef CONFIG_TOY_BSP_POCKET_SHAN_V12
@@ -1037,6 +1078,12 @@ static void run_toy(void *arg)
     for (;;) {
         now = (uint32_t)uptime_ms();
         discard_disconnected_led_preview();
+        if (CANTEEN_V12 && lamp_session && lamp_session != connectivity_ble_control_session()) {
+            lamp_session = lamp_token = 0;
+            lamp_busy = false;
+            if (toy.lamp_mode != LAMP_AUTO)
+                toy_lamp_set(&toy, LAMP_AUTO, toy.color_target, toy.lamp_level, toy.sensitivity, now);
+        }
         const toy_phase_t previous_phase = toy.phase;
         const bool was_recording = toy.recording;
         const bool was_capturing = toy.capturing;
@@ -1109,6 +1156,10 @@ static void run_toy(void *arg)
         } else if (gesture == NOSE_SHORT_PRESS || gesture == NOSE_LONG_PRESS) {
             if (toy.phase != TOY_IDLE) {
                 stop_guide(&toy, now, &poll, &stopped);
+                if (CANTEEN_V12 && gesture == NOSE_LONG_PRESS) {
+                    start_recording(&toy, 0, now, true);
+                    nose.recording_held = toy.recording;
+                }
             } else if (gesture == NOSE_LONG_PRESS) {
                 start_recording(&toy, 0, now, may_start);
                 nose.recording_held = toy.recording;
@@ -1140,11 +1191,11 @@ static void run_toy(void *arg)
         const bool mic_changed = mic_standby != last_mic_standby;
         const uint32_t telemetry_ms = mic_standby ? 1000 : 200;
         last_mic_standby = mic_standby;
-        if (toy.capturing && !TOY_V7_CONTROLS) {
+        if (toy.capturing && (CANTEEN_V12 || !TOY_V7_CONTROLS)) {
             toy_update_recording_light(&toy, audio.capture_level);
         }
         bsp_outputs_t output = toy_outputs(&toy, now);
-        if (standby) {
+        if (standby && !CANTEEN_V12) {
             output.brightness = TOY_V7_CONTROLS ? toy.settings.preferences.standby : 0;
             if (!TOY_V7_CONTROLS) output.halo = 0;
         }
@@ -1156,6 +1207,7 @@ static void run_toy(void *arg)
         bsp_write_outputs(&output);
         last_output = output;
         publish_emotion_profile(&toy);
+        if (CANTEEN_V12) publish_lamp(&toy);
         if (standby_changed || mic_changed || now - last_publish >= telemetry_ms ||
             toy.phase != previous_phase || toy.recording != was_recording ||
             capture_changed || toy.feed_waiting != was_waiting || motor_changed ||

@@ -557,6 +557,11 @@ static const struct ble_gatt_svc_def services[] = {
             { .uuid = TOY_UUID(0x1a), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
               .access_cb = read_packet, .arg = (void *)(uintptr_t)CONNECTIVITY_BLE_GUIDE_TIMING,
               .val_handle = &value_handles[CONNECTIVITY_BLE_GUIDE_TIMING] },
+#ifdef CONFIG_TOY_CANTEEN
+            { .uuid = TOY_UUID(0x1b), .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
+              .access_cb = read_packet, .arg = (void *)(uintptr_t)CONNECTIVITY_BLE_LAMP,
+              .val_handle = &value_handles[CONNECTIVITY_BLE_LAMP] },
+#endif
             {0},
         },
     },

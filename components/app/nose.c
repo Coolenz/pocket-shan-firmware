@@ -1,4 +1,5 @@
 #include "nose.h"
+#include "interaction_profile.h"
 
 enum { START_RECORD_HOLD_MS = 1000, EXIT_GUIDE_HOLD_MS = 2000 };
 
@@ -32,12 +33,12 @@ nose_gesture_t nose_gesture(nose_t *nose, bool pressed, bool down, uint32_t now)
     if (!nose->pending) {
         return NOSE_NO_GESTURE;
     }
-    const uint32_t hold_ms = nose->mode == NOSE_IDLE ? START_RECORD_HOLD_MS : EXIT_GUIDE_HOLD_MS;
+    const uint32_t hold_ms = (CANTEEN_V12 || nose->mode == NOSE_IDLE) ? START_RECORD_HOLD_MS : EXIT_GUIDE_HOLD_MS;
     const bool held = now - nose->pressed_at >= hold_ms;
     if (!down || held) {
         nose->pending = false;
         // A late poll must never start an unattended recording after release.
-        if (held && !down && nose->mode == NOSE_IDLE) {
+        if (held && !down && (CANTEEN_V12 || nose->mode == NOSE_IDLE)) {
             return NOSE_NO_GESTURE;
         }
         return held ? NOSE_LONG_PRESS : NOSE_SHORT_PRESS;

@@ -1753,6 +1753,26 @@ int main(void)
 {
     check_audio_status_wire();
     commands = &pending;
+    if (CANTEEN_V12) {
+        current_session = 123;
+        toy_t toy;
+        toy_init(&toy, 0);
+        uint8_t mode = 0;
+        uint8_t solid[] = {1,25,1,255,0,0,75,1,42,0};
+        assert(queue_command(solid, sizeof(solid), current_session) == ESP_OK);
+        assert(dispatch(&toy, 10, &mode));
+        assert(toy_outputs(&toy, 310).brightness == 75);
+        solid[6] = 101;
+        assert(queue_command(solid, sizeof(solid), current_session) == ESP_ERR_INVALID_ARG);
+        solid[6] = 50;
+        assert(toy_start_nose_guide(&toy, 400));
+        assert(queue_command(solid, sizeof(solid), current_session) == ESP_OK);
+        assert(!dispatch(&toy, 410, &mode));
+        assert(toy.phase == TOY_CALIBRATE);
+        app_enable_idle_sleep();
+        assert(!atomic_load(&idle_sleep_enabled));
+        return 0;
+    }
     if (TOY_V7_CONTROLS) {
         current_session = 1;
         check_pocket_settings();

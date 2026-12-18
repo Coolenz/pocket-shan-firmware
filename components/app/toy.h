@@ -22,6 +22,7 @@ typedef enum { TOY_ANXIOUS, TOY_HAPPY, TOY_CALM, TOY_TIRED, TOY_EMOTION_COUNT } 
 typedef enum { TOY_MOOD_HAPTIC_NONE, TOY_MOOD_HAPTIC_COALESCED, TOY_MOOD_HAPTIC_DEFERRED } toy_mood_haptic_t;
 
 typedef struct { uint8_t channel[3]; } toy_rgb_t;
+typedef enum { LAMP_AUTO, LAMP_SOLID, LAMP_RAINBOW, LAMP_OFF } lamp_mode_t;
 
 typedef struct {
     uint8_t normal, standby, minimum, maximum;
@@ -71,6 +72,10 @@ typedef struct {
     uint16_t arousal;
     toy_rgb_t color_from, color_target;
     uint32_t color_at;
+    lamp_mode_t lamp_mode;
+    uint8_t lamp_level, sensitivity;
+    uint32_t lamp_at, fade_at;
+    uint8_t fade_level;
     bool emotion_pulse;
     uint32_t emotion_pulse_at;
     uint8_t squeeze;
@@ -93,6 +98,7 @@ typedef struct {
     uint32_t haptic_at;
 } toy_t;
 
+bool toy_lamp_set(toy_t *toy, lamp_mode_t mode, toy_rgb_t color, uint8_t level, uint8_t sensitivity, uint32_t now);
 void toy_init(toy_t *toy, uint32_t now);
 bool toy_start(toy_t *toy, uint32_t now);
 bool toy_start_nose_guide(toy_t *toy, uint32_t now);

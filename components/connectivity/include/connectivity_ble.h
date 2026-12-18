@@ -14,7 +14,7 @@ typedef enum {
     CONNECTIVITY_BLE_GUIDE, CONNECTIVITY_BLE_EMOTION_PROFILE, CONNECTIVITY_BLE_STATE_EXTENDED,
     CONNECTIVITY_BLE_FEED_STATUS, CONNECTIVITY_BLE_AUDIO_STATUS_EXTENDED, CONNECTIVITY_BLE_LED_SETTINGS,
     CONNECTIVITY_BLE_PREFERENCES, CONNECTIVITY_BLE_PALETTE, CONNECTIVITY_BLE_GUIDE_TIMING,
-    CONNECTIVITY_BLE_CHANNEL_COUNT,
+    CONNECTIVITY_BLE_LAMP, CONNECTIVITY_BLE_CHANNEL_COUNT,
 } connectivity_ble_channel_t;
 typedef esp_err_t (*connectivity_ble_control_t)(const uint8_t *packet, size_t length, uint32_t session);
 typedef esp_err_t (*connectivity_ble_transfer_t)(const uint8_t *packet, size_t length,

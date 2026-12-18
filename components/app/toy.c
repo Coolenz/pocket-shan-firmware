@@ -8,7 +8,7 @@
 enum { FLOW_THRESHOLD_PA = 20, FLOW_VALID_MS = 500, FLOW_SAMPLE_GAP_MS = 80,
        FEED_TIMEOUT_MS = 15000, STANDBY_MS = TOY_V7_CONTROLS ? 10000 : 60000,
        GUIDE_CALIBRATION_MS = 2000, GUIDE_INHALE_MS = 4000,
-       GUIDE_FINITE_ROUNDS = 3, GUIDE_NOSE_MS = 90000, GUIDE_COMPLETE_MS = 3000 };
+       GUIDE_FINITE_ROUNDS = 3, GUIDE_NOSE_MS = CANTEEN_V12 ? 300000 : 90000, GUIDE_COMPLETE_MS = 3000 };
 enum { MIC_CALIBRATION_MIN_WINDOWS = 20, MIC_CALIBRATION_MAX_WINDOWS = 100,
        MIC_AIRFLOW_MIN_THRESHOLD = 80, MIC_AIRFLOW_BASELINE_GAIN = 3, MIC_AIRFLOW_MARGIN = 24,
        MIC_AIRFLOW_LOW_PERCENT = 30, MIC_AIRFLOW_WINDOW_MS = 20, MIC_AIRFLOW_FRESH_MS = 60,
@@ -17,7 +17,7 @@ enum { HAPTIC_SHORT_MS = 100, HAPTIC_LONG_MS = 200, HAPTIC_GAP_MS = 80 };
 enum { REMINDER_ON_MS = TOY_V7_CONTROLS ? 2000 : 500, REMINDER_PERIOD_MS = 2 * REMINDER_ON_MS,
        REMINDER_DURATION_MS = 4000 };
 enum { BREATH_LIGHT_RISE_MS = 1000, BREATH_LIGHT_PERIOD_MS = 2 * BREATH_LIGHT_RISE_MS };
-enum { GUIDE_LIGHT_MIN = TOY_V7_CONTROLS ? 20 : 0, LIGHT_MAX = 100,
+enum { GUIDE_LIGHT_MIN = CANTEEN_V12 ? 10 : TOY_V7_CONTROLS ? 20 : 0, LIGHT_MAX = 100,
        POCKET_IDLE_LIGHT = 20, POCKET_RECORD_MAX = 60 };
 enum { SQUEEZE_LIGHT_LEVEL = 20, SQUEEZE_RELEASE_MS = 2000 };
 enum { RECORD_LEVEL_QUIET = 104, RECORD_LEVEL_MAX = 1536, RECORD_FILTER_SCALE = 256,
@@ -108,12 +108,51 @@ static toy_rgb_t light_color_target(toy_emotion_t emotion, toy_rgb_t color)
 toy_rgb_t toy_light_color(const toy_t *toy, uint32_t now)
 {
     toy_rgb_t color;
+    if (toy->lamp_mode == LAMP_RAINBOW) {
+        const uint32_t pos = (now - toy->lamp_at) % 6000;
+        static const uint8_t wheel[7][3] = {
+            {255,0,0}, {255,255,0}, {0,255,0}, {0,255,255}, {0,0,255}, {255,0,255}, {255,0,0}
+        };
+        for (unsigned i = 0; i < 3; ++i)
+            color.channel[i] = blend(wheel[pos/1000][i], wheel[pos/1000+1][i], pos%1000, 1000);
+        return color;
+    }
     const toy_rgb_t target = light_color_target(toy->emotion, toy->color_target);
-    const uint32_t age = min_u32(now - toy->color_at, 1000);
+    const uint32_t fade = CANTEEN_V12 ? 300 : 1000;
+    const uint32_t age = min_u32(now - toy->color_at, fade);
     for (size_t i = 0; i < 3; ++i) {
-        color.channel[i] = blend(toy->color_from.channel[i], target.channel[i], age, 1000);
+        color.channel[i] = blend(toy->color_from.channel[i], target.channel[i], age, fade);
     }
     return color;
+}
+
+bool toy_lamp_set(toy_t *toy, lamp_mode_t mode, toy_rgb_t color, uint8_t level, uint8_t sensitivity, uint32_t now)
+{
+    if (!CANTEEN_V12 || (unsigned)mode > LAMP_OFF || level > 100 || sensitivity > 2 ||
+        toy->phase != TOY_IDLE || toy->recording || toy->feed_waiting) return false;
+    toy->color_from = toy_light_color(toy, now);
+    toy->color_target = mode == LAMP_SOLID ? color : toy->settings.palette[toy->emotion];
+    toy->color_at = now;
+    toy->lamp_at = now;
+    toy->fade_level = 0;
+    toy->lamp_mode = mode;
+    toy->lamp_level = level;
+    toy->sensitivity = sensitivity;
+    toy->emotion_pulse = false;
+    return true;
+}
+
+// The nose owns the light until the gesture finishes. Never resume an old preview.
+static void take_lamp(toy_t *toy, uint32_t now)
+{
+    if (!CANTEEN_V12) return;
+    if (toy->lamp_mode == LAMP_RAINBOW) toy->color_target = toy_light_color(toy, now);
+    if (same_color(toy->color_target, (toy_rgb_t){{0,0,0}}))
+        toy->color_target = emotion_defaults[TOY_CALM].color;
+    toy->fade_level = 0;
+    toy->color_from = toy->color_target;
+    toy->lamp_mode = LAMP_AUTO;
+    toy->emotion_pulse = false;
 }
 
 static void haptic(toy_t *toy, uint32_t now, uint16_t pulse, bool twice)
@@ -173,7 +212,7 @@ static void play_pending_mood_haptic(toy_t *toy, uint32_t now)
 
 void toy_init(toy_t *toy, uint32_t now)
 {
-    *toy = (toy_t){ .guide_preset = TOY_GUIDE_426, .emotion = TOY_CALM,
+    *toy = (toy_t){ .lamp_level = 75, .sensitivity = 1, .guide_preset = TOY_GUIDE_426, .emotion = TOY_CALM,
                     .settings.preferences = {POCKET_IDLE_LIGHT, 5, GUIDE_LIGHT_MIN, LIGHT_MAX, 4, 2, 6},
                     .inhale_ms = GUIDE_INHALE_MS, .hold_ms = 2000, .exhale_ms = 6000,
                     .valence = emotion_defaults[TOY_CALM].valence, .arousal = emotion_defaults[TOY_CALM].arousal,
@@ -197,7 +236,8 @@ static void enter(toy_t *toy, toy_phase_t phase, uint32_t at, uint32_t now)
     toy->phase_at = at;
     toy->flow_source = TOY_FLOW_NONE;
     toy->mic_airflow_active = false;
-    if ((phase == TOY_INHALE && (!TOY_V7_CONTROLS || toy->count)) || phase == TOY_HOLD || phase == TOY_EXHALE) {
+    if (CANTEEN_V12 ? phase == TOY_INHALE :
+        (phase == TOY_INHALE && (!TOY_V7_CONTROLS || toy->count)) || phase == TOY_HOLD || phase == TOY_EXHALE) {
         haptic(toy, now, HAPTIC_SHORT_MS, false);
     }
     if (phase == TOY_EXHALE) {
@@ -212,6 +252,7 @@ static bool start_guide(toy_t *toy, toy_guide_preset_t preset, toy_guide_mode_t 
     if ((unsigned)preset >= TOY_GUIDE_COUNT || toy->phase != TOY_IDLE || toy->recording) {
         return false;
     }
+    take_lamp(toy, now);
     toy->guide_preset = preset;
     toy->guide_mode = mode;
     toy->inhale_ms = GUIDE_INHALE_MS;
@@ -254,7 +295,10 @@ bool toy_start_three_rounds(toy_t *toy, toy_guide_preset_t preset, uint32_t now)
 
 bool toy_start_nose_guide(toy_t *toy, uint32_t now)
 {
-    if (!toy_start(toy, now)) return false;
+    if (CANTEEN_V12) {
+        if (!toy_start_preset(toy, TOY_GUIDE_426, now)) return false;
+        toy->calibration_brightness = GUIDE_LIGHT_MIN;
+    } else if (!toy_start(toy, now)) return false;
     toy->guide_mode = GUIDE_NOSE;
     toy->nose_started_at = now;
     return true;
@@ -289,7 +333,7 @@ static uint32_t nose_remaining_ms(const toy_t *toy, uint32_t now)
 uint16_t toy_nose_seconds_left(const toy_t *toy, uint32_t now)
 {
     if (toy->guide_mode != GUIDE_NOSE) return 0;
-    // The 90 seconds start once the initial calibration is complete.
+    // The timed cycles start once the initial calibration is complete.
     return (min_u32(nose_remaining_ms(toy, now), GUIDE_NOSE_MS) + 999) / 1000;
 }
 
@@ -370,6 +414,7 @@ bool toy_set_emotion_profile(toy_t *toy, toy_emotion_t emotion, int16_t valence,
 
 bool toy_feed_wait(toy_t *toy, bool waiting, uint32_t now)
 {
+    if (toy->lamp_mode != LAMP_AUTO) return false;
     if (waiting && (toy->phase != TOY_IDLE || toy->recording || reminder_active(toy, now))) {
         return false;
     }
@@ -388,13 +433,27 @@ bool toy_feed_wait_active(const toy_t *toy, uint32_t now)
 
 void toy_feed_result(toy_t *toy, toy_emotion_t emotion, uint32_t now)
 {
+    if (CANTEEN_V12 && (toy->lamp_mode != LAMP_AUTO || toy->phase != TOY_IDLE || toy->recording)) return;
     toy_feed_wait(toy, false, now);
     toy_emotion(toy, emotion, now);
+    if (CANTEEN_V12) {
+        toy->fade_level = 0;
+        toy->emotion_pulse = true;
+        toy->emotion_pulse_at = now;
+    }
+}
+
+static void fade_out(toy_t *toy, uint32_t now)
+{
+    if (!CANTEEN_V12) return;
+    toy->fade_level = toy_outputs(toy, now).brightness;
+    toy->fade_at = now;
 }
 
 void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
 {
     if (busy && !toy->recording) {
+        take_lamp(toy, now);
         if (TOY_V7_CONTROLS) {
             clear_haptics(toy);
             toy->reminder = false;
@@ -409,6 +468,7 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
     if (toy->capturing == capturing) {
         return;
     }
+    if (!capturing) fade_out(toy, now);
     toy->capturing = capturing;
     if (capturing) {
         toy->capture_started_at = now;
@@ -425,7 +485,9 @@ void toy_set_recording(toy_t *toy, bool busy, bool capturing, uint32_t now)
 
 void toy_update_recording_light(toy_t *toy, uint16_t pcm_level)
 {
-    const uint32_t input = min_u32(pcm_level, RECORD_LEVEL_MAX) * RECORD_FILTER_SCALE;
+    // Gain applies only to the meter, never to the stored audio.
+    const uint32_t scaled = (uint32_t)pcm_level * (1u << toy->sensitivity) / 2;
+    const uint32_t input = min_u32(scaled, RECORD_LEVEL_MAX) * RECORD_FILTER_SCALE;
     const uint32_t level = (3 * toy->recording_level_q8 + input) / 4;
     toy->recording_level_q8 = level;
 
@@ -586,6 +648,7 @@ bool toy_stop(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
     if (toy->phase == TOY_IDLE) {
         return false;
     }
+    fade_out(toy, now);
     toy->squeeze_light_suppressed = true;
     if (toy->phase == TOY_COMPLETE) {
         return_to_idle(toy, now);
@@ -641,10 +704,12 @@ static bool step_phase(toy_t *toy, uint32_t now, const bsp_inputs_t *input, bool
     if (toy->phase == TOY_EXHALE) {
         sample_exhale_window(toy, input, now, duration, new_mic_window);
     }
-    // End at 90 seconds after calibration, even if the final cycle is incomplete.
+    // End at the selected deadline after calibration, even if the final cycle is incomplete.
     // Only a fully completed exhale counts, and there is no cue for a phantom next inhale.
     if (toy->guide_mode == GUIDE_NOSE && !nose_remaining_ms(toy, now)) {
-        return toy_stop(toy, NULL, now, breath);
+        bool completed = toy_stop(toy, NULL, now, breath);
+        if (CANTEEN_V12) haptic(toy, now, HAPTIC_SHORT_MS, true);
+        return completed;
     }
     if (age < duration) {
         return false;
@@ -722,7 +787,8 @@ bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
 
     const bool report = step_phase(toy, now, input, new_mic_window, breath);
     toy->reminder = reminder_active(toy, now);
-    if (now - toy->emotion_pulse_at >= BREATH_LIGHT_PERIOD_MS) {
+    if (now - toy->fade_at >= 300) toy->fade_level = 0;
+    if (now - toy->emotion_pulse_at >= (CANTEEN_V12 ? 12000 : BREATH_LIGHT_PERIOD_MS)) {
         toy->emotion_pulse = false;
     }
     if (toy->remind_pending && toy->phase == TOY_IDLE && !toy->recording && !toy->feed_waiting && !toy->haptic_count) {
@@ -738,7 +804,7 @@ bool toy_step(toy_t *toy, const bsp_inputs_t *input, uint32_t now, toy_breath_t 
 
 bool toy_update_standby(toy_t *toy, uint32_t now, bool interaction)
 {
-    if (interaction || toy->phase != TOY_IDLE || toy->recording || toy->squeeze || toy->feed_waiting ||
+    if (toy->lamp_mode == LAMP_SOLID || toy->lamp_mode == LAMP_RAINBOW || interaction || toy->phase != TOY_IDLE || toy->recording || toy->squeeze || toy->feed_waiting ||
         toy->reminder || toy->remind_pending || toy->haptic_count) {
         toy->activity_at = now;
     }
@@ -750,14 +816,19 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
     const uint16_t duration = phase_duration(toy);
     const uint32_t age = min_u32(now - toy->phase_at, duration);
     const toy_preferences_t *p = &toy->settings.preferences;
+    const bool nose = CANTEEN_V12 && toy->guide_mode == GUIDE_NOSE;
+    const uint8_t low = nose ? GUIDE_LIGHT_MIN : p->minimum;
+    const uint8_t high = nose ? LIGHT_MAX : p->maximum;
     switch (toy->phase) {
-    case TOY_INHALE: return guide_light(p->minimum, p->maximum, age, duration);
-    case TOY_HOLD: return p->maximum;
-    case TOY_EXHALE: return guide_light(p->maximum, p->minimum, age, duration);
+    case TOY_INHALE: return guide_light(low, high, age, duration);
+    case TOY_HOLD: return high;
+    case TOY_EXHALE: return guide_light(high, low, age, duration);
     case TOY_REST:
     case TOY_COMPLETE: return p->minimum;
     case TOY_CALIBRATE: return toy->calibration_brightness;
     case TOY_IDLE:
+        if (toy->lamp_mode == LAMP_OFF) return 0;
+        if (toy->lamp_mode != LAMP_AUTO) return toy->lamp_level;
         if (reminder_active(toy, now)) {
             const uint32_t elapsed = now - toy->reminder_at;
             return elapsed % REMINDER_PERIOD_MS < REMINDER_ON_MS ? LIGHT_MAX : 0;
@@ -767,7 +838,10 @@ static uint8_t brightness(const toy_t *toy, uint32_t now)
             return blend(20, 12, pulse <= 1000 ? pulse : 2000 - pulse, 1000);
         }
         if (TOY_V7_CONTROLS) {
-            return p->normal;
+            if (!CANTEEN_V12) return p->normal;
+            if (!toy->emotion_pulse) return blend(toy->fade_level, 0, min_u32(now - toy->fade_at, 300), 300);
+            uint32_t elapsed = now - toy->emotion_pulse_at;
+            return elapsed <= 10000 ? p->normal : blend(p->normal, 0, min_u32(elapsed - 10000, 2000), 2000);
         }
         if (toy->emotion_pulse && now - toy->emotion_pulse_at < BREATH_LIGHT_PERIOD_MS) {
             return breath_light(now - toy->emotion_pulse_at, GUIDE_LIGHT_MIN, LIGHT_MAX);
@@ -795,12 +869,13 @@ bsp_outputs_t toy_outputs(const toy_t *toy, uint32_t now)
 {
     const bool motor = motor_on(toy);
     if (toy->capturing) {
-        if (TOY_V7_CONTROLS) {
+        if (TOY_V7_CONTROLS && !CANTEEN_V12) {
             const uint8_t light = breath_light(now - toy->capture_started_at, POCKET_IDLE_LIGHT, POCKET_RECORD_MAX);
             return (bsp_outputs_t){255, 255, 255, light, 100, motor};
         }
         const toy_rgb_t color = toy->recording_color;
-        const uint8_t light = (toy->recording_brightness_q8 + RECORD_FILTER_SCALE / 2) / RECORD_FILTER_SCALE;
+        uint8_t light = (toy->recording_brightness_q8 + RECORD_FILTER_SCALE / 2) / RECORD_FILTER_SCALE;
+        if (CANTEEN_V12) light = 10 + (light * 90 + 50) / 100;
         return (bsp_outputs_t){color.channel[0], color.channel[1], color.channel[2], light, 100, motor};
     }
     const uint32_t release_age = squeeze_release_age(toy, now);
